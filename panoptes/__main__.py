@@ -1,0 +1,98 @@
+"""python -m panoptes: start the server and open the window."""
+import argparse
+import json
+import logging
+import sys
+import threading
+import time
+import urllib.request
+
+from .config import ROOT, Config
+
+sys.path.insert(0, str(ROOT))
+try:
+    import tls_bootstrap
+
+    tls_bootstrap.install()  # antivirus software that re-signs HTTPS; before any connection
+except ImportError:
+    pass
+
+from . import applog, desktop, providers
+from .server import App, create_server
+from .vision import Vision
+
+log = logging.getLogger("panoptes")
+
+
+def window_url(port, token):
+    return f"http://localhost:{port}/#{token}"
+
+
+def running_instance(runtime):
+    """URL of an instance that is already up, so a second launch only opens a window."""
+    try:
+        data = json.loads(runtime.read_text(encoding="utf-8"))
+        request = urllib.request.Request(providers.near(f"http://localhost:{data['port']}/api/ping"),
+                                         headers={"X-Panoptes-Token": data["token"],
+                                                  "Host": f"localhost:{data['port']}"})
+        with urllib.request.urlopen(request, timeout=2) as response:
+            if json.load(response).get("app") == "panoptes":
+                return window_url(data["port"], data["token"])
+    except (OSError, ValueError, KeyError):
+        pass
+    return None
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Panoptes")
+    parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--no-window", action="store_true", help="do not open a window")
+    parser.add_argument("--no-vision", action="store_true", help="no camera or detectors")
+    parser.add_argument("--startup", action="store_true", help="launched by Windows at sign-in")
+    args = parser.parse_args()
+
+    config = Config()
+    runtime = config.home / "runtime.json"
+    existing = running_instance(runtime)
+    if existing:
+        if not args.no_window:
+            desktop.open_window(existing)
+        return
+
+    applog.setup(config.home)
+    app = App(config, None if args.no_vision else Vision(config))
+    server = create_server(app, args.port)
+    port = server.server_port
+    runtime.write_text(json.dumps({"port": port, "token": app.token}), encoding="utf-8")
+    log.info("Panoptes started on port %d", port)
+    hidden = args.no_window or (args.startup and config.data["app"]["start_minimized"])
+    if not hidden:
+        desktop.open_window(window_url(port, app.token))
+
+    def watch():
+        start = time.monotonic()
+        while True:
+            time.sleep(1)
+            # A silent launch waits for the user to open a window, however long that takes
+            waited = 0 if hidden else time.monotonic() - start
+            if app.should_exit(waited):
+                break
+        log.info("Closing")
+        server.shutdown()
+
+    threading.Thread(target=watch, daemon=True).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        app.stop()
+        app.quit.set()
+        if app.vision:
+            app.vision.stop()
+            app.vision.describer.stop()
+        runtime.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    main()

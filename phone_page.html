@@ -1,0 +1,179 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Detector camera</title>
+<style>
+html, body { margin: 0; height: 100%; overflow: hidden; background: #000; color: #fff; font: 16px system-ui;
+             touch-action: none; user-select: none; -webkit-user-select: none }
+body { display: flex; flex-direction: column; height: 100dvh }
+#view { flex: 1; min-height: 0; min-width: 0; width: 100%; height: 100%; object-fit: contain }
+#bar { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 8px; padding: 8px }
+#status { width: 100%; text-align: center; font-size: 13px }
+button { font: inherit; padding: 12px 16px; border: 0; border-radius: 10px }
+/* Hidden but in the page: with display:none Safari stops delivering frames */
+#video { position: fixed; width: 1px; height: 1px; opacity: 0 }
+@media (orientation: landscape) {
+  body { flex-direction: row }
+  #bar { flex-direction: column; flex-wrap: nowrap; width: 130px }
+}
+</style>
+<video id="video" playsinline muted></video>
+<canvas id="view"></canvas>
+<div id="bar">
+  <button id="start">Start</button>
+  <button id="flip">Front / back</button>
+  <button id="rotate">Rotate 90°</button>
+  <button id="zoomLabel">1.0×</button>
+  <span id="status">Tap Start and allow the camera. Pinch to zoom.</span>
+</div>
+<script>
+const video = document.getElementById("video");
+const view = document.getElementById("view");
+const status = document.getElementById("status");
+const upload = document.createElement("canvas");
+let facing = "environment", stream = null, running = false;
+let turn = 0, zoom = 1, optical = null, results = null;
+
+async function openCamera() {
+  if (stream) stream.getTracks().forEach(track => track.stop());
+  stream = await navigator.mediaDevices.getUserMedia(
+    { video: { facingMode: facing, width: { ideal: 1920 }, height: { ideal: 1080 } } });
+  video.srcObject = stream;
+  await video.play();
+  const track = stream.getVideoTracks()[0];
+  // Native camera zoom when the browser offers it; otherwise the image is cropped
+  optical = (track.getCapabilities && track.getCapabilities().zoom) || null;
+  setZoom(1);
+}
+
+function setZoom(value) {
+  const min = optical ? optical.min : 1;
+  const max = optical ? optical.max : 8;
+  zoom = Math.min(max, Math.max(min, value));
+  if (optical && stream) {
+    stream.getVideoTracks()[0].applyConstraints({ advanced: [{ zoom }] }).catch(() => { optical = null; });
+  }
+  document.getElementById("zoomLabel").textContent = zoom.toFixed(1) + "×";
+}
+
+function drawCamera(canvas) {
+  const crop = optical ? 1 : zoom;
+  const sw = video.videoWidth / crop, sh = video.videoHeight / crop;
+  const k = Math.min(1, 1280 / Math.max(sw, sh));
+  const w = Math.round(sw * k), h = Math.round(sh * k);
+  const width = turn % 2 ? h : w, height = turn % 2 ? w : h;
+  if (canvas.width !== width) canvas.width = width;
+  if (canvas.height !== height) canvas.height = height;
+  const context = canvas.getContext("2d");
+  context.setTransform(1, 0, 0, 1, 0, 0);
+  context.translate(width / 2, height / 2);
+  context.rotate(turn * Math.PI / 2);
+  context.drawImage(video, (video.videoWidth - sw) / 2, (video.videoHeight - sh) / 2, sw, sh, -w / 2, -h / 2, w, h);
+  context.setTransform(1, 0, 0, 1, 0, 0);
+  return context;
+}
+
+function label(context, text, x, y, color, size) {
+  const width = context.measureText(text).width;
+  const top = Math.max(y - size * 1.3, 0);
+  context.fillStyle = "#000";
+  context.fillRect(x, top, width + size * 0.5, size * 1.3);
+  context.fillStyle = color;
+  context.fillText(text, x + size * 0.25, top + size);
+}
+
+function drawResults(context) {
+  // After rotating the phone, earlier results no longer match this image
+  if (!results || Math.abs(results.w / results.h - view.width / view.height) > 0.02) return;
+  const shown = Math.min(view.clientWidth / view.width, view.clientHeight / view.height) || 1;
+  const size = 14 / shown;
+  context.font = size + "px system-ui";
+  context.lineWidth = 2 / shown;
+  for (const [x1, y1, x2, y2, text, color] of results.boxes) {
+    context.strokeStyle = color;
+    context.strokeRect(x1 * view.width, y1 * view.height, (x2 - x1) * view.width, (y2 - y1) * view.height);
+    label(context, text, x1 * view.width, y1 * view.height, color, size);
+  }
+  context.strokeStyle = "#ff0";
+  for (const [points, text] of results.texts) {
+    context.beginPath();
+    points.forEach(([x, y], i) => context[i ? "lineTo" : "moveTo"](x * view.width, y * view.height));
+    context.closePath();
+    context.stroke();
+    const bottom = Math.max(...points.map(p => p[1])) * view.height;
+    label(context, text, points[0][0] * view.width, bottom + size * 1.3, "#ff0", size);
+  }
+}
+
+function preview() {
+  if (video.videoWidth) drawResults(drawCamera(view));
+  requestAnimationFrame(preview);
+}
+
+async function send() {
+  while (running) {
+    try {
+      if (document.hidden || !video.videoWidth) throw new Error("paused");
+      drawCamera(upload);
+      const blob = await new Promise(done => upload.toBlob(done, "image/jpeg", 0.8));
+      const reply = await fetch(location.pathname + "/frame", { method: "POST", body: blob });
+      if (!reply.ok) throw new Error(reply.status);
+      results = await reply.json();
+      status.textContent = "Connected to the PC";
+    } catch (error) {
+      results = null;
+      status.textContent = "Not sending: " + error.message;
+      await new Promise(done => setTimeout(done, 500));
+    }
+  }
+}
+
+async function keepAwake() {
+  try { await navigator.wakeLock.request("screen"); } catch (error) {}
+}
+
+document.getElementById("start").onclick = async () => {
+  try {
+    await openCamera();
+  } catch (error) {
+    status.textContent = "Cannot open the camera: " + error.message;
+    return;
+  }
+  keepAwake();
+  if (!running) { running = true; send(); preview(); }
+};
+document.getElementById("flip").onclick = async () => {
+  facing = facing === "environment" ? "user" : "environment";
+  results = null;
+  if (running) await openCamera();
+};
+document.getElementById("rotate").onclick = () => { turn = (turn + 1) % 4; results = null; };
+document.getElementById("zoomLabel").onclick = () => setZoom(1);
+
+// Pinch: zooms the camera, never the page
+const fingers = new Map();
+let pinch = null;
+const spread = () => {
+  const [a, b] = [...fingers.values()];
+  return Math.hypot(a.x - b.x, a.y - b.y);
+};
+view.addEventListener("pointerdown", event => {
+  view.setPointerCapture(event.pointerId);
+  fingers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+  if (fingers.size === 2) pinch = { distance: spread(), zoom };
+});
+view.addEventListener("pointermove", event => {
+  if (!fingers.has(event.pointerId)) return;
+  fingers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+  if (pinch && fingers.size === 2 && pinch.distance) setZoom(pinch.zoom * spread() / pinch.distance);
+});
+for (const type of ["pointerup", "pointercancel"]) {
+  view.addEventListener(type, event => { fingers.delete(event.pointerId); pinch = null; });
+}
+for (const type of ["gesturestart", "gesturechange", "touchmove", "dblclick"]) {
+  document.addEventListener(type, event => event.preventDefault(), { passive: false });
+}
+document.addEventListener("visibilitychange", async () => {
+  if (!document.hidden && running) { await openCamera(); keepAwake(); }
+});
+</script>

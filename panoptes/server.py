@@ -1,0 +1,405 @@
+"""Local server for the interface. Listens on loopback only and requires a per-launch token."""
+import json
+import logging
+import queue
+import secrets
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from . import __version__, applog, desktop, providers, vision as vision_module
+from .agent import Agent
+from .skills import Skills
+from .tools import Backups
+
+log = logging.getLogger("panoptes")
+WEB = Path(__file__).resolve().parent / "web"
+STATIC = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
+          "/style.css": ("style.css", "text/css"), "/core.js": ("core.js", "text/javascript")}
+MAX_BODY = 30 * 1024 * 1024
+CSP = "default-src 'self'; img-src 'self' data: blob:; frame-ancestors 'none'"
+
+
+class App:
+    def __init__(self, config, vision=None):
+        self.config = config
+        self.skills = Skills(config.home / "skills")
+        self.vision = vision
+        self.token = secrets.token_urlsafe(24)
+        self.chats = config.home / "chats"
+        self.chats.mkdir(exist_ok=True)
+        self.busy = threading.Lock()
+        self.pending = {}
+        self.quit = threading.Event()
+        self.windows, self.had_window, self.window_gone = 0, False, 0.0
+        self.presence_lock = threading.Lock()
+        self.new_chat()
+
+    # -- windows -------------------------------------------------------------
+    def presence(self, send):
+        """Held open by every window: tells us when the last one is closed."""
+        with self.presence_lock:
+            self.windows += 1
+            self.had_window = True
+        try:
+            while not self.quit.is_set():
+                send(b"\n")
+                self.quit.wait(1)
+        except OSError:
+            pass
+        finally:
+            with self.presence_lock:
+                self.windows -= 1
+                self.window_gone = time.monotonic()
+
+    def should_exit(self, waited, grace=8):
+        """waited: seconds since launch; a window that never shows up also ends the process."""
+        if self.quit.is_set():
+            return True
+        if self.config.data["app"]["keep_running"] or self.windows:
+            return False
+        if not self.had_window:
+            return waited > 120
+        return time.monotonic() - self.window_gone > grace
+
+    def app_settings(self, body):
+        settings = self.config.data["app"]
+        for key in ("start_minimized", "keep_running", "enter_sends"):
+            if key in body:
+                settings[key] = body[key] is True
+        if body.get("animations") in ("full", "calm", "off"):
+            settings["animations"] = body["animations"]
+        if "max_steps" in body:
+            settings["max_steps"] = min(max(int(body["max_steps"]), 1), 500)
+        if "start_with_windows" in body:
+            desktop.set_autostart(body["start_with_windows"] is True)
+        self.config.save()
+
+    def new_chat(self):
+        self.chat_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+        self.agent = Agent(self.config, self.skills, self.vision)
+
+    def save_chat(self):
+        if self.agent.messages:
+            # No images: they fill the disk and camera frames should not be stored
+            messages = [{k: v for k, v in m.items() if k != "images"} for m in self.agent.messages]
+            first = next((m["content"] for m in messages if m["role"] == "user"), "")
+            (self.chats / f"{self.chat_id}.json").write_text(
+                json.dumps({"title": first[:60], "messages": messages}, ensure_ascii=False), encoding="utf-8")
+
+    def list_chats(self):
+        found = []
+        for path in sorted(self.chats.glob("*.json"), reverse=True)[:40]:
+            try:
+                found.append({"id": path.stem, "title": json.loads(path.read_text(encoding="utf-8"))["title"]})
+            except (OSError, ValueError, KeyError):
+                continue
+        return found
+
+    def chat_path(self, chat_id):
+        path = self.chats / f"{chat_id}.json"
+        if path.parent != self.chats or not path.is_file():
+            raise ValueError("That chat does not exist")
+        return path
+
+    def open_chat(self, chat_id):
+        messages = json.loads(self.chat_path(chat_id).read_text(encoding="utf-8"))["messages"]
+        self.new_chat()
+        self.chat_id, self.agent.messages = chat_id, messages
+
+    def state(self):
+        disabled = set(self.config.data["disabled_skills"])
+        return {
+            "config": self.config.public(),
+            "chat": {"id": self.chat_id, "messages": [
+                {k: v for k, v in m.items() if k != "images"} for m in self.agent.messages]},
+            "chats": self.list_chats(),
+            "skills": [{"name": s["name"], "description": s["description"], "partial": s["partial"],
+                        "enabled": s["name"] not in disabled} for s in self.skills.list()],
+            "detectors": self.detectors(),
+            "vision": self.vision.status() if self.vision else None,
+            "busy": self.busy.locked(),
+            "app": {**self.config.data["app"], "start_with_windows": desktop.autostart_enabled(),
+                    "version": __version__, "data_folder": str(self.config.home)},
+        }
+
+    def detectors(self):
+        return ["rfdetr-medium", "rfdetr-nano", "yolo26n", "yolo26m", "yolo26x", "yolo11m",
+                "rtdetr-l", "yoloe", "face"]
+
+    # -- non-streaming actions -------------------------------------
+    def action(self, path, body):
+        config = self.config
+        if path == "/api/profile":
+            config.save_profile(body["profile"], body.get("old_name"))
+        elif path == "/api/profile/delete":
+            config.delete_profile(body["name"])
+        elif path == "/api/profile/inspect":
+            profile = body["profile"]
+            saved = config.profile(body.get("old_name"))
+            if not profile.get("key") and saved.get("url") == str(profile.get("url", "")).rstrip("/"):
+                profile["key"] = saved["key"]
+            return providers.inspect(profile)
+        elif path == "/api/app-settings":
+            self.app_settings(body)
+        elif path == "/api/system/terminal":
+            desktop.open_log_terminal(applog.log_path(config.home))
+        elif path == "/api/system/folder":
+            desktop.open_folder(config.home)
+        elif path == "/api/system/shortcut":
+            return {"path": desktop.create_shortcut()}
+        elif path == "/api/system/quit":
+            self.stop()
+            self.quit.set()
+        elif path == "/api/log-client":
+            log.error("Interface: %s", str(body.get("message", ""))[:1000])
+        elif path == "/api/settings":
+            self.settings(body)
+        elif path == "/api/permission":
+            waiting = self.pending.get(body["id"])
+            if waiting:
+                waiting[1] = body["decision"]
+                waiting[0].set()
+        elif path == "/api/stop":
+            self.stop()
+        elif path == "/api/undo":
+            return {"message": Backups(config.home / "backups").undo()}
+        elif path in ("/api/chat/new", "/api/chat/open", "/api/chat/delete"):
+            if self.busy.locked():
+                raise ValueError("Wait for the reply to finish or stop it")
+            if path == "/api/chat/new":
+                self.new_chat()
+            elif path == "/api/chat/open":
+                self.open_chat(body["id"])
+            else:
+                self.chat_path(body["id"]).unlink()
+                if body["id"] == self.chat_id:
+                    self.new_chat()
+        elif path == "/api/skills/sync":
+            return {origin: self.skills.sync(origin) for origin in body["origins"]}
+        elif path == "/api/skills/toggle":
+            names = set(body["names"])
+            disabled = set(config.data["disabled_skills"])
+            config.data["disabled_skills"] = sorted(disabled - names if body["enabled"] else disabled | names)
+            config.save()
+        elif path == "/api/vision/start":
+            self.need_vision().start(body.get("source", "0"))
+        elif path == "/api/vision/stop":
+            self.need_vision().stop()
+        elif path == "/api/vision/look":
+            return {"text": self.need_vision().look(body.get("question", ""))[0]}
+        else:
+            raise LookupError
+        return {}
+
+    def settings(self, body):
+        data = self.config.data
+        if "workspace" in body:
+            folder = Path(str(body["workspace"]).strip().strip('"')).expanduser()
+            if not folder.is_dir():
+                raise ValueError("That folder does not exist")
+            data["workspace"] = str(folder.resolve())
+            self.agent.always.clear()
+        if "active" in body:
+            if body["active"] not in [p["name"] for p in data["profiles"]]:
+                raise ValueError("Unknown model")
+            data["active"] = body["active"]
+        if "free_mode" in body:
+            data["free_mode"] = body["free_mode"] is True
+            self.agent.always.clear()
+        for key, value in body.get("vision", {}).items():
+            if key in data["vision"]:
+                data["vision"][key] = type(data["vision"][key])(value)
+        self.config.save()
+
+    def need_vision(self):
+        if not self.vision:
+            raise ValueError("Vision is disabled for this run")
+        return self.vision
+
+    def stop(self):
+        self.agent.cancel.set()
+        for waiting in list(self.pending.values()):
+            waiting[0].set()
+
+    # -- conversation ----------------------------------------------------
+    def chat(self, body, send):
+        """Run the agent in another thread and forward its events with send()."""
+        if not self.busy.acquire(blocking=False):
+            raise ValueError("A reply is already in progress")
+        events = queue.Queue()
+        agent = self.agent
+        agent.cancel.clear()
+
+        def ask(call_id, tool, preview):
+            waiting = [threading.Event(), "deny"]
+            self.pending[call_id] = waiting
+            events.put({"type": "permission", "id": call_id, "tool": tool, "preview": preview})
+            while not waiting[0].wait(0.2) and not agent.cancel.is_set():
+                pass
+            self.pending.pop(call_id, None)
+            return waiting[1]
+
+        def work():
+            try:
+                text = str(body.get("text", "")).strip()
+                text, images = self.attach(text, body.get("images") or [], events.put)
+                agent.run(text, images, events.put, ask)
+            except Exception as error:  # failures must reach the screen, not only the log
+                log.exception("Chat failed")
+                events.put({"type": "error", "text": str(error) or type(error).__name__})
+            finally:
+                try:
+                    self.save_chat()
+                finally:
+                    self.busy.release()
+                    events.put(None)
+
+        threading.Thread(target=work, daemon=True).start()
+        try:
+            while True:
+                try:
+                    event = events.get(timeout=2)
+                except queue.Empty:
+                    event = {"type": "ping"}  # detects a closed window
+                if event is None:
+                    break
+                send(event)
+        except OSError:
+            self.stop()
+
+    def attach(self, text, uploads, emit):
+        """Uploads and camera: sent as-is when the model can see, as a text report when it cannot."""
+        profile = self.config.profile()
+        frames = []
+        if uploads:
+            frames = [vision_module.decode(data) for data in uploads[:4]]
+        elif self.config.data["vision"]["attach_camera"] and self.vision and self.vision.frame is not None:
+            frames = [self.vision.frame.copy()]
+        images = []
+        for number, frame in enumerate(frames, 1):
+            if profile.get("vision"):
+                images.append(vision_module.encode(frame))
+            elif self.vision:
+                emit({"type": "notice", "text": f"Analyzing image {number} with the local models…"})
+                report = self.vision.analyze(frame, text)
+                emit({"type": "notice", "text": report})
+                text += f"\n\n[Image {number}, analyzed by the local vision models]\n{report}"
+            else:
+                raise ValueError("The model cannot see and local vision is disabled")
+        if not text and not images:
+            raise ValueError("Empty message")
+        return text, images
+
+
+def make_handler(app):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"  # the chat response ends when the connection closes
+        timeout = 60
+
+        def log_message(self, *args):
+            pass
+
+        def allowed_host(self):
+            port = self.server.server_port
+            # Stops a website that points its domain at loopback (DNS rebinding)
+            return self.headers.get("Host") in (f"127.0.0.1:{port}", f"localhost:{port}")
+
+        def authorized(self, query=None):
+            given = self.headers.get("X-Panoptes-Token") or (query or {}).get("token", [""])[0]
+            return secrets.compare_digest(given.encode(), app.token.encode())
+
+        def head(self, code, kind, length=None):
+            self.send_response(code)
+            self.send_header("Content-Type", kind)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Security-Policy", CSP)
+            if length is not None:
+                self.send_header("Content-Length", str(length))
+            self.end_headers()
+
+        def reply(self, code, body, kind="application/json"):
+            if not isinstance(body, bytes):
+                body = json.dumps(body, ensure_ascii=False).encode()
+            self.head(code, kind + "; charset=utf-8", len(body))
+            self.wfile.write(body)
+
+        def do_GET(self):
+            url = urlsplit(self.path)
+            query = parse_qs(url.query)
+            if not self.allowed_host():
+                return self.reply(403, {"error": "Host not allowed"})
+            if url.path == "/favicon.ico":
+                return self.reply(200, (WEB / "icon.ico").read_bytes(), "image/x-icon")
+            if url.path in STATIC:
+                name, kind = STATIC[url.path]
+                return self.reply(200, (WEB / name).read_bytes(), kind)
+            if not self.authorized(query):
+                return self.reply(403, {"error": "Forbidden"})
+            if url.path == "/api/ping":
+                return self.reply(200, {"app": "panoptes"})
+            if url.path == "/api/presence":
+                self.head(200, "application/x-ndjson")
+
+                def beat(data):
+                    self.wfile.write(data)
+                    self.wfile.flush()
+
+                return app.presence(beat)
+            if url.path == "/api/logs":
+                name = "describer.log" if query.get("source") == ["vision"] else "panoptes.log"
+                after = query.get("after", ["-1"])[0]
+                text, offset = applog.tail(app.config.home / name, int(after) if after.lstrip("-").isdigit() else -1)
+                return self.reply(200, {"text": text, "offset": offset})
+            if url.path == "/api/state":
+                return self.reply(200, app.state())
+            if url.path == "/api/vision/status" and app.vision:
+                return self.reply(200, app.vision.status())
+            if url.path == "/api/vision/qr" and app.vision:
+                image = app.vision.qr()
+                if image:
+                    return self.reply(200, image, "image/png")
+            if url.path == "/api/vision/frame" and app.vision and app.vision.jpeg:
+                return self.reply(200, app.vision.jpeg, "image/jpeg")
+            self.reply(404, {"error": "Not found"})
+
+        def do_POST(self):
+            length = self.headers.get("Content-Length", "")
+            if not length.isdigit() or int(length) > MAX_BODY:
+                return self.reply(400, {"error": "Request too large"})
+            # Always read, even when rejecting: otherwise Windows resets the connection before the reply
+            raw = self.rfile.read(int(length))
+            if not self.allowed_host() or not self.authorized():
+                return self.reply(403, {"error": "Forbidden"})
+            try:
+                body = json.loads(raw or b"{}")
+                if self.path == "/api/chat":
+                    started = []
+
+                    def send(event):
+                        if not started:
+                            self.head(200, "application/x-ndjson")
+                            started.append(True)
+                        self.wfile.write(json.dumps(event, ensure_ascii=False).encode() + b"\n")
+                        self.wfile.flush()
+
+                    return app.chat(body, send)
+                self.reply(200, app.action(self.path, body))
+            except LookupError as error:
+                self.reply(400 if error.args else 404, {"error": f"Missing {error}" if error.args else "Not found"})
+            except Exception as error:
+                log.warning("%s failed: %s: %s", self.path, type(error).__name__, error)
+                self.reply(400, {"error": str(error) or type(error).__name__})
+
+    return Handler
+
+
+def create_server(app, port=0):
+    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(app))
+    server.daemon_threads = True
+    return server

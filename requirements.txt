@@ -1,0 +1,12 @@
+# Core
+requests
+numpy
+opencv-python
+
+# Vision (only needed for the Vision panel and the detector viewer)
+torch
+torchvision
+ultralytics
+rfdetr
+rapidocr
+cryptography

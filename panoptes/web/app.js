@@ -1,0 +1,746 @@
+"use strict";
+const $ = (s) => document.querySelector(s);
+if (location.hash.length > 1) {
+  sessionStorage.token = location.hash.slice(1);
+  history.replaceState(null, "", "/");
+}
+const token = sessionStorage.token || "";
+let state = null;
+let images = [];
+let streaming = false;
+let editing = null;
+let probed = "";
+
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+    else if (key === "text") node.textContent = value;
+    else node.setAttribute(key, value);
+  }
+  node.append(...children);
+  return node;
+}
+
+function icon(name) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  const use = document.createElementNS(ns, "use");
+  svg.setAttribute("class", "icon");
+  use.setAttribute("href", "#i-" + name);
+  svg.append(use);
+  return svg;
+}
+
+function toast(text, bad = false) {
+  const box = $("#toast");
+  box.textContent = text;
+  box.classList.toggle("bad", bad);
+  box.hidden = false;
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => (box.hidden = true), 6000);
+}
+
+function ask(title, text, action) {
+  const dialog = $("#confirm");
+  $("#confirm-title").textContent = title;
+  $("#confirm-text").textContent = text;
+  $("#confirm-yes").textContent = action;
+  dialog.returnValue = "";
+  dialog.showModal();
+  return new Promise((resolve) => {
+    $("#confirm-yes").onclick = () => dialog.close("yes");
+    $("#confirm-no").onclick = () => dialog.close("no");
+    dialog.addEventListener("close", () => resolve(dialog.returnValue === "yes"), { once: true });
+  });
+}
+
+async function api(path, body) {
+  const response = await fetch(path, {
+    method: body === undefined ? "GET" : "POST",
+    headers: { "X-Panoptes-Token": token },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || "HTTP " + response.status);
+  return data;
+}
+
+// Wraps a handler so every failure is shown on screen
+const safe = (fn) => async (...args) => {
+  try { await fn(...args); } catch (error) { toast(error.message, true); $("#log-alert").hidden = false; }
+};
+
+// -- markdown ----------------------------------------------------------------
+// Built from nodes: model text is never parsed as HTML
+function inline(parent, text) {
+  for (const part of text.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*)/)) {
+    if (part.startsWith("`") && part.endsWith("`") && part.length > 2) parent.append(el("code", { text: part.slice(1, -1) }));
+    else if (part.startsWith("**") && part.endsWith("**") && part.length > 4) parent.append(el("strong", { text: part.slice(2, -2) }));
+    else parent.append(part);
+  }
+  return parent;
+}
+
+function codeBlock(language, code) {
+  const copy = el("button", { class: "link", type: "button" }, icon("copy"), "Copy");
+  copy.onclick = safe(async () => {
+    await navigator.clipboard.writeText(code);
+    copy.lastChild.textContent = "Copied";
+    setTimeout(() => (copy.lastChild.textContent = "Copy"), 1500);
+  });
+  return el("div", { class: "code" }, el("header", {}, el("span", { text: language || "text" }), copy), el("pre", { text: code }));
+}
+
+function prose(node, text) {
+  let list = null, paragraph = [];
+  const flush = () => {
+    if (paragraph.length) node.append(inline(el("p"), paragraph.join("\n")));
+    paragraph = [];
+    list = null;
+  };
+  for (const line of text.split("\n")) {
+    const item = line.match(/^\s*(?:([-*])|\d+[.)])\s+(.*)$/);
+    const heading = line.match(/^#{1,4}\s+(.*)$/);
+    const quote = line.match(/^>\s?(.*)$/);
+    if (item) {
+      const tag = item[1] ? "UL" : "OL";
+      if (!list || list.tagName !== tag) {
+        flush();
+        list = node.appendChild(el(tag.toLowerCase()));
+      }
+      list.append(inline(el("li"), item[2]));
+    } else if (heading || quote) {
+      flush();
+      node.append(inline(el(heading ? "h3" : "blockquote"), (heading || quote)[1]));
+    } else if (!line.trim()) flush();
+    else {
+      list = null;
+      paragraph.push(line);
+    }
+  }
+  flush();
+}
+
+function markdown(node, text) {
+  node.textContent = "";
+  const parts = text.split(/^\s*```([^\n]*)\n?/m);
+  // [text, language, code, "", text, …]: every block opens and closes with ```
+  for (let i = 0; i < parts.length; i += 4) {
+    prose(node, parts[i]);
+    if (i + 2 < parts.length) node.append(codeBlock(parts[i + 1].trim(), parts[i + 2].replace(/\n$/, "")));
+  }
+}
+
+// -- conversation ------------------------------------------------------------
+const log = $("#log");
+const scroller = $("#scroll");
+const nearBottom = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120;
+const toBottom = () => (scroller.scrollTop = scroller.scrollHeight);
+
+function showEmpty() {
+  $("#empty").classList.toggle("off", log.childElementCount > 0);
+}
+
+function add(node) {
+  const follow = nearBottom();
+  log.append(node);
+  showEmpty();
+  if (follow) toBottom();
+  return node;
+}
+
+const TOOLS = {
+  read_file: ["Read file", "file"], write_file: ["Write file", "pen"], edit_file: ["Edit file", "pen"],
+  list_dir: ["List folder", "folder"], glob: ["Find files", "search"], grep: ["Search code", "search"],
+  run_command: ["Run command", "term"], look: ["Look", "eye"], skill: ["Load skill", "book"],
+};
+const toolCards = {};
+
+function toolCard(id, name, args) {
+  const [verb, symbol] = TOOLS[name] || [name, "bolt"];
+  const detail = args.command || args.path || args.pattern || args.name || args.question || "";
+  const out = el("pre");
+  const card = el("details", { class: "tool" },
+    el("summary", {}, icon(symbol), el("span", { class: "verb", text: verb }), el("span", { class: "target", text: detail }), el("span", { class: "state" })),
+    out);
+  toolCards[id] = { card, out };
+  add(card);
+}
+
+function toolResult(id, ok, text) {
+  const entry = toolCards[id];
+  if (!entry) return;
+  entry.card.classList.add(ok ? "ok" : "bad");
+  entry.out.textContent = text;
+}
+
+function permission(event) {
+  const view = el("pre");
+  const isDiff = event.tool.endsWith("_file") && event.preview.startsWith("---");
+  event.preview.split("\n").forEach((line, i) => {
+    let kind = "";
+    if (isDiff && i < 2) kind = "hunk";
+    else if (isDiff && line.startsWith("@@")) kind = "hunk";
+    else if (isDiff && line.startsWith("+")) kind = "add";
+    else if (isDiff && line.startsWith("-")) kind = "del";
+    view.append(el("span", { class: kind, text: line }));
+  });
+  const answer = (decision) => safe(async () => {
+    await api("/api/permission", { id: event.id, decision });
+    box.remove();
+  });
+  const what = { run_command: "running this command", write_file: "writing this file", edit_file: "editing this file" }[event.tool]
+    || "reading outside the working folder";
+  const box = el("div", { class: "permission" },
+    el("header", {}, icon("shield"), `Allow ${what}?`), view,
+    el("footer", {},
+      el("button", { class: "primary", text: "Allow", onclick: answer("allow") }),
+      el("button", { text: "Always in this chat", onclick: answer("always") }),
+      el("button", { class: "ghost danger", text: "Deny", onclick: answer("deny") })));
+  add(box);
+  box.scrollIntoView({ block: "nearest" });
+}
+
+function userMessage(text) {
+  return el("div", { class: "msg user", text });
+}
+
+function renderChat(messages) {
+  log.textContent = "";
+  Core.busy(false);
+  for (const message of messages) {
+    if (message.role === "user") add(userMessage(message.content));
+    else if (message.role === "assistant") {
+      if (message.content) markdown(add(el("div", { class: "msg assistant" })), message.content);
+      for (const call of message.tool_calls || []) toolCard(call.id, call.name, call.args);
+    } else toolResult(message.id, !message.content.startsWith("Error:"), message.content);
+  }
+  showEmpty();
+  toBottom();
+}
+
+function usage(used, context) {
+  $("#meter").hidden = false;
+  $("#usage").textContent = `${(used / 1000).toFixed(1)}k / ${(context / 1000).toFixed(0)}k tokens`;
+  $("#meter-fill").style.width = Math.min(100, (used / context) * 100) + "%";
+}
+
+// -- bars ------------------------------------------------------------------
+const activeProfile = () => state.config.profiles.find((p) => p.name === state.config.active) || state.config.profiles[0];
+
+async function probe(force = false) {
+  const profile = activeProfile();
+  const key = [profile.name, profile.url, profile.has_key].join("|");
+  if (key === probed && !force) return;
+  probed = key;
+  const dot = $("#status-dot");
+  dot.className = "dot";
+  dot.title = "Checking…";
+  try {
+    await api("/api/profile/inspect", { profile: { ...profile }, old_name: profile.name });
+    if (key !== probed) return;
+    dot.className = "dot ok";
+    dot.title = "The server is responding";
+  } catch (error) {
+    if (key !== probed) return;
+    dot.className = "dot bad";
+    dot.title = error.message;
+  }
+}
+
+function chatGroup(id) {
+  const day = (d) => `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}`;
+  const now = new Date();
+  if (id.startsWith(day(now))) return "Today";
+  now.setDate(now.getDate() - 1);
+  return id.startsWith(day(now)) ? "Yesterday" : "Earlier";
+}
+
+function renderChats() {
+  const items = [];
+  let group = "";
+  for (const chat of state.chats) {
+    const next = chatGroup(chat.id);
+    if (next !== group) items.push(el("li", { class: "group", text: (group = next) }));
+    items.push(el("li", { class: "chat" + (chat.id === state.chat.id ? " current" : "") },
+      el("a", { text: chat.title || "(untitled)", title: chat.title, tabindex: "0",
+        onclick: safe(async () => { await api("/api/chat/open", { id: chat.id }); await refresh(true); }),
+        onkeydown: (e) => e.key === "Enter" && e.target.click() }),
+      el("button", { class: "icon-button", title: "Delete chat", onclick: safe(async () => {
+        if (!(await ask("Delete chat", `“${chat.title}” will be deleted for good.`, "Delete"))) return;
+        await api("/api/chat/delete", { id: chat.id });
+        await refresh(true);
+      }) }, icon("x"))));
+  }
+  $("#chats").replaceChildren(...(items.length ? items : [el("li", { class: "empty-list", text: "No conversations yet." })]));
+  const current = state.chats.find((c) => c.id === state.chat.id);
+  const first = state.chat.messages.find((m) => m.role === "user");
+  $("#chat-title").textContent = current?.title || first?.content.slice(0, 60) || "New chat";
+}
+
+function renderSkills() {
+  const { skills } = state;
+  const filter = $("#skill-filter").value.trim().toLowerCase();
+  $("#skill-count").textContent = skills.length ? `${skills.filter((s) => s.enabled).length}/${skills.length}` : "";
+  const shown = skills.filter((s) => !filter || (s.name + " " + s.description).toLowerCase().includes(filter));
+  const rows = shown.map((skill) => {
+    const box = el("input", { type: "checkbox", onchange: safe(async (e) => {
+      await api("/api/skills/toggle", { names: [skill.name], enabled: e.target.checked });
+      await refresh();
+    }) });
+    box.checked = skill.enabled;
+    const name = el("strong", { text: skill.name });
+    if (skill.partial) name.append(el("span", { class: "tag", text: "partial", title: "Uses another agent's tools; may not work fully" }));
+    return el("li", {}, el("label", { class: "toggle", title: skill.description },
+      el("span", {}, name, el("small", { text: skill.description })), box, el("i")));
+  });
+  const nothing = skills.length ? "No match." : "Sync them from Claude or Codex.";
+  $("#skills").replaceChildren(...(rows.length ? rows : [el("li", { class: "empty-list", text: nothing })]));
+}
+
+function renderSide() {
+  const { config } = state;
+  $("#profile").replaceChildren(...config.profiles.map((p) => el("option", { value: p.name, text: p.name })));
+  $("#profile").value = config.active;
+  if (document.activeElement !== $("#workspace")) $("#workspace").value = config.workspace;
+  $("#workspace").title = config.workspace;
+  $("#free").checked = config.free_mode;
+
+  const profile = activeProfile();
+  const folder = config.workspace.split(/[\\/]/).filter(Boolean).pop();
+  $("#model-name").textContent = [profile.model || profile.name, folder].filter(Boolean).join("  ·  ");
+  const badge = $("#mode-badge");
+  badge.className = config.free_mode ? "badge free" : "badge";
+  badge.replaceChildren(icon(config.free_mode ? "bolt" : "shield"), config.free_mode ? "Free mode" : "Asks first");
+
+  renderChats();
+  renderSkills();
+  renderApp();
+
+  const vision = config.vision;
+  $("#detector").replaceChildren(...state.detectors.map((d) => el("option", { value: d, text: d })));
+  $("#detector").value = vision.detector;
+  $("#confidence").value = vision.confidence;
+  $("#confidence-value").textContent = vision.confidence;
+  for (const box of document.querySelectorAll("[data-vision]")) box.checked = vision[box.dataset.vision];
+  $("#toggle-vision").hidden = !state.vision;
+  if (state.vision) visionStatus(state.vision);
+  probe();
+}
+
+async function refresh(chat = false) {
+  state = await api("/api/state");
+  if (chat) {
+    renderChat(state.chat.messages);
+    $("#meter").hidden = true;
+  }
+  renderSide();
+}
+
+function busy(value) {
+  streaming = value;
+  Core.busy(value);
+  if (value) Core.burst();
+  $("#send").hidden = value;
+  $("#stop").hidden = !value;
+}
+
+async function send(text, attached) {
+  busy(true);
+  add(userMessage(text + (attached.length ? `\n[${attached.length} image(s)]` : "")));
+  toBottom();
+  let mini = null;
+  const waiting = add(el("div", { class: "typing", title: "Thinking" }, el("canvas", { class: "core-mini" })));
+  mini = Core.add(waiting.firstChild, 90);
+  let answer = null, answerText = "", thinking = null, frame = 0;
+  // Redraw the markdown at most once per frame
+  const draw = () => {
+    frame = 0;
+    if (!answer) return;
+    const follow = nearBottom();
+    markdown(answer, answerText);
+    if (follow) toBottom();
+  };
+  try {
+    const response = await fetch("/api/chat", {
+      method: "POST",
+      headers: { "X-Panoptes-Token": token },
+      body: JSON.stringify({ text, images: attached }),
+    });
+    if (!response.ok) throw new Error((await response.json()).error);
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += value;
+      const lines = buffer.split("\n");
+      buffer = lines.pop();
+      for (const line of lines) {
+        if (!line) continue;
+        const event = JSON.parse(line);
+        if (event.type !== "ping") waiting.remove();
+        if (event.type === "text") {
+          if (!answer) answer = add(el("div", { class: "msg assistant" }));
+          answerText += event.text;
+          if (!frame) frame = requestAnimationFrame(draw);
+        } else if (event.type === "thinking") {
+          if (!thinking) {
+            thinking = el("div");
+            add(el("details", { class: "thinking" }, el("summary", { text: "Reasoning" }), thinking));
+          }
+          thinking.append(event.text);
+        } else if (event.type === "message_end") {
+          // A tool call written as text is removed from the message here
+          cancelAnimationFrame(frame);
+          frame = 0;
+          if (answer) event.content ? markdown(answer, event.content) : answer.remove();
+          answer = thinking = null;
+          answerText = "";
+        } else if (event.type === "tool") toolCard(event.id, event.name, event.args);
+        else if (event.type === "tool_result") {
+          toolResult(event.id, event.ok, event.text);
+          add(waiting);
+        } else if (event.type === "permission") permission(event);
+        else if (event.type === "notice") add(el("div", { class: "notice", text: event.text }));
+        else if (event.type === "error") {
+          add(el("div", { class: "notice error", text: event.text }));
+          $("#log-alert").hidden = false;
+        }
+        else if (event.type === "usage") usage(event.used, event.context);
+      }
+    }
+  } catch (error) {
+    add(el("div", { class: "notice error", text: error.message }));
+  } finally {
+    cancelAnimationFrame(frame);
+    draw();
+    waiting.remove();
+    Core.remove(mini);
+    busy(false);
+    document.querySelectorAll(".permission").forEach((n) => n.remove());
+    await refresh().catch((e) => toast(e.message, true));
+  }
+}
+
+// -- composer ---------------------------------------------------------------
+const input = $("#input");
+function grow() {
+  input.style.height = "auto";
+  input.style.height = input.scrollHeight + "px";
+}
+input.addEventListener("input", grow);
+$("#composer").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const text = input.value.trim();
+  if (streaming || (!text && !images.length)) return;
+  const attached = images;
+  images = [];
+  $("#thumbs").textContent = "";
+  input.value = "";
+  grow();
+  send(text, attached);
+});
+input.addEventListener("keydown", (event) => {
+  const sends = state?.app.enter_sends ? !event.shiftKey : event.ctrlKey;
+  if (event.key === "Enter" && sends && !event.isComposing) {
+    event.preventDefault();
+    $("#composer").requestSubmit();
+  }
+});
+$("#stop").onclick = safe(() => api("/api/stop", {}));
+for (const card of document.querySelectorAll("[data-prompt]")) {
+  card.onclick = () => {
+    input.value = card.dataset.prompt;
+    grow();
+    input.focus();
+  };
+}
+
+function attach(file) {
+  if (!file.type.startsWith("image/")) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    const data = reader.result.split(",")[1];
+    images.push(data);
+    $("#thumbs").append(el("img", { src: reader.result, title: "Remove", alt: "Attached image", onclick: (e) => {
+      images.splice(images.indexOf(data), 1);
+      e.target.remove();
+    } }));
+  };
+  reader.readAsDataURL(file);
+}
+$("#file").onchange = (e) => { [...e.target.files].forEach(attach); e.target.value = ""; };
+document.addEventListener("paste", (e) => [...e.clipboardData.files].forEach(attach));
+
+// -- sidebar settings -----------------------------------------------------------------
+const settings = (body) => safe(async () => { await api("/api/settings", body); await refresh(); })();
+$("#profile").onchange = (e) => settings({ active: e.target.value });
+$("#set-workspace").onclick = () => settings({ workspace: $("#workspace").value });
+$("#workspace").addEventListener("keydown", (e) => e.key === "Enter" && settings({ workspace: e.target.value }));
+$("#free").onchange = safe(async (e) => {
+  const on = e.target.checked;
+  if (on && !(await ask("Turn on free mode", "The model will edit files and run commands without asking. Commands cannot be undone.", "Turn on"))) {
+    e.target.checked = false;
+    return;
+  }
+  settings({ free_mode: on });
+});
+
+const newChat = safe(async () => { await api("/api/chat/new", {}); await refresh(true); input.focus(); });
+$("#new-chat").onclick = newChat;
+document.addEventListener("keydown", (e) => {
+  if (e.ctrlKey && e.key.toLowerCase() === "k") {
+    e.preventDefault();
+    newChat();
+  }
+});
+$("#undo").onclick = safe(async () => toast((await api("/api/undo", {})).message));
+
+for (const tab of document.querySelectorAll("[data-tab]")) {
+  tab.onclick = () => {
+    for (const other of document.querySelectorAll("[data-tab]")) {
+      other.setAttribute("aria-selected", other === tab);
+      $("#tab-" + other.dataset.tab).hidden = other !== tab;
+    }
+  };
+}
+$("#skill-filter").oninput = () => state && renderSkills();
+
+for (const button of document.querySelectorAll("[data-sync]")) {
+  button.onclick = safe(async () => {
+    const origin = button.dataset.sync;
+    button.disabled = true;
+    try {
+      const r = (await api("/api/skills/sync", { origins: [origin] }))[origin];
+      const total = r.new.length + r.updated.length + r.same.length + r.kept.length;
+      toast(total || r.failed.length
+        ? `${origin}: ${r.new.length} new, ${r.updated.length} updated, ${r.same.length} unchanged, ${r.kept.length} kept (yours)` + (r.failed.length ? "\nFailed:\n" + r.failed.join("\n") : "")
+        : `No ${origin} skills found on this PC`);
+      await refresh();
+    } finally {
+      button.disabled = false;
+    }
+  });
+}
+const toggleAll = (enabled) => safe(async () => {
+  await api("/api/skills/toggle", { names: state.skills.map((s) => s.name), enabled });
+  await refresh();
+});
+$("#all-on").onclick = toggleAll(true);
+$("#all-off").onclick = toggleAll(false);
+
+// -- model profiles ----------------------------------------------------------------
+const form = $("#profile-form");
+function probeText(text, kind = "") {
+  $("#probe").textContent = text;
+  $("#probe").className = kind;
+}
+function openProfile(profile) {
+  editing = profile ? profile.name : null;
+  form.reset();
+  const data = profile || { name: "", type: "openai", url: "http://localhost:8080/v1", model: "", context: 32768 };
+  for (const key of ["name", "type", "url", "model", "context"]) form.elements[key].value = data[key];
+  form.elements.tools.value = data.tools || "native";
+  form.elements.vision.checked = !!data.vision;
+  form.elements.key.placeholder = data.has_key ? "Stored. Leave empty to keep it" : "Only if the server asks for one";
+  $("#delete-profile").hidden = !profile;
+  probeText("");
+  $("#models").textContent = "";
+  $("#dialog").showModal();
+}
+const formProfile = () => ({ ...Object.fromEntries(new FormData(form)), vision: form.elements.vision.checked });
+$("#edit-profile").onclick = () => openProfile(activeProfile());
+$("#new-profile").onclick = () => openProfile(null);
+$("#cancel").onclick = () => $("#dialog").close();
+form.addEventListener("submit", (e) => e.preventDefault());
+$("#save").onclick = async () => {
+  if (!form.reportValidity()) return;
+  try {
+    const profile = formProfile();
+    await api("/api/profile", { profile, old_name: editing });
+    await api("/api/settings", { active: profile.name.trim() });
+    $("#dialog").close();
+    probed = "";
+    await refresh();
+  } catch (error) { probeText(error.message, "bad"); }
+};
+$("#delete-profile").onclick = safe(async () => {
+  const name = editing;
+  $("#dialog").close();
+  if (!(await ask("Delete model", `The configuration of “${name}” will be deleted.`, "Delete"))) return;
+  await api("/api/profile/delete", { name });
+  await refresh();
+});
+$("#test").onclick = async () => {
+  probeText("Connecting…");
+  try {
+    const result = await api("/api/profile/inspect", { profile: formProfile(), old_name: editing });
+    $("#models").replaceChildren(...result.models.map((m) => el("option", { value: m })));
+    if (result.context) form.elements.context.value = result.context;
+    if (!form.elements.model.value && result.models.length === 1) form.elements.model.value = result.models[0];
+    probeText(`Connected. ${result.models.length} model(s): ${result.models.slice(0, 8).join(", ")}`
+      + (result.context ? `. Server context: ${result.context}` : ""), "ok");
+  } catch (error) { probeText(error.message, "bad"); }
+};
+
+// -- vision ------------------------------------------------------------------
+let frameURL = null;
+function visionStatus(status) {
+  state.vision = status;
+  $("#cam").textContent = status.running ? "Turn off" : "Turn on";
+  $("#vision-status").textContent = status.error || (status.phone_url ? `Open on the iPhone: ${status.phone_url}` : status.running ? "Opening the camera…" : "Camera off");
+  $("#labels").replaceChildren(...Object.entries(status.labels).map(([k, n]) => el("span", { text: `${n} × ${k}` })));
+  if (!status.running) $("#live").hidden = true;
+  if (!status.phone_url) $("#qr").hidden = true;
+}
+async function blob(path) {
+  const response = await fetch(path, { headers: { "X-Panoptes-Token": token } });
+  return response.ok ? URL.createObjectURL(await response.blob()) : null;
+}
+async function poll() {
+  let wait = 1000;
+  try {
+    if (state && state.vision && !$("#vision").hidden) {
+      visionStatus(await api("/api/vision/status"));
+      if (state.vision.running) {
+        wait = 100;
+        const url = await blob("/api/vision/frame");
+        if (url) {
+          if (frameURL) URL.revokeObjectURL(frameURL);
+          $("#live").src = frameURL = url;
+          $("#live").hidden = false;
+          $("#qr").hidden = true;
+        } else if (state.vision.phone_url && $("#qr").hidden) {
+          const qr = await blob("/api/vision/qr");
+          if (qr) { $("#qr").src = qr; $("#qr").hidden = false; }
+          wait = 1000;
+        }
+      }
+    }
+  } catch { wait = 3000; }
+  setTimeout(poll, wait);
+}
+$("#toggle-vision").onclick = () => ($("#vision").hidden = !$("#vision").hidden);
+$("#close-vision").onclick = () => ($("#vision").hidden = true);
+$("#cam").onclick = safe(async () => {
+  if (state.vision.running) await api("/api/vision/stop", {});
+  else await api("/api/vision/start", { source: $("#source").value });
+  visionStatus(await api("/api/vision/status"));
+});
+$("#look").onclick = safe(async () => {
+  $("#report").textContent = "Looking… (the first time loads the models)";
+  try { $("#report").textContent = (await api("/api/vision/look", {})).text; }
+  catch (error) { $("#report").textContent = error.message; }
+});
+$("#detector").onchange = (e) => settings({ vision: { detector: e.target.value } });
+$("#confidence").oninput = (e) => ($("#confidence-value").textContent = e.target.value);
+$("#confidence").onchange = (e) => settings({ vision: { confidence: e.target.value } });
+for (const box of document.querySelectorAll("[data-vision]"))
+  box.onchange = () => settings({ vision: { [box.dataset.vision]: box.checked } });
+
+// -- app settings ------------------------------------------------------------
+function renderApp() {
+  const app = state.app;
+  for (const field of document.querySelectorAll("[data-app]")) {
+    if (field.type === "checkbox") field.checked = app[field.dataset.app];
+    else if (document.activeElement !== field) field.value = app[field.dataset.app];
+  }
+  $("#data-folder").textContent = app.data_folder;
+  $("#version").textContent = `Version ${app.version}`;
+  $(".hint").hidden = !app.enter_sends;
+  Core.mode(app.animations);
+  document.body.classList.toggle("still", app.animations === "off");
+  Core.still();
+}
+for (const field of document.querySelectorAll("[data-app]")) {
+  field.onchange = safe(async () => {
+    const value = field.type === "checkbox" ? field.checked : field.value;
+    try { await api("/api/app-settings", { [field.dataset.app]: value }); }
+    finally { await refresh(); }
+  });
+}
+$("#open-settings").onclick = () => $("#settings").showModal();
+$("#settings-close").onclick = () => $("#settings").close();
+$("#make-shortcut").onclick = safe(async () => toast("Shortcut created: " + (await api("/api/system/shortcut", {})).path));
+$("#open-folder").onclick = safe(() => api("/api/system/folder", {}));
+let closed = false;
+$("#quit").onclick = safe(async () => {
+  $("#settings").close();
+  if (!(await ask("Quit Panoptes", "The agent, the camera and the image model will stop.", "Quit"))) return;
+  closed = true;
+  await api("/api/system/quit", {});
+  window.close();
+  goodbye("Panoptes has quit. You can close this window.");
+});
+function goodbye(text) {
+  document.body.replaceChildren(el("div", { class: "goodbye", text }));
+}
+
+// -- logs --------------------------------------------------------------------
+let logSource = "app", logOffset = -1, logTimer = 0;
+async function readLog() {
+  clearTimeout(logTimer);
+  if ($("#logs").hidden) return;
+  const source = logSource;
+  try {
+    const data = await api(`/api/logs?source=${source}&after=${logOffset}`);
+    if (source === logSource && data.text) {
+      const view = $("#log-text");
+      const follow = view.scrollHeight - view.scrollTop - view.clientHeight < 40;
+      view.textContent = (view.textContent + data.text).slice(-120000);
+      if (follow) view.scrollTop = view.scrollHeight;
+    }
+    if (source === logSource) logOffset = data.offset;
+  } catch { /* the server is gone: keep what is on screen */ }
+  logTimer = setTimeout(readLog, 1000);
+}
+function showLog(source) {
+  logSource = source;
+  logOffset = -1;
+  $("#log-text").textContent = "";
+  for (const tab of document.querySelectorAll("[data-source]")) tab.setAttribute("aria-selected", tab.dataset.source === source);
+  readLog();
+}
+$("#open-logs").onclick = () => {
+  $("#logs").hidden = !$("#logs").hidden;
+  $("#log-alert").hidden = true;
+  if (!$("#logs").hidden) showLog(logSource);
+};
+$("#logs-close").onclick = () => ($("#logs").hidden = true);
+for (const tab of document.querySelectorAll("[data-source]")) tab.onclick = () => showLog(tab.dataset.source);
+$("#logs-copy").onclick = safe(async () => {
+  await navigator.clipboard.writeText($("#log-text").textContent);
+  toast("Log copied");
+});
+$("#logs-terminal").onclick = safe(() => api("/api/system/terminal", {}));
+
+function report(message) {
+  $("#log-alert").hidden = false;
+  api("/api/log-client", { message }).catch(() => {});
+}
+addEventListener("error", (e) => report(`${e.message} (${e.filename}:${e.lineno})`));
+addEventListener("unhandledrejection", (e) => report(String(e.reason)));
+
+// Tells the server a window is open; it closes itself when the last one goes away
+async function presence() {
+  let failures = 0;
+  while (!closed && failures < 5) {
+    try {
+      const response = await fetch("/api/presence", { headers: { "X-Panoptes-Token": token } });
+      if (!response.ok) break;
+      const reader = response.body.getReader();
+      while (!(await reader.read()).done) failures = 0;
+    } catch { /* retried below */ }
+    failures++;
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  if (!closed) goodbye("Panoptes is not running. Open it again from its shortcut or panoptes.bat.");
+}
+
+Core.add($("#core-hero"), 1300);
+Core.add($("#core-small"), 110);
+safe(() => refresh(true))();
+presence();
+poll();

@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.pyc
+weights/
+captures/
+capturas/
+*.log
+*.key
+*.crt
+*.pem
+.env
+# local, not part of the project
+/CLAUDE.md
+/ejecutar.bat
