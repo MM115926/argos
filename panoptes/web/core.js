@@ -4,7 +4,7 @@ const Core = (() => {
   const TAU = Math.PI * 2;
   const COLORS = ["255,184,76", "255,92,138", "164,108,255", "72,214,255"];
   const cores = [];
-  let mode = "full", energy = 0, target = 0, burst = 0, last = 0, clock = 0;
+  let mode = "full", energy = 0, target = 0, burst = 0, swell = 0, last = 0, clock = 0;
 
   const sprites = COLORS.map((color) => {
     const c = document.createElement("canvas");
@@ -53,6 +53,9 @@ const Core = (() => {
       this.shape = 0;
       this.since = 0;
       this.angle = 0;
+      this.phase = 0;
+      this.mix = 1;
+      this.bolts = [];
       this.pointer = null;
       this.p = Array.from({ length: count }, (_, i) => ({
         x: Math.random() * 4 - 2, y: Math.random() * 4 - 2, z: Math.random() * 4 - 2,
@@ -64,17 +67,30 @@ const Core = (() => {
         this.pointer = [(e.clientX - box.left) / box.width - 0.5, (e.clientY - box.top) / box.height - 0.5];
       });
       canvas.addEventListener("pointerleave", () => (this.pointer = null));
-      canvas.addEventListener("click", () => { this.next(); burst = 1; });
+      canvas.addEventListener("click", () => { this.next(); swell = 1; });
     }
 
     aim() {
       this.goal = this.p.map((_, i) => SHAPES[this.shape](i, this.count));
+      this.from = this.goal;
+    }
+
+    // Morph from wherever the swarm is heading now, so a change never jumps
+    next() {
+      const now = this.p.map((_, i) => this.target(i));
+      this.shape = (this.shape + 1) % SHAPES.length;
+      this.aim();
+      this.from = now;
+      this.mix = 0;
       this.since = 0;
     }
 
-    next() {
-      this.shape = (this.shape + 1) % SHAPES.length;
-      this.aim();
+    // Particle i leaves a little later than the previous one and eases in and out
+    target(i) {
+      const delay = (i / this.count) * 0.35;
+      const k = Math.min(1, Math.max(0, (this.mix - delay) / 0.65)), e = k * k * (3 - 2 * k);
+      const a = this.from[i], b = this.goal[i];
+      return [a[0] + (b[0] - a[0]) * e, a[1] + (b[1] - a[1]) * e, a[2] + (b[2] - a[2]) * e];
     }
 
     draw(dt) {
@@ -91,13 +107,15 @@ const Core = (() => {
       g.globalCompositeOperation = "lighter";
 
       this.since += dt;
-      if (this.since > (energy > 0.5 ? 1.6 : 4.5)) this.next();
-      this.angle += dt * (0.35 + energy * 1.8);
+      this.mix = Math.min(1, this.mix + dt / (3.4 - energy * 1.4));
+      if (this.mix === 1 && this.since > 6 - energy * 2.5) this.next();
+      this.angle += dt * (0.3 + energy * 1.1);
+      this.phase += dt * (1.6 + energy * 3.5); // accumulated, so a speed change does not skip
       const size = Math.min(width, height), radius = size * 0.34, cx = width / 2, cy = height / 2;
       const big = size > 100;
       const cos = Math.cos(this.angle), sin = Math.sin(this.angle);
       const tilt = 0.45 + Math.sin(clock * 0.4) * 0.35, ct = Math.cos(tilt), st = Math.sin(tilt);
-      const beat = 1 + Math.sin(clock * (2 + energy * 7)) * (0.025 + energy * 0.06);
+      const beat = 1 + Math.sin(this.phase) * (0.02 + energy * 0.04) + burst * 0.16;
 
       // glowing heart
       const heart = g.createRadialGradient(cx, cy, 0, cx, cy, radius * (0.75 + energy * 0.35) * beat);
@@ -109,16 +127,12 @@ const Core = (() => {
 
       const dots = [];
       for (let i = 0; i < this.count; i++) {
-        const p = this.p[i], t = this.goal[i];
+        const p = this.p[i], t = this.target(i);
         // spring towards the shape, with turbulence while working
-        p.vx += (t[0] - p.x) * 0.055; p.vy += (t[1] - p.y) * 0.055; p.vz += (t[2] - p.z) * 0.055;
+        p.vx += (t[0] - p.x) * 0.03; p.vy += (t[1] - p.y) * 0.03; p.vz += (t[2] - p.z) * 0.03;
         const shake = 0.0025 + energy * 0.012;
         p.vx += Math.sin(clock * 3 + p.phase) * shake;
         p.vy += Math.cos(clock * 2.3 + p.phase * 1.7) * shake;
-        if (burst > 0.98) {
-          const k = 0.12 + Math.random() * 0.14;
-          p.vx += p.x * k; p.vy += p.y * k; p.vz += p.z * k;
-        }
         p.vx *= 0.84; p.vy *= 0.84; p.vz *= 0.84;
         p.x += p.vx; p.y += p.vy; p.z += p.vz;
 
@@ -140,40 +154,26 @@ const Core = (() => {
         g.drawImage(sprites[color], x - s / 2, y - s / 2, s, s);
       }
 
-      // orbit rings with comets
+      // lightning between particles, fading in and out
       g.globalAlpha = 1;
-      for (let ring = 0; ring < 3; ring++) {
-        const r = radius * (1.18 + ring * 0.13), squash = 0.22 + ring * 0.14;
-        const turn = ring * 2.1 + clock * (ring % 2 ? -0.22 : 0.17);
-        g.strokeStyle = `rgba(${COLORS[(ring + 1) % 4]},0.13)`;
-        g.lineWidth = 1;
-        g.beginPath();
-        g.ellipse(cx, cy, r, r * squash, turn, 0, TAU);
-        g.stroke();
-        const head = clock * (0.9 + ring * 0.35) * (1 + energy * 2.5) * (ring % 2 ? -1 : 1);
-        for (let tail = 0; tail < (big ? 14 : 5); tail++) {
-          const a = head - tail * 0.045 * (ring % 2 ? -1 : 1);
-          const ex = Math.cos(a) * r, ey = Math.sin(a) * r * squash;
-          const s = (big ? size * 0.05 : size * 0.17) * (1 - tail / 16);
-          g.globalAlpha = 1 - tail / (big ? 14 : 5);
-          g.drawImage(sprites[(ring + 1) % 4], cx + ex * Math.cos(turn) - ey * Math.sin(turn) - s / 2,
-            cy + ex * Math.sin(turn) + ey * Math.cos(turn) - s / 2, s, s);
-        }
+      if (big && Math.random() < dt * (0.5 + energy * 7)) {
+        this.bolts.push({
+          a: (Math.random() * this.count) | 0, z: (Math.random() * this.count) | 0, age: 0,
+          color: COLORS[(Math.random() * 4) | 0],
+          kinks: Array.from({ length: 6 }, () => [(Math.random() - 0.5) * 16, (Math.random() - 0.5) * 16]),
+        });
       }
-
-      // lightning between particles
-      g.globalAlpha = 1;
-      const bolts = big ? (energy > 0.5 ? 7 : Math.random() < 0.06 ? 1 : 0) : 0;
-      for (let b = 0; b < bolts; b++) {
-        const a = dots[(Math.random() * this.count) | 0], z = dots[(Math.random() * this.count) | 0];
-        g.strokeStyle = `rgba(${COLORS[(Math.random() * 4) | 0]},0.55)`;
+      this.bolts = this.bolts.filter((bolt) => (bolt.age += dt) < 0.8);
+      for (const bolt of this.bolts) {
+        const a = dots[bolt.a], z = dots[bolt.z];
+        g.strokeStyle = `rgba(${bolt.color},${0.5 * Math.sin((Math.PI * bolt.age) / 0.8)})`;
         g.lineWidth = 0.8;
         g.beginPath();
         g.moveTo(a[0], a[1]);
-        for (let s = 1; s < 7; s++) {
-          const k = s / 7;
-          g.lineTo(a[0] + (z[0] - a[0]) * k + (Math.random() - 0.5) * 16, a[1] + (z[1] - a[1]) * k + (Math.random() - 0.5) * 16);
-        }
+        bolt.kinks.forEach(([dx, dy], s) => {
+          const k = (s + 1) / 7;
+          g.lineTo(a[0] + (z[0] - a[0]) * k + dx, a[1] + (z[1] - a[1]) * k + dy);
+        });
         g.lineTo(z[0], z[1]);
         g.stroke();
       }
@@ -188,15 +188,16 @@ const Core = (() => {
     last = now;
     if (mode === "off") return;
     clock += dt;
-    energy += (target - energy) * 0.08;
+    energy += (target - energy) * 0.025;
+    swell *= Math.exp(-dt * 3); // a pulse that swells and settles over about a second
+    burst += (swell - burst) * 0.12;
     for (const core of cores) core.draw(dt);
-    burst = Math.max(0, burst - 0.5);
   }
   requestAnimationFrame(frame);
 
   // A still picture when animations are off
   function still() {
-    burst = 0;
+    burst = swell = 0;
     for (let i = 0; i < 40; i++) for (const core of cores) core.draw(0);
   }
 
@@ -211,7 +212,7 @@ const Core = (() => {
       if (at >= 0) cores.splice(at, 1);
     },
     busy(value) { target = value ? 1 : 0; },
-    burst() { burst = 1; },
+    burst() { swell = 1; },
     mode(value) {
       if (value === mode) return;
       mode = value;
