@@ -234,7 +234,7 @@ dialog .toggle { margin-top: 8px; }
 body.still * { animation: none !important; transition: none !important; }
 
 /* animated core */
-.core-hero { width: min(440px, 90%); height: clamp(180px, 38vh, 340px); margin-bottom: 4px; cursor: pointer; }
+.core-hero { width: min(440px, 90%); height: clamp(180px, 38vh, 340px); margin-bottom: 4px; cursor: pointer; -webkit-mask-image: radial-gradient(closest-side, #000 78%, transparent); mask-image: radial-gradient(closest-side, #000 78%, transparent); }
 .suggestions { margin-top: 20px; }
 #empty h2 { background: linear-gradient(100deg, #ffb84c, #ff5c8a, #a46cff, #48d6ff, #ffb84c); background-size: 300% 100%; -webkit-background-clip: text; background-clip: text; color: transparent; animation: hue 9s linear infinite; }
 @keyframes hue { to { background-position: 300% 0; } }

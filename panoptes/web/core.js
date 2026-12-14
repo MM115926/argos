@@ -56,9 +56,10 @@ const Core = (() => {
       this.phase = 0;
       this.mix = 1;
       this.bolts = [];
+      this.born = 0;
       this.pointer = null;
       this.p = Array.from({ length: count }, (_, i) => ({
-        x: Math.random() * 4 - 2, y: Math.random() * 4 - 2, z: Math.random() * 4 - 2,
+        x: Math.random() * 0.3 - 0.15, y: Math.random() * 0.3 - 0.15, z: Math.random() * 0.3 - 0.15,
         vx: 0, vy: 0, vz: 0, color: Math.floor((i / count) * COLORS.length), phase: Math.random() * TAU,
       }));
       this.aim();
@@ -107,11 +108,12 @@ const Core = (() => {
       g.globalCompositeOperation = "lighter";
 
       this.since += dt;
+      this.born = Math.min(1, this.born + dt / 1.8);
       this.mix = Math.min(1, this.mix + dt / (3.4 - energy * 1.4));
       if (this.mix === 1 && this.since > 6 - energy * 2.5) this.next();
       this.angle += dt * (0.3 + energy * 1.1);
       this.phase += dt * (1.6 + energy * 3.5); // accumulated, so a speed change does not skip
-      const size = Math.min(width, height), radius = size * 0.34, cx = width / 2, cy = height / 2;
+      const size = Math.min(width, height), radius = size * 0.3, cx = width / 2, cy = height / 2;
       const big = size > 100;
       const cos = Math.cos(this.angle), sin = Math.sin(this.angle);
       const tilt = 0.45 + Math.sin(clock * 0.4) * 0.35, ct = Math.cos(tilt), st = Math.sin(tilt);
@@ -150,7 +152,7 @@ const Core = (() => {
 
       for (const [x, y, depth, color] of dots) {
         const s = (big ? size * 0.028 : size * 0.13) * depth * depth;
-        g.globalAlpha = Math.min(1, 0.25 + depth * depth * 0.55);
+        g.globalAlpha = Math.min(1, 0.25 + depth * depth * 0.55) * this.born;
         g.drawImage(sprites[color], x - s / 2, y - s / 2, s, s);
       }
 
@@ -198,7 +200,8 @@ const Core = (() => {
   // A still picture when animations are off
   function still() {
     burst = swell = 0;
-    for (let i = 0; i < 40; i++) for (const core of cores) core.draw(0);
+    for (const core of cores) core.born = 1;
+    for (let i = 0; i < 90; i++) for (const core of cores) core.draw(0);
   }
 
   return {
