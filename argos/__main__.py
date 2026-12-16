@@ -56,7 +56,7 @@ def main():
     existing = running_instance(runtime)
     if existing:
         if not args.no_window:
-            desktop.open_window(existing)
+            desktop.open_window(existing, config.home / "browser")
         return
 
     applog.setup(config.home)
@@ -67,7 +67,7 @@ def main():
     log.info("Argos started on port %d", port)
     hidden = args.no_window or (args.startup and config.data["app"]["start_minimized"])
     if not hidden:
-        desktop.open_window(window_url(port, app.token))
+        desktop.open_window(window_url(port, app.token), config.home / "browser")
 
     def watch():
         start = time.monotonic()

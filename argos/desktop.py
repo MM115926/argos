@@ -92,9 +92,12 @@ def browser():
     return None
 
 
-def open_window(url):
+def open_window(url, profile):
+    """A browser of its own: the user's extensions would load into it too otherwise."""
     program = browser()
     if program:
-        subprocess.Popen([program, f"--app={url}"])
+        subprocess.Popen([program, f"--app={url}", f"--user-data-dir={profile}", "--disable-extensions",
+                          "--no-first-run", "--no-default-browser-check", "--disable-sync",
+                          "--disable-background-networking", "--disable-component-update"])
     else:
         webbrowser.open(url)
