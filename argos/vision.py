@@ -300,7 +300,8 @@ class Vision:
 
 
 def encode(frame):
-    cv2 = _detector_module().cv2
+    import cv2  # not the detector module: images alone must not load torch (1.5 GB)
+
     k = min(1024 / max(frame.shape[:2]), 1.0)
     small = cv2.resize(frame, None, fx=k, fy=k) if k < 1 else frame
     return base64.b64encode(cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, 85])[1].tobytes()).decode()
@@ -308,16 +309,17 @@ def encode(frame):
 
 def video_frames(data, suffix, count=8):
     """Frames spread over an uploaded video."""
-    module = _detector_module()
+    import cv2
+
     handle, path = tempfile.mkstemp(suffix=suffix)
     try:
         with os.fdopen(handle, "wb") as file:
             file.write(data)
-        capture = module.cv2.VideoCapture(path)
-        total = int(capture.get(module.cv2.CAP_PROP_FRAME_COUNT))
+        capture = cv2.VideoCapture(path)
+        total = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
         frames = []
         for number in range(count):
-            capture.set(module.cv2.CAP_PROP_POS_FRAMES, max(total - 1, 0) * number // max(count - 1, 1))
+            capture.set(cv2.CAP_PROP_POS_FRAMES, max(total - 1, 0) * number // max(count - 1, 1))
             ok, frame = capture.read()
             if ok:
                 frames.append(frame)
@@ -331,9 +333,11 @@ def video_frames(data, suffix, count=8):
 
 def decode(data):
     """Uploaded image (any format, base64) -> BGR frame."""
-    module = _detector_module()
-    buffer = module.np.frombuffer(base64.b64decode(data), module.np.uint8)
-    frame = module.cv2.imdecode(buffer, module.cv2.IMREAD_COLOR) if buffer.size else None
+    import cv2
+    import numpy
+
+    buffer = numpy.frombuffer(base64.b64decode(data), numpy.uint8)
+    frame = cv2.imdecode(buffer, cv2.IMREAD_COLOR) if buffer.size else None
     if frame is None:
         raise ValueError("That is not an image I can read")
     return frame

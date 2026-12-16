@@ -27,6 +27,19 @@ def size(message):
         + 1200 * len(message.get("images") or [])
 
 
+def _shorten(message, keep):
+    """A copy with long results and long arguments (whole files) cut down to keep characters."""
+    note = "\n… [trimmed: out of context]"
+    if message["role"] == "tool" and len(message["content"]) > keep + 100:
+        return {**message, "content": message["content"][:keep] + note}
+    if message.get("tool_calls"):
+        return {**message, "tool_calls": [
+            {**call, "args": {k: v[:keep] + note if isinstance(v, str) and len(v) > keep + 100 else v
+                              for k, v in call["args"].items()}}
+            for call in message["tool_calls"]]}
+    return message
+
+
 def fit(messages, budget):
     """Trim a copy of the history so it fits. The original is untouched."""
     messages = [dict(m) for m in messages]
@@ -34,29 +47,38 @@ def fit(messages, budget):
     def total():
         return sum(size(m) for m in messages)
 
-    last_user = max((i for i, m in enumerate(messages) if m["role"] == "user"), default=0)
-    # 1) old results and images; the last four messages are kept
-    for message in messages[:-4]:
-        if total() <= budget:
+    if total() <= budget:
+        return messages, False
+    # Once full, make some spare room, or every step afterwards has to trim again
+    target = int(budget * 0.8)
+    # 1) old results, arguments and images; the last four messages are kept
+    for i in range(len(messages) - 4):
+        if total() <= target:
             return messages, False
-        message.pop("images", None)
-        if message["role"] == "tool" and len(message["content"]) > 300:
-            message["content"] = message["content"][:200] + "\n… [old result trimmed]"
+        messages[i].pop("images", None)
+        messages[i] = _shorten(messages[i], 200)
     # 2) whole old turns
     dropped = False
-    while total() > budget and last_user > 0:
-        cut = next((i for i in range(1, last_user + 1) if messages[i]["role"] == "user"), last_user)
-        del messages[:cut]
-        last_user -= cut
+    last_user = max((i for i, m in enumerate(messages) if m["role"] == "user"), default=0)
+    while total() > target and last_user > 0:
+        end = next((i for i in range(1, last_user + 1) if messages[i]["role"] == "user"), last_user)
+        del messages[:end]
+        last_user -= end
         dropped = True
-    # 3) one huge turn: trim its oldest results without breaking call/result pairs
-    for message in messages:
+    # 3) one long turn: its oldest steps, each a call together with its results. The request stays
+    while total() > target:
+        steps = [i for i, m in enumerate(messages) if m["role"] == "assistant"]
+        if len(steps) < 2:
+            break
+        del messages[steps[0]:steps[1]]
+        dropped = True
+    # 4) what is left is still too big
+    for i in range(len(messages)):
         if total() <= budget:
             break
-        if message["role"] == "tool" and len(message["content"]) > 600:
-            message["content"] = message["content"][:500] + "\n… [trimmed: out of context]"
-    if dropped:
-        messages[0]["content"] = "[Older messages were omitted: out of context]\n" + messages[0]["content"]
+        messages[i] = _shorten(messages[i], 500)
+    if dropped and messages:
+        messages[0]["content"] = "[Earlier messages were omitted]\n" + messages[0]["content"]
     return messages, dropped
 
 
@@ -355,7 +377,8 @@ class Agent:
 
     def _summarize(self, profile, history, omitted, emit):
         """Old messages no longer fit: keep what matters of them instead of just dropping them."""
-        if omitted > self.summarized:
+        # Not at every step: a summary costs a whole request
+        if omitted >= self.summarized + (8 if self.summary else 1):
             emit({"type": "notice", "text": "Context full: summarizing the oldest messages"})
             old = "\n".join(f"{m['role']}: {m.get('content') or ''}"[:600]
                             + "".join(f" [{c['name']} {json.dumps(c['args'])[:200]}]" for c in m.get("tool_calls") or [])

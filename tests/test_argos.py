@@ -805,6 +805,33 @@ class Extras(Base):
         self.assertIn("smaller pieces", sent[-1]["content"])
         self.assertNotIn("xxxx", json.dumps(sent))
 
+    def test_one_long_turn_is_made_to_fit(self):
+        messages = [{"role": "user", "content": "build the game"}]
+        for n in range(32):
+            call = {"id": f"c{n}", "name": "write_file", "args": {"path": f"{n}.js", "content": "x" * 3000}}
+            messages += [{"role": "assistant", "content": "", "tool_calls": [call]},
+                         {"role": "tool", "id": f"c{n}", "name": "write_file", "content": "Wrote it " * 100}]
+        history, dropped = agent_module.fit(messages, 3000)
+        self.assertLessEqual(sum(agent_module.size(m) for m in history), 3000)
+        self.assertTrue(dropped)
+        self.assertIn("build the game", history[0]["content"])
+        asked = [c["id"] for m in history for c in m.get("tool_calls") or []]
+        self.assertEqual(asked, [m["id"] for m in history if m["role"] == "tool"])
+        self.assertEqual(asked[-1], "c31")
+        self.assertEqual(len(messages[1]["tool_calls"][0]["args"]["content"]), 3000)
+
+    def test_opening_an_image_does_not_load_the_detectors(self):
+        code = ("import sys, base64, numpy; sys.path.insert(0, '.'); from argos import vision; "
+                "vision.decode(vision.encode(numpy.zeros((8, 8, 3), numpy.uint8))); "
+                "print('torch' in sys.modules, 'detector' in sys.modules)")
+        try:
+            import cv2  # noqa: F401
+        except ImportError:
+            self.skipTest("OpenCV is not installed")
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                             cwd=Path(__file__).parent.parent)
+        self.assertEqual(out.stdout.strip(), "False False", out.stderr)
+
     def test_attached_document_reaches_the_model(self):
         app = App(self.config)
         data = base64.b64encode(b"the password is banana").decode()
