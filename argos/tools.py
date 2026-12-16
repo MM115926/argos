@@ -30,6 +30,15 @@ _B = {"type": "boolean"}
 # What Argos itself puts where it shortens something: it must never end up inside a file
 LEFT_OUT = re.compile(r"\[Argos left out \d+ characters")
 
+# Closing a browser by its name also closes the user's windows, and may close Argos' own
+_BROWSERS = r"(?:chrome|msedge|brave|firefox)"
+KILLS_BROWSERS = re.compile(
+    rf"(?i)taskkill\b[^\n;&|]*/im\s+[\"']?{_BROWSERS}"
+    rf"|(?:stop-process|spps|kill)\b[^\n;|]*\s-(?:process)?n(?:ame)?\s+[\"']?{_BROWSERS}"
+    rf"|(?:get-process|gps)\s+(?:-(?:process)?name\s+)?[\"']?{_BROWSERS}\b[^\n;|]*"
+    rf"\|\s*(?:stop-process|spps|kill)\b"
+    rf"|(?:pkill|killall)\b[^\n;&|]*{_BROWSERS}")
+
 SPECS = [
     _spec("read_file", "Read a text file with line numbers.", ["path"], path=_S, offset=_I, limit=_I),
     _spec("write_file", "Create or overwrite a whole file.", ["path", "content"], path=_S, content=_S),
@@ -254,6 +263,10 @@ class Toolbox:
                 isinstance(v, str) and LEFT_OUT.search(v) for v in args.values()):
             raise ToolError("Not done: the text contains Argos' note about shortened history, not real code. "
                             "Read the file and send the full text.")
+        if name == "run_command" and KILLS_BROWSERS.search(str(args.get("command", ""))):
+            raise ToolError("Not done: that closes every window of that browser, including the user's own. "
+                            "Stop only the one you started: keep its PID (Start-Process -PassThru) and use "
+                            "Stop-Process -Id.")
         result = getattr(self, "_" + name)(args)
         text, images = result if isinstance(result, tuple) else (result, [])
         if len(text) > self.limit:

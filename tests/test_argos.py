@@ -23,6 +23,7 @@ import requests
 from argos import agent as agent_module
 from argos.agent import Agent, fit
 from argos.config import Config, seal, unseal
+from argos.tools import KILLS_BROWSERS
 from argos.eyes import Eyes, Worker
 from argos.server import App, create_server
 from argos.tools import ToolError, Toolbox
@@ -1162,6 +1163,15 @@ class Extras(Base):
         self.assertEqual([s[1] for s in app.agent.steering], ["from the PC", "from the phone"])
         self.assertEqual((app.waiting, app.queue), ({}, []))
         app.busy.release()
+
+    def test_commands_that_close_every_browser_are_refused(self):
+        for command in ("taskkill /F /IM chrome.exe", "Stop-Process -Name chrome -Force",
+                        "Get-Process chrome -ErrorAction SilentlyContinue | Stop-Process -Force",
+                        "Get-Process -Name msedge | kill", "pkill -f chrome"):
+            self.assertTrue(KILLS_BROWSERS.search(command), command)
+        for command in ("Stop-Process -Id 27128 -Force", "taskkill /PID 5 /T /F", "Get-Process chrome | Select Id",
+                        "Get-Process chrome | Where-Object Id -eq 5 | Stop-Process", "Stop-Process -Name node"):
+            self.assertFalse(KILLS_BROWSERS.search(command), command)
 
     def test_attached_document_reaches_the_model(self):
         app = App(self.config)

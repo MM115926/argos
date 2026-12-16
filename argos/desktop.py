@@ -84,8 +84,10 @@ def open_folder(path):
 
 
 def browser():
+    # Chrome goes last: it is what agents start for their tests, and closing "all of Chrome" is common
     for candidate in (shutil.which("msedge"),
                       Path(os.environ.get("ProgramFiles(x86)", "")) / "Microsoft/Edge/Application/msedge.exe",
+                      Path(os.environ.get("ProgramFiles", "")) / "BraveSoftware/Brave-Browser/Application/brave.exe",
                       Path(os.environ.get("ProgramFiles", "")) / "Google/Chrome/Application/chrome.exe"):
         if candidate and Path(candidate).is_file():
             return str(candidate)
@@ -96,6 +98,8 @@ def open_window(url, profile):
     """A browser of its own: the user's extensions would load into it too otherwise."""
     program = browser()
     if program:
+        if Path(program).stem == "brave":
+            profile = profile.with_name("browser-brave")  # profiles do not travel between browsers
         subprocess.Popen([program, f"--app={url}", f"--user-data-dir={profile}", "--disable-extensions",
                           "--no-first-run", "--no-default-browser-check", "--disable-sync",
                           "--disable-background-networking", "--disable-component-update"])

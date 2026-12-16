@@ -36,6 +36,10 @@ def _left_out(text):
     return f"[Argos left out {len(text)} characters here to save context. The call ran with the full text.]"
 
 
+# Models run an earlier command again by copying it: replaced by a note, they would copy the note
+COMMAND_KEPT = 1500
+
+
 def _shorten(message, keep):
     """A copy with long results and long arguments (whole files) taken down."""
     if message["role"] == "tool" and len(message["content"]) > keep + 100:
@@ -44,7 +48,8 @@ def _shorten(message, keep):
                                       "this old output to save context]"}
     if message.get("tool_calls"):
         return {**message, "tool_calls": [
-            {**call, "args": {k: _left_out(v) if isinstance(v, str) and len(v) > keep + 100 else v
+            {**call, "args": {k: _left_out(v) if isinstance(v, str) and len(v) > (
+                                  max(keep, COMMAND_KEPT) if k == "command" else keep + 100) else v
                               for k, v in call["args"].items()}}
             for call in message["tool_calls"]]}
     return message
