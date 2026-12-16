@@ -5,6 +5,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -50,10 +51,12 @@ SPECS = [
     _spec("grep", "Search file contents with a regular expression.", ["pattern"], pattern=_S, path=_S,
           glob=_S, ignore_case=_B),
     _spec("run_command", "Run a Windows PowerShell command in the working folder. background=true leaves it "
-          "running (servers, watchers, programs that ask questions) and returns an id for the process tool.",
+          "running (servers, watchers, programs that ask questions) and returns an id for the process tool. "
+          "One that outlasts its timeout (120 s) also goes to the background, and you can keep working.",
           ["command"], command=_S, timeout=_I, background=_B),
     _spec("process", "Manage a background command: action is output (what it printed since last time), "
-          "input (send text to it) or stop.", ["id", "action"], id=_I, action=_S, text=_S),
+          "input (send text to it), wait (until it ends, at most timeout seconds) or stop.", ["id", "action"],
+          id=_I, action=_S, text=_S, timeout=_I),
     _spec("web_search", "Search the web.", ["query"], query=_S),
     _spec("web_fetch", "Read a web page or a PDF from a public address.", ["url"], url=_S),
     _spec("computer", "Use the mouse and keyboard. Take a screenshot of the monitor first: x and y are pixels "
@@ -182,6 +185,8 @@ class Toolbox:
         self.cancel = cancel
         self.disabled = set(disabled)
         self.sees = sees
+        self.detach = threading.Event()  # set by the user: stop waiting for the current command
+        self.announce = set()  # background commands whose end the model has not heard of
         self.sandboxed = sandboxed
         self.processes = {} if processes is None else processes  # id: [process, log, bytes read]
         self.backups = Backups(self.home / "backups")
@@ -432,12 +437,12 @@ class Toolbox:
         if args.get("background"):
             with open(log, "wb") as out:
                 process = self._spawn(args["command"], out, subprocess.PIPE)
-            number = max(self.processes, default=0) + 1
-            self.processes[number] = [process, log, 0]
+            number = self._keep(process, log, 0)
             return f"Running in the background with id {number}. Use the process tool to read its output."
         timeout = min(max(int(args.get("timeout") or 120), 1), 1800)
         before = self._snapshot()
-        status = None
+        status = moved = None
+        self.detach.clear()
         try:
             with open(log, "wb") as out:
                 process = self._spawn(args["command"], out)
@@ -445,16 +450,25 @@ class Toolbox:
                 while process.poll() is None:
                     if self.cancel and self.cancel.is_set():
                         status = "cancelled by the user"
-                    elif time.monotonic() - start > timeout:
-                        status = f"still running after {timeout} s, process killed"
-                    if status:
                         kill_tree(process)
                         break
+                    if self.detach.is_set():
+                        moved = "the user moved it"
+                        break
+                    if time.monotonic() - start > timeout:
+                        moved = f"it was still running after {timeout} s"
+                        break
                     time.sleep(0.05)
-            output = log.read_bytes()[-200_000:].decode("utf-8", "replace").replace("\r\n", "\n").strip()
+            data = log.read_bytes()
+            output = data[-200_000:].decode("utf-8", "replace").replace("\r\n", "\n").strip()
+            if moved:
+                number = self._keep(process, log, len(data))
+                status = (f"in the background with id {number} because {moved}. Go on with other work: "
+                          "the process tool reads or waits for it, and you are told when it ends")
         finally:
             try:
-                log.unlink(missing_ok=True)
+                if not moved:
+                    log.unlink(missing_ok=True)
             except OSError:
                 pass  # a process still alive keeps it open
         note = ""
@@ -466,6 +480,12 @@ class Toolbox:
                 self.backups.save_group(changes)
                 note = f"\n[{len(changes)} file(s) changed; Undo restores them]"
         return f"{output or '(no output)'}\n[{status or f'exit code {process.returncode}'}]{note}"
+
+    def _keep(self, process, log, read):
+        number = max(self.processes, default=0) + 1
+        self.processes[number] = [process, log, read]
+        self.announce.add(number)
+        return number
 
     def _process(self, args):
         number, action = int(args["id"]), args["action"]
@@ -480,13 +500,22 @@ class Toolbox:
             time.sleep(1)
         elif action == "stop":
             kill_tree(process)
+            self.announce.discard(number)
+        elif action == "wait":
+            self.detach.clear()
+            end = time.monotonic() + min(max(int(args.get("timeout") or 60), 1), 600)
+            while process.poll() is None and time.monotonic() < end and not self.detach.is_set() \
+                    and not (self.cancel and self.cancel.is_set()):
+                time.sleep(0.1)
         elif action != "output":
-            raise ToolError("action must be output, input or stop")
+            raise ToolError("action must be output, input, wait or stop")
         with open(log, "rb") as file:
             file.seek(offset)
             data = file.read()
         self.processes[number][2] = offset + len(data)
         state = "running" if process.poll() is None else f"exit code {process.returncode}"
+        if process.poll() is not None:
+            self.announce.discard(number)
         text = data.decode("utf-8", "replace").replace("\r\n", "\n").strip()
         return f"{text or '(nothing new)'}\n[{state}]"
 

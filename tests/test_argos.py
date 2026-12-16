@@ -129,7 +129,8 @@ class Tools(Base):
         self.assertIn("ünïcode", out)
         self.assertIn("exit code 3", out)
         slow = self.box.run("run_command", {"command": "Start-Sleep 30", "timeout": 2})[0]
-        self.assertIn("killed", slow)
+        self.assertIn("in the background", slow)
+        self.box.run("process", {"id": 1, "action": "stop"})
 
 
 class SkillSync(Base):
@@ -1172,6 +1173,32 @@ class Extras(Base):
         for command in ("Stop-Process -Id 27128 -Force", "taskkill /PID 5 /T /F", "Get-Process chrome | Select Id",
                         "Get-Process chrome | Where-Object Id -eq 5 | Stop-Process", "Stop-Process -Name node"):
             self.assertFalse(KILLS_BROWSERS.search(command), command)
+
+    def test_a_slow_command_goes_to_the_background(self):
+        box = Toolbox(str(self.config.home), self.config.home, skills.Skills(self.config.home / "skills"))
+        first = box.run("run_command", {"command": "Start-Sleep 4; Write-Output done", "timeout": 1})[0]
+        self.assertIn("in the background with id 1", first)
+        self.assertIn("done", box.run("process", {"id": 1, "action": "wait", "timeout": 30})[0])
+        threading.Timer(2, box.detach.set).start()
+        second = box.run("run_command", {"command": "Start-Sleep 20"})[0]
+        self.assertIn("the user moved it", second)
+        box.run("process", {"id": 2, "action": "stop"})
+        self.assertEqual(box.announce, set())
+
+    def test_the_model_hears_when_a_background_command_ends(self):
+        app = App(self.config)
+        app.agent.processes[1] = [mock.Mock(poll=lambda: 0, returncode=0), None, 0]
+        app.agent.announce.add(1)
+        app.agent._report_finished()
+        self.assertIn("command 1 ended", app.agent.messages[-1]["content"])
+        self.assertEqual(app.agent.announce, set())
+
+    def test_quit_unloads_only_a_server_on_this_computer(self):
+        with mock.patch("requests.post") as post:
+            providers.unload_server({"url": "https://api.example.com/v1"})
+            post.assert_not_called()
+            providers.unload_server({"url": "http://localhost:8088/v1"})
+        self.assertTrue(post.call_args[0][0].endswith(":8088/unload"))
 
     def test_attached_document_reaches_the_model(self):
         app = App(self.config)

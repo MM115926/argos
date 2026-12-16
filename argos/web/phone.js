@@ -77,6 +77,7 @@ function assistant(text) {
 
 function result(entry, ok, text) {
   entry.node.className = ok ? "ok" : "bad";
+  entry.node.querySelector("button")?.remove();
   entry.out.textContent = text;
 }
 
@@ -101,6 +102,12 @@ function show(event) {
     for (const node of Object.values(live)) node.remove();
     live = {};
     cards[event.id] = card(event.name, event.args);
+    if (event.name === "run_command" || event.args.action === "wait")
+      cards[event.id].node.querySelector("summary").append(el("button", { type: "button", text: "To background",
+        onclick: (e) => {
+          e.preventDefault();
+          api("/api/background", {}).catch(fail);
+        } }));
   } else if (event.type === "tool_result") {
     const entry = cards[event.id];
     if (!entry) return;

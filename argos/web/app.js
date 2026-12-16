@@ -157,9 +157,23 @@ function toolCard(id, name, args, entry) {
   toolCards[id] = entry;
 }
 
+function offerBackground(entry) {
+  entry.card.querySelector("summary").append(el("button", { type: "button", class: "ghost background",
+    title: "Stop waiting and let the model go on (Ctrl+B)", text: "To background", onclick: (e) => {
+      e.preventDefault(); // inside a summary: it would fold the card
+      api("/api/background", {}).catch((error) => toast(error.message, true));
+    } }));
+}
+document.addEventListener("keydown", (e) => {
+  if (!e.ctrlKey || e.key.toLowerCase() !== "b" || !document.querySelector("button.background")) return;
+  e.preventDefault();
+  api("/api/background", {}).catch((error) => toast(error.message, true));
+});
+
 function toolResult(id, ok, text, images = []) {
   const entry = toolCards[id];
   if (!entry) return;
+  entry.card.querySelector("button.background")?.remove();
   entry.card.classList.add(ok ? "ok" : "bad");
   entry.out.textContent = text;
   entry.shots.replaceChildren(...images.map((data) => {
@@ -551,6 +565,7 @@ async function send(text, attached, documents) {
           const [index, item] = live.entries().next().value || [];
           live.delete(index);
           toolCard(event.id, event.name, event.args, item);
+          if (event.name === "run_command" || event.args.action === "wait") offerBackground(toolCards[event.id]);
         } else if (event.type === "tool_result") {
           toolResult(event.id, event.ok, event.text, event.images);
           add(waiting);
@@ -597,6 +612,7 @@ async function send(text, attached, documents) {
     cancelAnimationFrame(liveFrame);
     drawLive();
     for (const item of live.values()) item.card.classList.add("bad"); // never ran
+    for (const button of document.querySelectorAll("button.background")) button.remove();
     waiting.remove();
     Core.remove(mini);
     busy(false);

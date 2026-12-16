@@ -239,6 +239,10 @@ class App:
             return {"path": desktop.create_shortcut()}
         elif path == "/api/system/quit":
             self.stop()
+            # the running task is being cancelled: give its request a moment to close
+            if self.busy.acquire(timeout=5):
+                self.busy.release()
+            providers.unload_server(self.config.profile())
             self.quit.set()
         elif path == "/api/log-client":
             log.error("Interface: %s", str(body.get("message", ""))[:1000])
@@ -251,6 +255,8 @@ class App:
                 waiting[0].set()
         elif path == "/api/stop":
             self.stop()
+        elif path == "/api/background":
+            self.agent.detach.set()
         elif path == "/api/undo":
             return {"message": Backups(config.home / "backups").undo()}
         elif path == "/api/chat/rename":

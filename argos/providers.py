@@ -22,6 +22,17 @@ class ProviderError(Exception):
     pass
 
 
+def unload_server(profile):
+    """Ask a server on this computer to let go of its model. Those that cannot just say no."""
+    if urlsplit(profile["url"]).hostname not in ("localhost", "::1"):
+        return
+    root = near(profile["url"]).rstrip("/").removesuffix("/v1")
+    try:
+        requests.post(root + "/unload", timeout=15)
+    except requests.RequestException:
+        pass
+
+
 def near(url):
     """localhost resolved to IPv4: trying IPv6 first costs 2 s per request on Windows."""
     if urlsplit(url).hostname == "localhost":

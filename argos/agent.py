@@ -263,14 +263,28 @@ class Agent:
         self.cancel = threading.Event()
         self.steering = deque()
         self.gap = lambda: None  # called between commands, to take in what is queued
+        self.detach, self.announce = threading.Event(), set()
+
+    def _report_finished(self):
+        for number in sorted(self.announce):
+            entry = self.processes.get(number)
+            if entry and entry[0].poll() is None:
+                continue
+            self.announce.discard(number)
+            if entry:
+                self.messages.append({"role": "user", "auto": True, "content":
+                                      f"[Background command {number} ended with exit code {entry[0].returncode}. "
+                                      "Read its output with the process tool.]"})
 
     def toolbox(self, context):
         data = self.config.data
-        return Toolbox(data["workspace"], self.config.home, self.skills, self.vision,
+        box = Toolbox(data["workspace"], self.config.home, self.skills, self.vision,
                        limit=max(2000, min(24000, context * CHARS_PER_TOKEN // 5)),
                        cancel=self.cancel, disabled=data["disabled_skills"],
                        sees=bool(self.config.profile().get("vision")),
                        sandboxed=bool(data.get("sandbox")), processes=self.processes)
+        box.detach, box.announce = self.detach, self.announce
+        return box
 
     def run(self, text, images, emit, ask):
         self.steering.clear()  # (id, text, images) sent while this answer is being made
@@ -473,6 +487,7 @@ class Agent:
                 emit({"type": "notice", "text": "Stopped"})
                 return
             self.gap()  # every call has its result: a user message may follow
+            self._report_finished()
         emit({"type": "notice", "text": f"Paused after {limit_steps} steps. Type \"continue\" to go on"})
 
     def _summarize(self, profile, history, omitted, emit):
@@ -499,6 +514,7 @@ class Agent:
 
     def _task(self, prompt, emit, ask):
         helper = Agent(self.config, self.skills, self.vision, self.server, self.mcp, self.processes, helper=True)
+        helper.detach, helper.announce = self.detach, self.announce
         helper.always, helper.cancel = self.always, _Shared(self.cancel)
 
         def forward(event):

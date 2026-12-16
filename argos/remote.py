@@ -324,6 +324,8 @@ def _handler(remote):
                     app.enqueue(text)
                 elif self.path == "/api/stop":
                     app.stop()
+                elif self.path == "/api/background":
+                    app.agent.detach.set()
                 elif self.path == "/api/queue":
                     app.queued(str(body.get("id", "")), body.get("action") == "now")
                 elif self.path == "/api/permission":
