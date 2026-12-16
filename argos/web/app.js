@@ -161,24 +161,64 @@ const TOOLS = {
 };
 const toolCards = {};
 
-function toolCard(id, name, args) {
-  const [verb, symbol] = TOOLS[name] || [name, "bolt"];
-  const detail = args.command || args.path || args.pattern || args.name || args.question || args.query || args.url
-    || args.prompt || args.action || (args.monitor ? `monitor ${args.monitor}` : "");
-  const out = el("pre");
+function newCard() {
+  const symbol = el("span"), verb = el("span", { class: "verb" }), target = el("span", { class: "target" });
+  const source = el("pre", { class: "source" }), out = el("pre"), shots = el("div", { class: "shots" });
   const card = el("details", { class: "tool" },
-    el("summary", {}, icon(symbol), el("span", { class: "verb", text: verb }), el("span", { class: "target", text: detail }), el("span", { class: "state" })),
-    out);
-  toolCards[id] = { card, out };
-  add(card);
+    el("summary", {}, symbol, verb, target, el("span", { class: "state" })), source, shots, out);
+  return { card, symbol, verb, target, source, out, shots };
 }
 
-function toolResult(id, ok, text) {
+function fillCard(entry, name, args) {
+  const [verb, symbol] = TOOLS[name] || [name, "bolt"];
+  entry.symbol.replaceChildren(icon(symbol));
+  entry.verb.textContent = verb;
+  entry.target.textContent = args.path || args.pattern || args.name || args.question || args.query || args.url
+    || args.command || args.prompt || args.action || (args.monitor ? `monitor ${args.monitor}` : "");
+  const blocks = name === "write_file" ? [["", "", args.content]]
+    : name === "edit_file" ? [["del", "- ", args.old], ["add", "+ ", args.new]]
+    : name === "run_command" ? [["", "", args.command]]
+    : Object.entries(args).map(([key, value]) => ["", `${key}: `, typeof value === "object" ? JSON.stringify(value) : value]);
+  entry.source.replaceChildren(...blocks.filter((b) => b[2]).flatMap(([kind, mark, text]) =>
+    String(text).replace(/\n$/, "").split("\n").map((line) => el("span", { class: kind, text: mark + line }))));
+  entry.source.scrollTop = entry.source.scrollHeight;
+  // What changes files or runs is shown without having to ask; once, so it can be folded again
+  if (!entry.opened && ["write_file", "edit_file", "run_command"].includes(name)) entry.card.open = entry.opened = true;
+}
+
+// The value of a string argument while its JSON is still arriving
+function partialValue(json, key) {
+  const start = json.match(new RegExp(`"${key}"\\s*:\\s*"`));
+  if (!start) return "";
+  const raw = json.slice(start.index + start[0].length).match(/^(?:[^"\\]+|\\.)*/s)[0]
+    .replace(/\\u[0-9a-fA-F]{0,3}$/, "");
+  try { return JSON.parse(`"${raw}"`); } catch { return raw; }
+}
+
+function toolCard(id, name, args, entry) {
+  if (!entry) {
+    entry = newCard();
+    add(entry.card);
+  }
+  fillCard(entry, name, args);
+  toolCards[id] = entry;
+}
+
+function toolResult(id, ok, text, images = []) {
   const entry = toolCards[id];
   if (!entry) return;
   entry.card.classList.add(ok ? "ok" : "bad");
   entry.out.textContent = text;
+  entry.shots.replaceChildren(...images.map((data) => {
+    const src = "data:image/jpeg;base64," + data;
+    return el("img", { src, alt: "Image from the agent", title: "Click to enlarge", onclick: () => {
+      $("#shot img").src = src;
+      $("#shot").showModal();
+    } });
+  }));
+  if (images.length) entry.card.open = true;
 }
+$("#shot").onclick = () => $("#shot").close();
 
 function permission(event) {
   const view = el("pre");
@@ -236,8 +276,32 @@ function usage(used, context) {
 // -- bars ------------------------------------------------------------------
 const activeProfile = () => state.config.profiles.find((p) => p.name === state.config.active) || state.config.profiles[0];
 
+let served = { profile: "", models: [] };
+
+// The models the active provider offers, to switch without opening its settings
+function renderServed() {
+  const profile = activeProfile();
+  const models = served.profile === profile.name ? served.models : [];
+  const select = $("#served");
+  select.hidden = !models.length;
+  if (!models.length) return;
+  const options = models.map((m) => el("option", { value: m, text: m }));
+  if (!profile.model) options.unshift(el("option", { value: "", text: "Model: the server decides" }));
+  else if (!models.includes(profile.model)) options.unshift(el("option", { value: profile.model, text: `${profile.model} (not on the server)` }));
+  select.replaceChildren(...options);
+  select.value = profile.model || "";
+}
+$("#served").onchange = safe(async (e) => {
+  const profile = activeProfile();
+  await api("/api/profile", { profile: { ...profile, model: e.target.value }, old_name: profile.name });
+  await refresh();
+});
+// A server such as LM Studio gains and loses models while Argos is open
+window.addEventListener("focus", () => { if (state) probe(true); });
+
 async function probe(force = false) {
   const profile = activeProfile();
+  renderServed();
   const key = [profile.name, profile.url, profile.has_key].join("|");
   if (key === probed && !force) return;
   probed = key;
@@ -245,12 +309,16 @@ async function probe(force = false) {
   dot.className = "dot";
   dot.title = "Checking…";
   try {
-    await api("/api/profile/inspect", { profile: { ...profile }, old_name: profile.name });
+    const { models } = await api("/api/profile/inspect", { profile: { ...profile }, old_name: profile.name });
     if (key !== probed) return;
+    served = { profile: profile.name, models };
+    renderServed();
     dot.className = "dot ok";
     dot.title = "The server is responding";
   } catch (error) {
     if (key !== probed) return;
+    served = { profile: profile.name, models: [] };
+    renderServed();
     dot.className = "dot bad";
     dot.title = error.message;
   }
@@ -344,6 +412,7 @@ async function refresh(chat = false) {
   if (chat) {
     renderChat(state.chat.messages);
     $("#meter").hidden = true;
+    $("#speed").hidden = true;
   }
   renderSide();
 }
@@ -365,6 +434,16 @@ async function send(text, attached, documents) {
   const waiting = add(el("div", { class: "typing", title: "Thinking" }, el("canvas", { class: "core-mini" })));
   mini = Core.add(waiting.firstChild, 90);
   let answer = null, answerText = "", thinking = null, frame = 0;
+  const live = new Map(); // tool calls the model is still writing
+  let liveFrame = 0;
+  const drawLive = () => {
+    liveFrame = 0;
+    const follow = nearBottom();
+    for (const item of live.values())
+      fillCard(item, item.name, Object.fromEntries(["path", "content", "old", "new", "command"]
+        .map((key) => [key, partialValue(item.json, key)])));
+    if (follow) toBottom();
+  };
   // Redraw the markdown at most once per frame
   const draw = () => {
     frame = 0;
@@ -409,9 +488,23 @@ async function send(text, attached, documents) {
           if (answer) event.content ? markdown(answer, event.content) : answer.remove();
           answer = thinking = null;
           answerText = "";
-        } else if (event.type === "tool") toolCard(event.id, event.name, event.args);
-        else if (event.type === "tool_result") {
-          toolResult(event.id, event.ok, event.text);
+        } else if (event.type === "call") {
+          const { index, name, delta } = event.text;
+          let item = live.get(index);
+          if (!item) {
+            live.set(index, (item = { ...newCard(), json: "" }));
+            add(item.card);
+          }
+          item.name = name;
+          item.json += delta;
+          if (!liveFrame) liveFrame = requestAnimationFrame(drawLive);
+        } else if (event.type === "tool") {
+          // Calls run in the order the model wrote them
+          const [index, item] = live.entries().next().value || [];
+          live.delete(index);
+          toolCard(event.id, event.name, event.args, item);
+        } else if (event.type === "tool_result") {
+          toolResult(event.id, event.ok, event.text, event.images);
           add(waiting);
         } else if (event.type === "permission") permission(event);
         else if (event.type === "notice") add(el("div", { class: "notice", text: event.text }));
@@ -420,6 +513,10 @@ async function send(text, attached, documents) {
           $("#log-alert").hidden = false;
         }
         else if (event.type === "usage") usage(event.used, event.context);
+        else if (event.type === "speed") {
+          $("#speed").hidden = false;
+          $("#speed").textContent = `${event.exact ? "" : "≈ "}${event.tps.toFixed(1)} tok/s`;
+        }
       }
     }
   } catch (error) {
@@ -427,16 +524,32 @@ async function send(text, attached, documents) {
   } finally {
     cancelAnimationFrame(frame);
     draw();
+    cancelAnimationFrame(liveFrame);
+    drawLive();
+    for (const item of live.values()) item.card.classList.add("bad"); // never ran
     waiting.remove();
     Core.remove(mini);
     busy(false);
     document.querySelectorAll(".permission").forEach((n) => n.remove());
     await refresh().catch((e) => toast(e.message, true));
-    if (queued.length && !streaming) send(...queued.shift());
+    if (queued.length && !streaming) {
+      const next = queued.shift();
+      renderQueue();
+      send(...next);
+    }
   }
 }
 
 // -- composer ---------------------------------------------------------------
+function renderQueue() {
+  $("#queue").replaceChildren(...queued.map((message, i) => el("li", {},
+    el("span", { class: "tag", text: "Queued" }),
+    el("span", { text: message[0] || `${message[1].length + message[2].length} attachment(s)`, title: message[0] }),
+    el("button", { type: "button", class: "icon-button", title: "Remove from the queue", onclick: () => {
+      queued.splice(i, 1);
+      renderQueue();
+    } }, icon("x")))));
+}
 const input = $("#input");
 function grow() {
   input.style.height = "auto";
@@ -455,7 +568,7 @@ $("#composer").addEventListener("submit", (event) => {
   grow();
   if (!streaming) return send(...message);
   queued.push(message);
-  toast("Queued: it is sent when this reply ends");
+  renderQueue();
 });
 input.addEventListener("keydown", (event) => {
   const sends = state?.app.enter_sends ? !event.shiftKey : event.ctrlKey;
@@ -464,7 +577,7 @@ input.addEventListener("keydown", (event) => {
     $("#composer").requestSubmit();
   }
 });
-$("#stop").onclick = safe(() => { queued.length = 0; return api("/api/stop", {}); });
+$("#stop").onclick = safe(() => { queued.length = 0; renderQueue(); return api("/api/stop", {}); });
 for (const card of document.querySelectorAll("[data-prompt]")) {
   card.onclick = () => {
     input.value = card.dataset.prompt;
@@ -572,8 +685,9 @@ function openProfile(profile) {
   form.elements.key.placeholder = data.has_key ? "Stored. Leave empty to keep it" : "Only if the server asks for one";
   $("#delete-profile").hidden = !profile;
   probeText("");
-  $("#models").textContent = "";
+  showModels([]);
   $("#dialog").showModal();
+  if (profile) listModels();
 }
 const formProfile = () => ({ ...Object.fromEntries(new FormData(form)), vision: form.elements.vision.checked });
 $("#edit-profile").onclick = () => openProfile(activeProfile());
@@ -598,18 +712,37 @@ $("#delete-profile").onclick = safe(async () => {
   await api("/api/profile/delete", { name });
   await refresh();
 });
-$("#test").onclick = async () => {
+function showModels(models) {
+  $("#models").hidden = !models.length;
+  $("#models").replaceChildren(...models.map((m) => el("button", {
+    type: "button", role: "option", text: m, "aria-selected": String(m === form.elements.model.value),
+    onclick: (e) => {
+      form.elements.model.value = m;
+      for (const item of $("#models").children) item.setAttribute("aria-selected", String(item === e.target));
+    },
+  })));
+}
+let listings = 0;
+async function listModels() {
+  const mine = ++listings;
   probeText("Connecting…");
   try {
     const result = await api("/api/profile/inspect", { profile: formProfile(), old_name: editing });
-    $("#models").replaceChildren(...result.models.map((m) => el("option", { value: m })));
+    if (mine !== listings) return;
     if (result.context) form.elements.context.value = result.context;
     if (result.vision) form.elements.vision.checked = true;
     if (!form.elements.model.value && result.models.length === 1) form.elements.model.value = result.models[0];
-    probeText(`Connected. ${result.models.length} model(s): ${result.models.slice(0, 8).join(", ")}`
+    showModels(result.models);
+    probeText(`Connected. ${result.models.length} model(s)${result.models.length ? "; click one to use it" : ""}`
       + (result.context ? `. Server context: ${result.context}` : ""), "ok");
-  } catch (error) { probeText(error.message, "bad"); }
-};
+  } catch (error) {
+    if (mine !== listings) return;
+    showModels([]);
+    probeText(error.message, "bad");
+  }
+}
+$("#test").onclick = listModels;
+for (const name of ["url", "key", "type"]) form.elements[name].addEventListener("change", listModels);
 
 // -- memory and downloads ----------------------------------------------------
 const gb = (bytes) => bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB`

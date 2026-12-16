@@ -6,7 +6,7 @@ A local coding agent with eyes: it reads, edits and runs code with the model you
 
 ## Features
 
-- **Any model, by URL.** llama-server, LM Studio and other OpenAI-compatible servers, Ollama, the Claude API and the OpenAI API.
+- **Any model, by URL.** llama-server, LM Studio and other OpenAI-compatible servers, Ollama, the Claude API and the OpenAI API. The models each server offers are listed, to switch between them. File writes and edits appear as the model writes them, images from tools are shown in the chat, queued messages are listed, and the speed in tokens per second is displayed.
 - **Coding tools.** Read, search, write and edit files, and run PowerShell commands, also in the background. File edits, and what a command changed in the working folder, can be undone.
 - **Sandbox.** Optionally run commands inside a Windows AppContainer: only the working folder, no network.
 - **Web, desktop and extensions.** Web search and page reading, mouse and keyboard control, MCP servers and helper agents for subtasks.

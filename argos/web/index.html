@@ -69,6 +69,7 @@
         <button id="edit-profile" class="icon-button" title="Configure this model"><svg class="icon"><use href="#i-gear"/></svg></button>
         <button id="new-profile" class="icon-button" title="Add model"><svg class="icon"><use href="#i-plus"/></svg></button>
       </div>
+      <select id="served" aria-label="Model served by this provider" title="Models this server offers" hidden></select>
       <div class="model-actions">
         <button type="button" id="open-hub">Hugging Face</button>
         <button type="button" id="unload" hidden>Unload</button>
@@ -100,6 +101,7 @@
       <span id="model-name" class="subtitle"></span>
     </div>
     <span id="mode-badge" class="badge"></span>
+    <span id="speed" title="Tokens per second" hidden></span>
     <div id="meter" title="Context used" hidden>
       <span id="usage"></span>
       <div class="track"><div id="meter-fill"></div></div>
@@ -125,7 +127,8 @@
 
   <div class="dock">
     <form id="composer">
-      <div id="thumbs"></div>
+      <ul id="queue" aria-label="Queued messages"></ul>
+        <div id="thumbs"></div>
       <textarea id="input" rows="1" placeholder="Ask anything, or type /skill…" aria-label="Message"></textarea>
       <div class="actions">
         <label class="icon-button" title="Attach images, video or documents"><svg class="icon"><use href="#i-image"/></svg><input type="file" id="file" multiple hidden></label>
@@ -191,7 +194,7 @@
       </label>
       <label class="full">Server URL<input name="url" required spellcheck="false"></label>
       <label class="full">API key<input name="key" type="password" autocomplete="off"></label>
-      <label>Model<input name="model" list="models" spellcheck="false"><datalist id="models"></datalist></label>
+      <label>Model<input name="model" spellcheck="false" placeholder="Empty: the server decides"></label>
       <label>Context (tokens)<input name="context" type="number" min="2048" step="1024"></label>
       <label class="full">Tools
         <select name="tools">
@@ -202,6 +205,7 @@
     </div>
     <label class="toggle"><span><strong>Understands images</strong><small>Sent as they are, without a text report</small></span><input type="checkbox" name="vision"><i></i></label>
     <p id="probe"></p>
+    <div id="models" role="listbox" aria-label="Models on the server" hidden></div>
     <div class="dialog-actions">
       <button type="button" id="delete-profile" class="link danger">Delete model</button>
       <span class="grow"></span>
@@ -210,6 +214,8 @@
     </div>
   </form>
 </dialog>
+
+<dialog id="shot"><img alt="Image from the agent, full size"></dialog>
 
 <dialog id="hub">
   <div class="panel-head"><h2>Models on Hugging Face</h2><button type="button" id="hub-close" class="icon-button" title="Close"><svg class="icon"><use href="#i-x"/></svg></button></div>

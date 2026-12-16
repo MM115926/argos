@@ -179,6 +179,14 @@ const Core = (() => {
         g.lineTo(z[0], z[1]);
         g.stroke();
       }
+
+      // Sparks fly past the canvas: fade them out before they reach its edge, or the square shows
+      g.globalCompositeOperation = "destination-in";
+      const edge = g.createRadialGradient(cx, cy, size * 0.3, cx, cy, size * 0.5);
+      edge.addColorStop(0, "#000");
+      edge.addColorStop(1, "rgba(0,0,0,0)");
+      g.fillStyle = edge;
+      g.fillRect(0, 0, width, height);
     }
   }
 

@@ -107,6 +107,7 @@ main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .badge { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border: 1px solid var(--line); border-radius: 20px; font-size: 11.5px; color: var(--soft); white-space: nowrap; }
 .badge .icon { width: 13px; height: 13px; }
 .badge.free { border-color: var(--bad); color: var(--bad); background: var(--bad-soft); }
+#speed { font-size: 11px; color: var(--soft); font-variant-numeric: tabular-nums; white-space: nowrap; }
 #meter { width: 132px; font-size: 11px; color: var(--dim); font-variant-numeric: tabular-nums; }
 .track { height: 4px; margin-top: 3px; border-radius: 4px; background: var(--line); overflow: hidden; }
 #meter-fill { height: 100%; width: 0; background: var(--accent); transition: width .3s; }
@@ -189,6 +190,15 @@ pre:empty { display: none; }
 #send, #stop { width: 32px; min-height: 32px; padding: 0; border-radius: 10px; border: 0; background: var(--accent); color: var(--on-accent); }
 #send svg { stroke-width: 2.3; }
 #stop { background: var(--raised); color: var(--text); }
+#queue { list-style: none; margin: 0; padding: 0; }
+#queue li { display: flex; align-items: center; gap: 8px; padding: 2px 6px; font-size: 12px; color: var(--soft); }
+#queue li span:nth-child(2) { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.shots img { display: block; max-width: 100%; max-height: 320px; margin: 0 12px 12px; border: 1px solid var(--line); border-radius: 8px; cursor: zoom-in; }
+.tool pre.source span { display: block; min-height: 1.6em; }
+.tool pre.source .add { background: var(--ok-soft); color: #9ee6bf; }
+.tool pre.source .del { background: var(--bad-soft); color: #f6a7ad; }
+#shot { max-width: 96vw; max-height: 96vh; padding: 0; cursor: zoom-out; }
+#shot img { display: block; max-width: 96vw; max-height: 96vh; }
 #thumbs { display: flex; flex-wrap: wrap; gap: 8px; padding: 4px 6px 0; }
 #thumbs:empty { display: none; }
 .file-chip { padding: 4px 10px; border: 1px solid var(--line); border-radius: 8px; font-size: 12px; cursor: pointer; }
@@ -211,6 +221,12 @@ pre:empty { display: none; }
 .chips:empty { display: none; }
 .chips span { padding: 2px 8px; border-radius: 20px; background: var(--raised); border: 1px solid var(--line); font-size: 11.5px; }
 button.wide { width: 100%; margin-top: 8px; }
+#served { margin-top: 6px; font-size: 12px; }
+#models { display: flex; flex-direction: column; max-height: 180px; overflow-y: auto; margin-top: 6px; border: 1px solid var(--line); border-radius: 8px; }
+#models[hidden] { display: none; }
+#models button { flex: none; justify-content: flex-start; text-align: left; border: 0; border-radius: 0; background: none; padding: 6px 10px; font-size: 12px; overflow-wrap: anywhere; }
+#models button:hover { background: var(--accent-soft); }
+#models button[aria-selected="true"] { color: var(--accent); }
 .model-actions { display: flex; gap: 6px; margin-top: 6px; }
 .model-actions button { flex: 1; font-size: 12px; }
 

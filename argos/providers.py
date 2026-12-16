@@ -244,7 +244,9 @@ def _openai(profile, system, messages, tools, max_tokens):
                     slot["id"] = call.get("id") or slot["id"]
                     slot["name"] = function.get("name") or slot["name"]
                     args = function.get("arguments") or ""
-                    slot["args"] += args if isinstance(args, str) else json.dumps(args)
+                    args = args if isinstance(args, str) else json.dumps(args)
+                    slot["args"] += args
+                    yield "call", {"index": call.get("index", 0), "name": slot["name"], "delta": args}
     yield "end", {
         "calls": [{"id": c["id"] or "t" + uuid.uuid4().hex[:12], "name": c["name"], "args": parse_args(c["args"])}
                   for _, c in sorted(calls.items())],
@@ -303,12 +305,15 @@ def _anthropic(profile, system, messages, tools, max_tokens):
             elif kind == "content_block_start" and event["content_block"]["type"] == "tool_use":
                 block = event["content_block"]
                 calls[event["index"]] = {"id": block["id"], "name": block["name"], "args": ""}
+                yield "call", {"index": event["index"], "name": block["name"], "delta": ""}
             elif kind == "content_block_delta":
                 delta = event["delta"]
                 if delta["type"] == "text_delta":
                     yield "text", delta["text"]
                 elif delta["type"] == "input_json_delta":
                     calls[event["index"]]["args"] += delta["partial_json"]
+                    yield "call", {"index": event["index"], "name": calls[event["index"]]["name"],
+                                   "delta": delta["partial_json"]}
             elif kind == "message_delta":
                 stop = event["delta"].get("stop_reason") or stop
                 usage["output"] = event.get("usage", {}).get("output_tokens", usage["output"])

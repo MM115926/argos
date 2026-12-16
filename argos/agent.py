@@ -96,6 +96,31 @@ class _Shared(threading.Event):
         pass
 
 
+class _Speed:
+    """Tokens per second of one reply, counted from its first piece (prompt reading is left out)."""
+
+    def __init__(self):
+        self.start, self.shown, self.characters = None, 0, 0
+
+    def add(self, text):
+        """Estimate while it is being written, at most twice a second."""
+        now = time.monotonic()
+        if self.start is None:
+            self.start = self.shown = now
+        self.characters += len(text)
+        if now - self.shown < 0.5:
+            return None
+        self.shown = now
+        return round(self.characters / CHARS_PER_TOKEN / (now - self.start), 1)
+
+    def final(self, tokens):
+        """With the server's token count when it gives one. Too short a reply measures nothing."""
+        seconds = 0 if self.start is None else time.monotonic() - self.start
+        if seconds < 0.5:
+            return None
+        return round((tokens or self.characters / CHARS_PER_TOKEN) / seconds, 1)
+
+
 class Agent:
     """One conversation. emit(event) informs the interface; ask(...) requests permission."""
 
@@ -170,6 +195,7 @@ class Agent:
             reply, partial = None, []
             log.info("Model request: %s (%s), %d messages", profile["name"], profile["url"], len(history))
             stream = providers.stream(profile, system, history, specs, max_tokens)
+            speed = _Speed()
             try:
                 for kind, value in stream:
                     if self.cancel.is_set():
@@ -180,6 +206,9 @@ class Agent:
                         if kind == "text":
                             partial.append(value)
                         emit({"type": kind, "text": value})
+                        live = speed.add(value["delta"] if kind == "call" else value)
+                        if live:
+                            emit({"type": "speed", "tps": live, "exact": False})
             finally:
                 stream.close()
                 if reply is None and partial:
@@ -190,6 +219,9 @@ class Agent:
                 return
             usage = reply["usage"]
             log.info("Model reply: %d tool call(s), usage %s", len(reply["tool_calls"]), usage)
+            final = speed.final(usage.get("output"))
+            if final:
+                emit({"type": "speed", "tps": final, "exact": bool(usage.get("output"))})
             used = usage.get("input") or overhead + sum(size(m) for m in history)
             emit({"type": "usage", "used": used + usage.get("output", 0), "context": context})
             calls = reply["tool_calls"]
@@ -206,7 +238,8 @@ class Agent:
                 output, pictures, ok = self._call(box, call, emit, ask)
                 self.messages.append({"role": "tool", "id": call["id"], "name": call["name"],
                                       "content": output, "images": pictures if profile.get("vision") else []})
-                emit({"type": "tool_result", "id": call["id"], "ok": ok, "text": output[:4000]})
+                emit({"type": "tool_result", "id": call["id"], "ok": ok, "text": output[:4000],
+                      "images": pictures})  # shown to the user even when the model cannot see them
             if self.cancel.is_set():
                 emit({"type": "notice", "text": "Stopped"})
                 return
@@ -277,4 +310,7 @@ class Agent:
 
 
 def _short(args):
-    return {k: (v[:300] + "…" if isinstance(v, str) and len(v) > 300 else v) for k, v in args.items()}
+    """Arguments for the interface: what gets written is shown whole."""
+    limits = {"content": 100_000, "old": 100_000, "new": 100_000, "command": 20_000}
+    return {k: (v[:limits.get(k, 300)] + "…" if isinstance(v, str) and len(v) > limits.get(k, 300) else v)
+            for k, v in args.items()}

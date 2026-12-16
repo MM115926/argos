@@ -19,6 +19,7 @@ from unittest import mock
 
 from argos import applog, control, desktop, documents, hub, local, mcp, providers, sandbox, screen, skills, vision
 from argos import web_tools
+from argos import agent as agent_module
 from argos.agent import Agent, fit
 from argos.config import Config, seal, unseal
 from argos.server import App, create_server
@@ -662,6 +663,30 @@ class Extras(Base):
         agent.run("next", [], lambda event: None, None)
         self.assertIn("SUMMARY OF IT", json.dumps(fake.requests[1][2]["messages"]))
         self.assertEqual(len(agent.messages), 18)
+
+    def test_tool_calls_and_images_are_streamed_to_the_interface(self):
+        fake = FakeModel()
+        self.addCleanup(fake.close)
+        self.config.save_profile({"name": "fake", "type": "openai", "url": fake.url, "context": 8000})
+        self.config.data["active"] = "fake"
+        fake.openai(calls=[("write_file", {"path": "a.txt", "content": "x" * 1000})])
+        fake.openai("Done")
+        events = []
+        Agent(self.config, self.skills).run("write", [], events.append, lambda *a: "allow")
+        written = "".join(e["text"]["delta"] for e in events if e["type"] == "call")
+        self.assertEqual(json.loads(written)["content"], "x" * 1000)
+        shown = next(e for e in events if e["type"] == "tool")
+        self.assertEqual(len(shown["args"]["content"]), 1000)
+        self.assertEqual(next(e for e in events if e["type"] == "tool_result")["images"], [])
+
+    def test_speed_is_measured_from_the_first_piece(self):
+        with mock.patch("time.monotonic", side_effect=[10.0, 10.2, 11.0, 12.0, 20.0]):
+            speed = agent_module._Speed()
+            self.assertIsNone(speed.add("abc" * 10))
+            self.assertIsNone(speed.add("abc" * 10))
+            self.assertEqual(speed.add("abc" * 10), 30.0)
+            self.assertEqual(speed.final(100), 50.0)
+            self.assertEqual(speed.final(None), 3.0)
 
     def test_attached_document_reaches_the_model(self):
         app = App(self.config)
