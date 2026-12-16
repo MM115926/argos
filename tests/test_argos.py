@@ -1212,6 +1212,19 @@ class Extras(Base):
 class Desktop(Base):
     KEY = r"Software\ArgosTest"  # never the real Run key
 
+    def test_native_window_is_preferred_once_built(self):
+        native = self.work / "argos-gui.exe"
+        native.write_bytes(b"")
+        url = "http://localhost:1/#token"
+        with mock.patch.object(desktop, "NATIVE", native), mock.patch.object(desktop.subprocess, "Popen") as run:
+            with mock.patch.dict(desktop.os.environ, {"ARGOS_WEB": ""}):
+                desktop.open_window(url, self.work / "browser")
+            self.assertEqual(run.call_args.args[0], [str(native), url])
+            with mock.patch.dict(desktop.os.environ, {"ARGOS_WEB": "1"}), \
+                    mock.patch.object(desktop, "browser", return_value="chrome.exe"):
+                desktop.open_window(url, self.work / "browser")
+            self.assertEqual(run.call_args.args[0][0], "chrome.exe")
+
     def test_autostart_round_trip(self):
         import winreg
 

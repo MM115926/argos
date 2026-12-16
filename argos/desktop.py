@@ -12,6 +12,7 @@ RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 NAME = "Argos"
 LAUNCHER = ROOT / "argos.pyw"
 ICON = Path(__file__).resolve().parent / "web" / "icon.ico"
+NATIVE = ROOT / "gui" / "target" / "release" / "argos-gui.exe"  # built with cargo from gui/
 
 
 def pythonw():
@@ -95,7 +96,11 @@ def browser():
 
 
 def open_window(url, profile):
-    """A browser of its own: the user's extensions would load into it too otherwise."""
+    """The native window if it has been built (ARGOS_WEB=1 skips it), else a browser of its own:
+    the user's extensions would load into it too otherwise."""
+    if NATIVE.is_file() and os.environ.get("ARGOS_WEB") != "1":
+        subprocess.Popen([str(NATIVE), url])
+        return
     program = browser()
     if program:
         if Path(program).stem == "brave":

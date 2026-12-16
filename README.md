@@ -18,6 +18,7 @@ A local coding agent with eyes: it reads, edits and runs code with the model you
 - **Skills.** `SKILL.md` skills, with one-click sync from Claude Code and Codex. The originals are only read.
 - **Vision.** Webcam or iPhone camera, local object detectors, OCR and a small image model. Models that cannot see receive a text report. The model can ask for a camera picture or a screenshot of any monitor (you are asked first, unless free mode is on). The camera view can go full screen.
 - **Models from Hugging Face.** Search the Hub, see downloads, likes, formats and file sizes, download, run the GGUF ones and unload them from memory.
+- **A native window.** Written in Rust, with no browser engine (optional: build it as below; without it the interface opens in a browser).
 - **A desktop app feel.** No console window, a built-in log viewer, start with Windows, desktop shortcut.
 
 ![A permission request showing the exact change to a file](docs/images/permission.png)
@@ -49,6 +50,17 @@ Install the CUDA build of PyTorch first if you want the detectors on the GPU. Th
 Model weights are not included. **Download detector and OCR files** in the Vision panel fetches the missing ones into `weights/` from their publishers and checks each hash. **Download image model** fetches `Qwen3.5-2B` (1.9 GB) into `%LOCALAPPDATA%\argos\models\`; it only shows when it is missing and the main model cannot see. The image model also needs `llama-server` from llama.cpp on your `PATH`.
 
 **Hugging Face** under the Model selector searches the Hub, queues downloads and lists or deletes what is on this PC. For private or gated models, save your access token in Settings. **Use** on a downloaded GGUF adds it as a model that Argos serves with `llama-server`. **Unload** takes out of memory what Argos loaded. **Quit** also asks a server on this computer to unload its model (`POST /unload`), if it has that.
+
+## Native window
+
+With [Rust](https://rustup.rs) installed:
+
+```powershell
+cd gui
+cargo build --release
+```
+
+From then on Argos opens `gui/target/release/argos-gui.exe` instead of a browser. Set `ARGOS_WEB=1` to get the browser back. The phone page is still a web page. What has been checked in the native window is listed in [gui/PARITY.md](gui/PARITY.md).
 
 ## Sandbox
 
@@ -92,6 +104,7 @@ They need no GPU and no models: the model server is simulated.
 | Path | Contents |
 |---|---|
 | `argos/` | Server, agent loop, tools, providers, vision and the web interface |
+| `gui/` | Native window (Rust, egui) |
 | `detector.py` | Standalone real-time detection viewer (`detector.bat`) |
 | `phone_camera.py`, `phone_page.html` | Use a phone as the camera over your local network |
 | `tests/` | Test suite |

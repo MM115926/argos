@@ -12,3 +12,4 @@ capturas/
 # local, not part of the project
 /CLAUDE.md
 /ejecutar.bat
+/gui/target/
