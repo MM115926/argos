@@ -78,7 +78,7 @@ class App:
 
     def app_settings(self, body):
         settings = self.config.data["app"]
-        for key in ("start_minimized", "keep_running", "enter_sends"):
+        for key in ("start_minimized", "keep_running", "enter_sends", "open_tools"):
             if key in body:
                 settings[key] = body[key] is True
         if body.get("animations") in ("full", "calm", "off"):

@@ -1,9 +1,11 @@
 """Agent loop: ask the model, run tools, repeat."""
 import json
 import logging
+import re
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import requests
 
@@ -12,6 +14,10 @@ from .tools import OUTSIDE, SPECS, ToolError, Toolbox
 
 log = logging.getLogger("argos")
 
+CONTINUE = "Your reply was cut off. Continue exactly where it stopped, without repeating."
+SPLIT = ("Your tool call was cut off by the length limit, so it did not run. Do it in smaller pieces: "
+         "write_file with only the first part (under 150 lines), then edit_file to add the rest.")
+ANSWER = "Your reply reached the length limit while reasoning. Reason briefly and act or answer now."
 CHARS_PER_TOKEN = 3  # cautious estimate for code and prose
 
 
@@ -82,6 +88,22 @@ def system_prompt(workspace, context, skills, tools):
     return text
 
 
+def overflow(error):
+    """(prompt tokens, context size), each when given, of a request refused as too long; else None."""
+    text = str(error)
+    if not re.search(r"context|n_ctx", text, re.I) or not re.search(r"exceed|maximum|too (long|large)", text, re.I):
+        return None
+
+    def number(*patterns):
+        found = (re.search(pattern, text, re.I) for pattern in patterns)
+        return next((int(match.group(1)) for match in found if match), None)
+
+    return (number(r"prompt \((\d+) tokens\)", r"(\d+) in the messages", r"n_prompt_tokens\D{0,4}(\d+)",
+                   r"request \((\d+) tokens\)"),
+            number(r"exceeds the context \((\d+)\)", r"n_ctx\D{0,4}(\d+)", r"context length is (\d+)",
+                   r"context size \((\d+)"))
+
+
 class _Shared(threading.Event):
     """A helper stops when the main agent is stopped; its own start must not clear that."""
 
@@ -97,10 +119,10 @@ class _Shared(threading.Event):
 
 
 class _Speed:
-    """Tokens per second of one reply, counted from its first piece (prompt reading is left out)."""
+    """Tokens per second of one reply."""
 
     def __init__(self):
-        self.start, self.shown, self.characters = None, 0, 0
+        self.asked, self.start, self.shown, self.characters, self.pieces = time.monotonic(), None, 0, 0, 0
 
     def add(self, text):
         """Estimate while it is being written, at most twice a second."""
@@ -108,17 +130,25 @@ class _Speed:
         if self.start is None:
             self.start = self.shown = now
         self.characters += len(text)
+        self.pieces += 1
         if now - self.shown < 0.5:
             return None
         self.shown = now
         return round(self.characters / CHARS_PER_TOKEN / (now - self.start), 1)
 
-    def final(self, tokens):
-        """With the server's token count when it gives one. Too short a reply measures nothing."""
-        seconds = 0 if self.start is None else time.monotonic() - self.start
-        if seconds < 0.5:
+    def final(self, tokens, reported=None):
+        """(tokens per second, exact). The server's own figure when it gives one; else counted from
+        the first piece, or over the whole request when everything arrived at once."""
+        if reported:
+            return round(reported, 1), True
+        count = tokens or self.characters / CHARS_PER_TOKEN
+        if not count:
             return None
-        return round((tokens or self.characters / CHARS_PER_TOKEN) / seconds, 1)
+        now = time.monotonic()
+        writing = now - self.start if self.pieces > 1 else 0
+        if writing >= 0.05:
+            return round(count / writing, 1), bool(tokens)
+        return round(count / max(now - self.asked, 0.001), 1), False
 
 
 class Agent:
@@ -133,6 +163,7 @@ class Agent:
         self.processes = {} if processes is None else processes
         self.helper = helper  # started by the task tool: cannot start helpers of its own
         self.summary, self.summarized = "", 0
+        self.ratio = 1.0  # tokens the server counts for each one estimated, when it is more
         self.messages = []
         self.always = set()
         self.cancel = threading.Event()
@@ -146,8 +177,36 @@ class Agent:
                        sandboxed=bool(data.get("sandbox")), processes=self.processes)
 
     def run(self, text, images, emit, ask):
+        self.totals = {"input": 0, "output": 0, "seconds": 0.0, "exact": True}
+        before = len(self.messages)
+        try:
+            self._run(text, images, emit, ask)
+        finally:
+            # What the whole answer cost, kept with the chat to show it under the message
+            if self.totals["output"] and len(self.messages) > before:
+                stats = {**self.totals, "tps": 0.0}
+                if stats["seconds"]:
+                    stats["tps"] = round(stats["output"] / stats["seconds"], 1)
+                del stats["seconds"]
+                self.messages[-1]["stats"] = stats
+                emit({"type": "stats", **stats})
+
+    def _count(self, speed, usage, final):
+        tokens = usage.get("output") or round(speed.characters / CHARS_PER_TOKEN)
+        self.totals["input"] += usage.get("input") or 0
+        self.totals["output"] += tokens
+        self.totals["exact"] &= bool(usage.get("output"))
+        if final and final[0]:
+            self.totals["seconds"] += tokens / final[0]
+
+    def _run(self, text, images, emit, ask):
         self.cancel.clear()
         profile = self.config.profile()
+        # A model Argos serves itself gets the context Argos gives it: nothing to ask
+        found = None if profile.get("local") else providers.context_size(profile)
+        if found:
+            self.config.set_context(profile["name"], found)
+            profile = self.config.profile()
         context = profile["context"]
         box = self.toolbox(context)
         if not box.workspace.is_dir():
@@ -187,48 +246,94 @@ class Agent:
                                   self.cancel)
             profile = {**profile, "url": url}
 
+        # A local server can use all the room that is left; cloud APIs have their own output limits
+        local = profile["type"] == "ollama" or (
+            profile["type"] == "openai" and urlsplit(profile["url"]).hostname != "api.openai.com")
+        continued = 0
         steps = int(self.config.data["app"]["max_steps"])
         for _ in range(steps):
-            history, dropped = fit(self.messages, max(context - max_tokens - overhead, 1000))
-            if dropped:
-                self._summarize(profile, history, len(self.messages) - len(history), emit)
-            reply, partial = None, []
-            log.info("Model request: %s (%s), %d messages", profile["name"], profile["url"], len(history))
-            stream = providers.stream(profile, system, history, specs, max_tokens)
-            speed = _Speed()
-            try:
-                for kind, value in stream:
-                    if self.cancel.is_set():
-                        break
-                    if kind == "done":
-                        reply = value
-                    else:
-                        if kind == "text":
-                            partial.append(value)
-                        emit({"type": kind, "text": value})
-                        live = speed.add(value["delta"] if kind == "call" else value)
-                        if live:
-                            emit({"type": "speed", "tps": live, "exact": False})
-            finally:
-                stream.close()
-                if reply is None and partial:
-                    self.messages.append({"role": "assistant", "content": "".join(partial), "tool_calls": []})
+            for attempt in range(4):
+                budget = int((context - max_tokens - 512) / self.ratio) - overhead
+                history, dropped = fit(self.messages, max(budget, 500))
+                if dropped:
+                    self._summarize(profile, history, len(self.messages) - len(history), emit)
+                reply, partial, rejected = None, [], None
+                log.info("Model request: %s (%s), %d messages", profile["name"], profile["url"], len(history))
+                estimate = overhead + sum(size(m) for m in history)
+                # Never ask for more than is left: servers refuse the whole request
+                room = context - int(estimate * self.ratio) - 512
+                limit = max(256, min(32000 if local else max_tokens, room))
+                stream = providers.stream(profile, system, history, specs, limit)
+                speed = _Speed()
+                try:
+                    for kind, value in stream:
+                        if self.cancel.is_set():
+                            break
+                        if kind == "done":
+                            reply = value
+                        else:
+                            if kind == "text":
+                                partial.append(value)
+                            emit({"type": kind, "text": value})
+                            live = speed.add(value["delta"] if kind == "call" else value)
+                            if live:
+                                emit({"type": "speed", "tps": live, "exact": False})
+                except providers.ProviderError as error:
+                    rejected = overflow(error)
+                    if not rejected or speed.pieces or attempt == 3:
+                        raise
+                finally:
+                    stream.close()
+                    if reply is None and partial:
+                        self.messages.append({"role": "assistant", "content": "".join(partial), "tool_calls": []})
+                if not rejected:
+                    break
+                # The server counted: keep its figures, make room and ask again
+                prompt, window = rejected
+                if window:
+                    context = max(2048, window)
+                    max_tokens = max(1024, min(16000, context // 4))
+                    if not self.config.profile().get("local"):
+                        self.config.set_context(profile["name"], context)
+                self.ratio = max(self.ratio * 1.1, prompt / estimate * 1.05 if prompt else self.ratio * 1.25)
+                emit({"type": "notice", "text": "Too long for the model: making room and trying again"})
             if reply is None:
+                self._count(speed, {}, speed.final(None))
                 if self.cancel.is_set():
                     emit({"type": "notice", "text": "Stopped"})
                 return
+            if not found and not self.config.profile().get("local"):
+                # A sleeping or not yet loaded model says nothing until it has answered once
+                found = providers.context_size(profile)
+                if found:
+                    self.config.set_context(profile["name"], found)
+                    context = found
             usage = reply["usage"]
             log.info("Model reply: %d tool call(s), usage %s", len(reply["tool_calls"]), usage)
-            final = speed.final(usage.get("output"))
+            final = speed.final(usage.get("output"), usage.get("tps"))
+            self._count(speed, usage, final)
             if final:
-                emit({"type": "speed", "tps": final, "exact": bool(usage.get("output"))})
+                emit({"type": "speed", "tps": final[0], "exact": final[1]})
+            if usage.get("input"):
+                self.ratio = max(self.ratio, usage["input"] / estimate)
             used = usage.get("input") or overhead + sum(size(m) for m in history)
             emit({"type": "usage", "used": used + usage.get("output", 0), "context": context})
             calls = reply["tool_calls"]
             self.messages.append({"role": "assistant", "content": reply["content"], "tool_calls": calls})
             emit({"type": "message_end", "content": reply["content"]})
             if reply["truncated"]:
-                emit({"type": "notice", "text": "The reply hit the length limit and is cut off"})
+                more = not calls and continued < 3
+                emit({"type": "notice", "text": "The reply hit the length limit: continuing" if more
+                      else "The reply hit the length limit and is cut off"})
+                if more:
+                    continued += 1
+                    if reply["cut_call"]:
+                        # Half a call cannot be continued, and keeping it only fills the context
+                        written = self.messages[-1]["content"].split("<tool_call>")[0]
+                        self.messages[-1]["content"] = f"{written}\n[tool call cut off]".strip()
+                    nudge = SPLIT if reply["cut_call"] else CONTINUE if reply["content"].strip() else ANSWER
+                    self.messages.append({"role": "user", "content": nudge, "auto": True})
+                    continue
             if not calls:
                 if not reply["content"].strip():
                     emit({"type": "notice", "text": "The model returned an empty reply"})
@@ -236,6 +341,9 @@ class Agent:
             for call in calls:
                 # Every call needs its result, even when cancelled, or the API rejects the history
                 output, pictures, ok = self._call(box, call, emit, ask)
+                if reply["truncated"] and "_invalid" in call["args"]:
+                    output = ("Error: the call was cut off by the length limit. Do it in smaller pieces "
+                              "(write_file with the first part, then edit_file to add the rest).")
                 self.messages.append({"role": "tool", "id": call["id"], "name": call["name"],
                                       "content": output, "images": pictures if profile.get("vision") else []})
                 emit({"type": "tool_result", "id": call["id"], "ok": ok, "text": output[:4000],

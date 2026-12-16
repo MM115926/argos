@@ -19,6 +19,7 @@ from unittest import mock
 
 from argos import applog, control, desktop, documents, hub, local, mcp, providers, sandbox, screen, skills, vision
 from argos import web_tools
+import requests
 from argos import agent as agent_module
 from argos.agent import Agent, fit
 from argos.config import Config, seal, unseal
@@ -679,14 +680,130 @@ class Extras(Base):
         self.assertEqual(len(shown["args"]["content"]), 1000)
         self.assertEqual(next(e for e in events if e["type"] == "tool_result")["images"], [])
 
-    def test_speed_is_measured_from_the_first_piece(self):
-        with mock.patch("time.monotonic", side_effect=[10.0, 10.2, 11.0, 12.0, 20.0]):
+    def test_speed_is_always_reported(self):
+        with mock.patch("time.monotonic", side_effect=[9.0, 10.0, 10.2, 11.0, 12.0]):
             speed = agent_module._Speed()
             self.assertIsNone(speed.add("abc" * 10))
             self.assertIsNone(speed.add("abc" * 10))
             self.assertEqual(speed.add("abc" * 10), 30.0)
-            self.assertEqual(speed.final(100), 50.0)
-            self.assertEqual(speed.final(None), 3.0)
+            self.assertEqual(speed.final(100), (50.0, True))
+        self.assertEqual(speed.final(100, 42.04), (42.0, True))
+        with mock.patch("time.monotonic", side_effect=[0.0, 1.0, 2.0]):
+            instant = agent_module._Speed()
+            instant.add("abc")  # one single piece: only the whole request can be timed
+            self.assertEqual(instant.final(20), (10.0, False))
+
+    def test_context_is_read_from_the_server(self):
+        def server(replies):
+            def request(method, url, **kwargs):
+                path = url.split("8088", 1)[1].split("?")[0]
+                if path not in replies:
+                    raise requests.ConnectionError(path)
+                return mock.Mock(json=lambda: replies[path], raise_for_status=lambda: None)
+            return mock.patch("requests.request", side_effect=request)
+
+        profile = {"type": "openai", "url": "http://localhost:8088/v1", "model": "m", "context": 8192}
+        with server({"/props": {"default_generation_settings": {"n_ctx": 16384}}}):
+            self.assertEqual(providers.context_size(profile), 16384)
+        loaded = {"data": [{"id": "m", "loaded_context_length": 4096, "max_context_length": 262144}]}
+        with server({"/api/v0/models": loaded}):
+            self.assertEqual(providers.context_size(profile), 4096)
+        with server({"/v1/models": {"data": [{"id": "m", "max_model_len": 65536}]}}):
+            self.assertEqual(providers.context_size(profile), 65536)
+        with server({"/api/show": {"model_info": {"qwen.context_length": 262144}}}):
+            self.assertEqual(providers.context_size({**profile, "type": "ollama"}), 32768)
+            self.assertEqual(providers.context_size({**profile, "type": "ollama", "context": 65536}), 65536)
+        with server({}):
+            self.assertIsNone(providers.context_size(profile))
+
+    def test_context_is_adopted_once_the_model_is_loaded(self):
+        fake = FakeModel()
+        self.addCleanup(fake.close)
+        self.config.save_profile({"name": "fake", "type": "openai", "url": fake.url, "context": 8000})
+        self.config.data["active"] = "fake"
+        fake.openai("Done")
+        events = []
+        with mock.patch.object(providers, "context_size", side_effect=[None, 16384]):
+            Agent(self.config, self.skills).run("hi", [], events.append, None)
+        self.assertEqual(self.config.profile("fake")["context"], 16384)
+        self.assertEqual(next(e for e in events if e["type"] == "usage")["context"], 16384)
+
+    def test_search_reads_the_rss_and_falls_back(self):
+        rss = (b"<rss><channel><item><title>One</title><link>https://a.example</link>"
+               b"<description>first</description></item></channel></rss>")
+        with mock.patch.object(web_tools, "_get", return_value=(None, rss)):
+            self.assertIn("https://a.example", web_tools.search("x"))
+        page = b'<a class="result__a" href="https://b.example">Two</a>'
+        with mock.patch.object(web_tools, "_get", side_effect=[(None, b"<html>"), (None, page)]):
+            self.assertIn("https://b.example", web_tools.search("x"))
+
+    def test_a_cut_off_reply_is_continued(self):
+        fake = FakeModel()
+        self.addCleanup(fake.close)
+        self.config.save_profile({"name": "fake", "type": "openai", "url": fake.url, "context": 16384})
+        self.config.data["active"] = "fake"
+        cut = {"choices": [{"delta": {"content": "first half"}, "finish_reason": "length"}]}
+        fake.replies.append((200, sse(cut)))
+        fake.openai(" second half")
+        agent = Agent(self.config, self.skills)
+        agent.run("write", [], lambda event: None, None)
+        self.assertEqual([m["content"] for m in agent.messages if m["role"] == "assistant"],
+                         ["first half", "second half"])
+        stats = agent.messages[-1]["stats"]
+        self.assertGreater(stats["output"], 0)
+        self.assertFalse(stats["exact"])  # this server reports no usage
+        self.assertGreater(fake.requests[0][2]["max_tokens"], 16384 // 4)
+
+    def test_a_request_refused_as_too_long_is_made_to_fit(self):
+        message = ("request exceeds the context window: prompt (12552 tokens) + max tokens (4096) "
+                   "exceeds the context (16384); requests are never truncated")
+        self.assertEqual(agent_module.overflow(message), (12552, 16384))
+        self.assertIsNone(agent_module.overflow("invalid API key"))
+        fake = FakeModel()
+        self.addCleanup(fake.close)
+        self.config.save_profile({"name": "fake", "type": "openai", "url": fake.url, "context": 32768})
+        self.config.data["active"] = "fake"
+        fake.replies.append((400, json.dumps({"error": {"message": message}})))
+        fake.openai("Done")
+        agent = Agent(self.config, self.skills)
+        agent.run("hi " * 3000, [], lambda event: None, None)
+        self.assertEqual(agent.messages[-1]["content"], "Done")
+        self.assertEqual(self.config.profile("fake")["context"], 16384)
+        second = fake.requests[1][2]["max_tokens"]
+        self.assertLess(second + 12552, 16384)
+
+    def test_a_call_written_while_reasoning_runs_and_is_shown(self):
+        fake = FakeModel()
+        self.addCleanup(fake.close)
+        self.config.save_profile({"name": "fake", "type": "openai", "url": fake.url, "context": 16384,
+                                  "tools": "text"})
+        self.config.data["active"] = "fake"
+        call = json.dumps({"name": "write_file", "arguments": {"path": "r.txt", "content": "from reasoning"}})
+        text = f"<tool_call>{call}</tool_call>"
+        fake.replies.append((200, sse(*[{"choices": [{"delta": {"reasoning_content": text[i:i + 7]}}]}
+                                        for i in range(0, len(text), 7)])))
+        fake.openai("Done")
+        events = []
+        Agent(self.config, self.skills).run("write", [], events.append, lambda *a: "allow")
+        self.assertEqual((self.work / "r.txt").read_text(), "from reasoning")
+        written = "".join(e["text"]["delta"] for e in events if e["type"] == "call")
+        self.assertEqual(written, call)
+        self.assertNotIn("tool_call", "".join(e["text"] for e in events if e["type"] == "thinking"))
+
+    def test_a_cut_off_text_call_is_asked_in_pieces(self):
+        fake = FakeModel()
+        self.addCleanup(fake.close)
+        self.config.save_profile({"name": "fake", "type": "openai", "url": fake.url, "context": 16384,
+                                  "tools": "text"})
+        self.config.data["active"] = "fake"
+        half = '<tool_call>{"name": "write_file", "arguments": {"path": "a", "content": "xxxx'
+        fake.replies.append((200, sse({"choices": [{"delta": {"content": half}, "finish_reason": "length"}]})))
+        fake.openai("Done")
+        agent = Agent(self.config, self.skills)
+        agent.run("write", [], lambda event: None, None)
+        sent = fake.requests[1][2]["messages"]
+        self.assertIn("smaller pieces", sent[-1]["content"])
+        self.assertNotIn("xxxx", json.dumps(sent))
 
     def test_attached_document_reaches_the_model(self):
         app = App(self.config)

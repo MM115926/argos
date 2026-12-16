@@ -3,6 +3,7 @@ import ipaddress
 import socket
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, urljoin, urlsplit
+from xml.etree import ElementTree
 
 import requests
 
@@ -85,13 +86,30 @@ def _get(url, params=None):
     raise ValueError("Too many redirects")
 
 
-def search(query):
+def _bing(query):
+    _, data = _get("https://www.bing.com/search", {"format": "rss", "q": query})
+    return [{field: item.findtext(tag) or "" for field, tag in
+             (("title", "title"), ("url", "link"), ("snippet", "description"))}
+            for item in ElementTree.fromstring(data).iter("item")]
+
+
+def _duckduckgo(query):
     _, data = _get("https://html.duckduckgo.com/html/", {"q": query})
     parser = _Results()
     parser.feed(data.decode("utf-8", "replace"))
-    if not parser.found:
-        raise ValueError("The search returned nothing; the search service may be refusing automated requests")
-    return "\n\n".join(f"{r['title'].strip()}\n{r['url']}\n{r['snippet'].strip()}" for r in parser.found[:8])
+    return parser.found
+
+
+def search(query):
+    """Bing's RSS answers programs; DuckDuckGo, often with a bot challenge, is the spare."""
+    for engine in (_bing, _duckduckgo):
+        try:
+            found = engine(query)
+        except (requests.RequestException, ElementTree.ParseError, ValueError, OSError):
+            continue
+        if found:
+            return "\n\n".join(f"{r['title'].strip()}\n{r['url']}\n{r['snippet'].strip()}" for r in found[:8])
+    raise ValueError("The search returned nothing; the search services may be refusing automated requests")
 
 
 def fetch(url):

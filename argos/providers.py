@@ -11,7 +11,7 @@ import json
 import re
 import socket
 import uuid
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import requests
 
@@ -123,22 +123,24 @@ def text_tool_calls(text, names):
 
 
 class _Think:
-    """Splits <think>…</think> from visible text even when it arrives in pieces."""
+    """Splits <think>…</think> (or another pair of tags) from the rest even when it arrives in pieces."""
 
-    def __init__(self):
-        self.inside, self.buffer = False, ""
+    def __init__(self, opening="<think>", closing="</think>", inner="thinking", outer="text"):
+        self.tags, self.kinds = (opening, closing), (outer, inner)
+        self.inside, self.buffer, self.count = False, "", 0
 
     def feed(self, chunk, final=False):
         self.buffer += chunk
         out = []
         while self.buffer:
-            tag = "</think>" if self.inside else "<think>"
-            kind = "thinking" if self.inside else "text"
+            tag = self.tags[self.inside]
+            kind = self.kinds[self.inside]
             at = self.buffer.find(tag)
             if at >= 0:
                 if at:
                     out.append((kind, self.buffer[:at]))
                 self.buffer, self.inside = self.buffer[at + len(tag):], not self.inside
+                self.count += self.inside
                 continue
             keep = 0
             if not final:
@@ -223,9 +225,10 @@ def _openai(profile, system, messages, tools, max_tokens):
     if tools and not text_mode:
         body["tools"] = [{"type": "function", "function": t} for t in tools]
     response = _post(url + "/chat/completions", profile, body)
-    calls, usage, stop = {}, {}, None
+    calls, usage, stop, speed = {}, {}, None, None
     with response:
         for event in _sse(response):
+            speed = (event.get("timings") or {}).get("predicted_per_second") or speed  # llama-server
             if event.get("error"):
                 raise ProviderError(f"The server returned: {json.dumps(event['error'])[:600]}")
             if event.get("usage"):
@@ -250,7 +253,7 @@ def _openai(profile, system, messages, tools, max_tokens):
     yield "end", {
         "calls": [{"id": c["id"] or "t" + uuid.uuid4().hex[:12], "name": c["name"], "args": parse_args(c["args"])}
                   for _, c in sorted(calls.items())],
-        "usage": usage,
+        "usage": {**usage, "tps": speed} if speed else usage,
         "truncated": stop == "length",
     }
 
@@ -368,32 +371,121 @@ def _ollama(profile, system, messages, tools, max_tokens):
             if event.get("done"):
                 stop = event.get("done_reason")
                 usage = {"input": event.get("prompt_eval_count", 0), "output": event.get("eval_count", 0)}
+                if event.get("eval_duration"):
+                    usage["tps"] = usage["output"] / (event["eval_duration"] / 1e9)
     yield "end", {"calls": calls, "usage": usage, "truncated": stop == "length"}
 
 
 BACKENDS = {"openai": _openai, "anthropic": _anthropic, "ollama": _ollama}
 
 
+class _Writing:
+    """Shows a tool call written as text (in the answer or the reasoning) as a call being written."""
+
+    def __init__(self, kind, base):
+        self.split, self.base = _Think("<tool_call>", "</tool_call>", "call", kind), base
+        self.index, self.pending, self.name = 0, "", ""
+
+    def feed(self, chunk, final=False):
+        for part, piece in self.split.feed(chunk, final):
+            if part != "call":
+                yield part, piece
+                continue
+            if self.index != self.split.count:
+                self.index, self.pending, self.name = self.split.count, "", ""
+            self.pending += piece
+            if not self.name:
+                found = re.search(r'"name"\s*:\s*"(\w+)"', self.pending)
+                if not found:
+                    continue
+                self.name = found.group(1)
+            yield "call", {"index": self.base + self.index, "name": self.name, "delta": self.pending}
+            self.pending = ""
+
+
 def stream(profile, system, messages, tools=(), max_tokens=4096):
-    think, visible, end = _Think(), [], None
+    think, visible, reasoning, end = _Think(), [], [], None
+    writing = {"text": _Writing("text", 1000), "thinking": _Writing("thinking", 2000)}
+    kept = {"text": visible, "thinking": reasoning}
+
+    def show(kind, value):
+        if kind in kept:
+            kept[kind].append(value)
+        if kind in writing and tools:
+            yield from writing[kind].feed(value)
+        else:
+            yield kind, value
+
     for kind, value in BACKENDS[profile["type"]](profile, system, messages, list(tools), max_tokens):
         if kind == "text":
             for part, chunk in think.feed(value):
-                if part == "text":
-                    visible.append(chunk)
-                yield part, chunk
+                yield from show(part, chunk)
         elif kind == "end":
             end = value
         else:
-            yield kind, value
+            yield from show(kind, value)
     for part, chunk in think.feed("", final=True):
-        if part == "text":
-            visible.append(chunk)
-        yield part, chunk
+        yield from show(part, chunk)
+    cut_call = any(w.split.inside for w in writing.values())
+    for part in writing.values():
+        yield from part.feed("", final=True)
     content, calls = "".join(visible), end["calls"]
     if not calls and tools:
-        calls, content = text_tool_calls(content, {t["name"] for t in tools})
-    yield "done", {"content": content, "tool_calls": calls, "usage": end["usage"], "truncated": end["truncated"]}
+        names = {t["name"] for t in tools}
+        calls, content = text_tool_calls(content, names)
+        # Some models write the call while reasoning and then say nothing. Only a complete one
+        # that ends the reasoning counts: one in the middle of it is the model thinking aloud
+        thought = "".join(reasoning).rstrip()
+        if not calls and not content.strip() and thought.endswith("</tool_call>"):
+            calls = text_tool_calls(thought, names)[0][-1:]
+    yield "done", {"content": content, "tool_calls": calls, "usage": end["usage"], "truncated": end["truncated"],
+                   "cut_call": cut_call and not calls}
+
+
+def context_size(profile):
+    """Tokens the server accepts for this model, or None when it does not say."""
+    base = profile["url"].rstrip("/")
+    root, name, kind = base.removesuffix("/v1"), profile.get("model") or "", profile["type"]
+    if urlsplit(base).hostname == "api.openai.com":
+        return None
+
+    def get(url, body=None):
+        response = requests.request("POST" if body else "GET", near(url), json=body,
+                                    headers=_headers(profile), timeout=3)
+        response.raise_for_status()
+        return response.json()
+
+    def ollama():
+        info = get(root + "/api/show", {"model": name})["model_info"]
+        most = next(v for k, v in info.items() if k.endswith(".context_length"))
+        # Argos chooses it here: the model's maximum can take all the memory, so no more than
+        # 32768 unless the user asked for more
+        return max(min(most, 32768), min(profile["context"], most))
+
+    def llama_server():
+        query = f"?model={quote(name)}&autoload=false" if name else ""
+        return get(root + "/props" + query)["default_generation_settings"]["n_ctx"]
+
+    def lm_studio():
+        loaded = [m for m in get(root + "/api/v0/models")["data"] if m.get("loaded_context_length")]
+        found = [m for m in loaded if m["id"] == name] if name else loaded
+        return found[0]["loaded_context_length"] if len(found) == 1 else None
+
+    def listed():
+        models = get((root + "/v1" if kind == "anthropic" else _v1(base)) + "/models")["data"]
+        found = [m for m in models if m["id"] == name] or (models if len(models) == 1 else [])
+        fields = ("max_input_tokens", "max_model_len", "context_length", "context_window")
+        return next((found[0][f] for f in fields if found and found[0].get(f)), None)
+
+    ways = {"ollama": (ollama,), "anthropic": (listed,)}.get(kind, (llama_server, lm_studio, listed))
+    for way in ways:
+        try:
+            size = way()
+            if size and int(size) > 0:
+                return int(size)
+        except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError, StopIteration):
+            continue
+    return None
 
 
 def inspect(profile):
@@ -407,7 +499,7 @@ def inspect(profile):
         return response.json()
 
     try:
-        context, vision = None, False
+        vision = False
         if profile["type"] == "ollama":
             models = [m["name"] for m in get(root + "/api/tags")["models"]]
         elif profile["type"] == "anthropic":
@@ -415,11 +507,11 @@ def inspect(profile):
         else:
             models = [m["id"] for m in get(_v1(base) + "/models")["data"]]
             try:
-                props = get(root + "/props")
-                vision = bool(props.get("modalities", {}).get("vision"))
-                context = props["default_generation_settings"]["n_ctx"]
+                vision = bool(get(root + "/props").get("modalities", {}).get("vision"))
             except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError):
                 pass  # only llama-server has /props
+        context = context_size({**profile, "context": profile.get("context") or 16384})
+        context = None if profile["type"] == "ollama" else context
     except (requests.RequestException, ValueError, KeyError, TypeError) as error:
         raise ProviderError(f"No response: {error}") from None
     return {"models": models, "context": context, "vision": vision}

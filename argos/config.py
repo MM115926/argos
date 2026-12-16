@@ -35,6 +35,7 @@ DEFAULTS = {
         "keep_running": False,
         "animations": "full",
         "enter_sends": True,
+        "open_tools": True,
         "max_steps": 50,
     },
     "vision": {
@@ -172,6 +173,14 @@ class Config:
             if old_name and self.data["active"] == old_name:
                 self.data["active"] = name
             self.save()
+
+    def set_context(self, name, size):
+        """The context the server reported for this model."""
+        with self.lock:
+            found = next((p for p in self.data["profiles"] if p["name"] == name), None)
+            if found and found["context"] != max(2048, size):
+                found["context"] = max(2048, size)
+                self.save()
 
     def delete_profile(self, name):
         with self.lock:

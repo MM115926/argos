@@ -6,7 +6,7 @@ A local coding agent with eyes: it reads, edits and runs code with the model you
 
 ## Features
 
-- **Any model, by URL.** llama-server, LM Studio and other OpenAI-compatible servers, Ollama, the Claude API and the OpenAI API. The models each server offers are listed, to switch between them. File writes and edits appear as the model writes them, images from tools are shown in the chat, queued messages are listed, and the speed in tokens per second is displayed.
+- **Any model, by URL.** llama-server, LM Studio and other OpenAI-compatible servers, Ollama, the Claude API and the OpenAI API. The models each server offers are listed, to switch between them. File writes and edits appear as the model writes them, images from tools are shown in the chat, queued messages are listed, and the speed in tokens per second is displayed. The context size is read from the server when it reports it, each answer ends with its token count and speed, and a reply cut by the length limit is continued. Tool cards can be kept folded from Settings.
 - **Coding tools.** Read, search, write and edit files, and run PowerShell commands, also in the background. File edits, and what a command changed in the working folder, can be undone.
 - **Sandbox.** Optionally run commands inside a Windows AppContainer: only the working folder, no network.
 - **Web, desktop and extensions.** Web search and page reading, mouse and keyboard control, MCP servers and helper agents for subtasks.
@@ -82,7 +82,7 @@ They need no GPU and no models: the model server is simulated.
 - Undo does not revert what a command changed outside the working folder, in background commands, or in folders too large to back up.
 - The Claude, OpenAI and Ollama connections are tested against a simulated server.
 - Outside the sandbox, Free mode lets the model reach anything your Windows user can, including stored settings.
-- Web search reads DuckDuckGo result pages, which may refuse automated requests.
+- Web search uses Bing's RSS results, with DuckDuckGo as a fallback; either may refuse automated requests.
 - Skills that depend on another agent's tools are marked *partial*.
 
 ## Layout

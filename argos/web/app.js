@@ -137,7 +137,12 @@ function markdown(node, text) {
 // -- conversation ------------------------------------------------------------
 const log = $("#log");
 const scroller = $("#scroll");
-const nearBottom = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120;
+// The chat follows new text until the user scrolls up, however little, and again once back at the end
+let following = true;
+scroller.addEventListener("scroll", () => {
+  following = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 40;
+}, { passive: true });
+const nearBottom = () => following;
 const toBottom = () => (scroller.scrollTop = scroller.scrollHeight);
 
 function showEmpty() {
@@ -160,6 +165,13 @@ const TOOLS = {
   task: ["Helper agent", "book"], skill: ["Load skill", "book"],
 };
 const toolCards = {};
+const openTools = () => state?.app.open_tools !== false;
+
+// A card the user opens by hand stays open
+log.addEventListener("click", (event) => {
+  const card = event.target.closest("summary")?.parentElement;
+  if (card?.classList.contains("tool")) card.toggleAttribute("data-kept", !card.open);
+});
 
 function newCard() {
   const symbol = el("span"), verb = el("span", { class: "verb" }), target = el("span", { class: "target" });
@@ -179,11 +191,13 @@ function fillCard(entry, name, args) {
     : name === "edit_file" ? [["del", "- ", args.old], ["add", "+ ", args.new]]
     : name === "run_command" ? [["", "", args.command]]
     : Object.entries(args).map(([key, value]) => ["", `${key}: `, typeof value === "object" ? JSON.stringify(value) : value]);
+  const atEnd = entry.source.scrollHeight - entry.source.scrollTop - entry.source.clientHeight < 40;
   entry.source.replaceChildren(...blocks.filter((b) => b[2]).flatMap(([kind, mark, text]) =>
     String(text).replace(/\n$/, "").split("\n").map((line) => el("span", { class: kind, text: mark + line }))));
-  entry.source.scrollTop = entry.source.scrollHeight;
+  if (atEnd) entry.source.scrollTop = entry.source.scrollHeight;
   // What changes files or runs is shown without having to ask; once, so it can be folded again
-  if (!entry.opened && ["write_file", "edit_file", "run_command"].includes(name)) entry.card.open = entry.opened = true;
+  if (!entry.opened && openTools() && ["write_file", "edit_file", "run_command"].includes(name))
+    entry.card.open = entry.opened = true;
 }
 
 // The value of a string argument while its JSON is still arriving
@@ -216,7 +230,7 @@ function toolResult(id, ok, text, images = []) {
       $("#shot").showModal();
     } });
   }));
-  if (images.length) entry.card.open = true;
+  if (images.length && openTools()) entry.card.open = true;
 }
 $("#shot").onclick = () => $("#shot").close();
 
@@ -249,6 +263,13 @@ function permission(event) {
   box.scrollIntoView({ block: "nearest" });
 }
 
+function statsLine({ input, output, tps, exact }) {
+  const about = exact ? "" : "≈ ";
+  const parts = [input && `${input.toLocaleString("en")} tokens read`, `${about}${output.toLocaleString("en")} written`,
+    tps && `${about}${tps.toFixed(1)} tok/s`];
+  return el("div", { class: "notice stats", text: parts.filter(Boolean).join("  ·  ") });
+}
+
 function userMessage(text) {
   return el("div", { class: "msg user", text });
 }
@@ -257,11 +278,14 @@ function renderChat(messages) {
   log.textContent = "";
   Core.busy(false);
   for (const message of messages) {
-    if (message.role === "user") add(userMessage(message.content));
+    if (message.role === "user") {
+      if (!message.auto) add(userMessage(message.content));
+    }
     else if (message.role === "assistant") {
       if (message.content) markdown(add(el("div", { class: "msg assistant" })), message.content);
       for (const call of message.tool_calls || []) toolCard(call.id, call.name, call.args);
     } else toolResult(message.id, !message.content.startsWith("Error:"), message.content);
+    if (message.stats) add(statsLine(message.stats));
   }
   showEmpty();
   toBottom();
@@ -412,7 +436,7 @@ async function refresh(chat = false) {
   if (chat) {
     renderChat(state.chat.messages);
     $("#meter").hidden = true;
-    $("#speed").hidden = true;
+    $("#speed").textContent = "– tok/s";
   }
   renderSide();
 }
@@ -513,8 +537,8 @@ async function send(text, attached, documents) {
           $("#log-alert").hidden = false;
         }
         else if (event.type === "usage") usage(event.used, event.context);
+        else if (event.type === "stats") add(statsLine(event));
         else if (event.type === "speed") {
-          $("#speed").hidden = false;
           $("#speed").textContent = `${event.exact ? "" : "≈ "}${event.tps.toFixed(1)} tok/s`;
         }
       }
@@ -980,6 +1004,8 @@ function renderApp() {
   $("#data-folder").textContent = app.data_folder;
   $("#version").textContent = `Version ${app.version}`;
   $(".hint").hidden = !app.enter_sends;
+  // Turning it off folds what is already on screen too
+  if (!app.open_tools) for (const card of document.querySelectorAll(".tool[open]:not([data-kept])")) card.open = false;
   Core.mode(app.animations);
   document.body.classList.toggle("still", app.animations === "off");
   Core.still();
