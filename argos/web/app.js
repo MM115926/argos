@@ -541,6 +541,19 @@ async function send(text, attached, documents) {
           toolResult(event.id, event.ok, event.text, event.images);
           add(waiting);
         } else if (event.type === "permission") permission(event);
+        else if (event.type === "steered") {
+          for (const item of live.values()) item.card.classList.add("bad"); // cut off: it never runs
+          live.clear();
+          thinking = null;
+          const at = queued.findIndex((m) => m.id === event.id);
+          if (at >= 0) {
+            const [[words, pictures, attached]] = queued.splice(at, 1);
+            const extra = pictures.length + attached.length;
+            add(userMessage(words + (extra ? `\n[${extra} attachment(s)]` : "")));
+            renderQueue();
+            toBottom();
+          }
+        }
         else if (event.type === "notice") add(el("div", { class: "notice", text: event.text }));
         else if (event.type === "error") {
           add(el("div", { class: "notice error", text: event.text }));
@@ -577,13 +590,29 @@ async function send(text, attached, documents) {
 // -- composer ---------------------------------------------------------------
 function renderQueue() {
   $("#queue").replaceChildren(...queued.map((message, i) => el("li", {},
-    el("span", { class: "tag", text: "Queued" }),
+    el("span", { class: "tag", text: message.sending ? "Sending" : "Queued" }),
     el("span", { text: message[0] || `${message[1].length + message[2].length} attachment(s)`, title: message[0] }),
+    streaming && !message.sending ? el("button", { type: "button", class: "ghost",
+      title: "Interrupt and give it to the model now", text: "Send now", onclick: () => sendNow(message) }) : null,
     el("button", { type: "button", class: "icon-button", title: "Remove from the queue", onclick: () => {
       queued.splice(i, 1);
       renderQueue();
     } }, icon("x")))));
 }
+async function sendNow(message) {
+  message.sending = true;
+  message.id = crypto.randomUUID();
+  renderQueue();
+  const [text, images, files] = message;
+  try {
+    await api("/api/chat/steer", { id: message.id, text, images, files });
+  } catch (error) {
+    message.sending = false; // it stays queued
+    renderQueue();
+    toast(error.message, true);
+  }
+}
+
 const input = $("#input");
 function grow() {
   input.style.height = "auto";

@@ -224,6 +224,12 @@ class App:
             self.stop()
         elif path == "/api/undo":
             return {"message": Backups(config.home / "backups").undo()}
+        elif path == "/api/chat/steer":
+            if not self.busy.locked():
+                raise ValueError("No reply is in progress")
+            text, images = self.attach(str(body.get("text", "")).strip(), body.get("images") or [],
+                                       lambda event: None, body.get("files") or [])
+            self.agent.steering.append((str(body.get("id", ""))[:40], text, images))
         elif path in ("/api/chat/new", "/api/chat/open", "/api/chat/delete"):
             if self.busy.locked():
                 raise ValueError("Wait for the reply to finish or stop it")

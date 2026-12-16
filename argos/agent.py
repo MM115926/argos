@@ -4,6 +4,7 @@ import logging
 import re
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -59,9 +60,11 @@ def fit(messages, budget):
         messages[i] = _shorten(messages[i], 200)
     # 2) whole old turns
     dropped = False
-    last_user = max((i for i, m in enumerate(messages) if m["role"] == "user"), default=0)
+    # A turn starts with a request, not with what is added while it runs
+    starts = lambda m: m["role"] == "user" and not (m.get("auto") or m.get("steer"))
+    last_user = max((i for i, m in enumerate(messages) if starts(m)), default=0)
     while total() > target and last_user > 0:
-        end = next((i for i in range(1, last_user + 1) if messages[i]["role"] == "user"), last_user)
+        end = next((i for i in range(1, last_user + 1) if starts(messages[i])), last_user)
         del messages[:end]
         last_user -= end
         dropped = True
@@ -70,7 +73,7 @@ def fit(messages, budget):
         steps = [i for i, m in enumerate(messages) if m["role"] == "assistant"]
         if len(steps) < 2:
             break
-        del messages[steps[0]:steps[1]]
+        messages[steps[0]:steps[1]] = [m for m in messages[steps[0]:steps[1]] if m.get("steer")]
         dropped = True
     # 4) what is left is still too big
     for i in range(len(messages)):
@@ -189,6 +192,7 @@ class Agent:
         self.messages = []
         self.always = set()
         self.cancel = threading.Event()
+        self.steering = deque()
 
     def toolbox(self, context):
         data = self.config.data
@@ -199,6 +203,7 @@ class Agent:
                        sandboxed=bool(data.get("sandbox")), processes=self.processes)
 
     def run(self, text, images, emit, ask):
+        self.steering.clear()  # (id, text, images) sent while this answer is being made
         self.totals = {"input": 0, "output": 0, "seconds": 0.0, "exact": True}
         before = len(self.messages)
         try:
@@ -275,6 +280,10 @@ class Agent:
         limit_steps, taken = int(self.config.data["app"]["step_limit"]), 0
         while not limit_steps or taken < limit_steps:
             taken += 1
+            while self.steering:
+                number, added, pictures = self.steering.popleft()
+                self.messages.append({"role": "user", "content": added, "images": pictures, "steer": True})
+                emit({"type": "steered", "id": number})
             # A task can last hours: a context changed in Settings applies to its next step
             latest = self.config.profile(profile["name"])
             if latest["name"] == profile["name"] and latest["context"] != configured and not profile.get("local"):
@@ -296,7 +305,7 @@ class Agent:
                 speed = _Speed()
                 try:
                     for kind, value in stream:
-                        if self.cancel.is_set():
+                        if self.cancel.is_set() or self.steering:
                             break
                         if kind == "done":
                             reply = value
@@ -328,6 +337,9 @@ class Agent:
                 emit({"type": "notice", "text": "Too long for the model: making room and trying again"})
             if reply is None:
                 self._count(speed, {}, speed.final(None))
+                if self.steering and not self.cancel.is_set():
+                    emit({"type": "message_end", "content": "".join(partial)})  # interrupted to read it
+                    continue
                 if self.cancel.is_set():
                     emit({"type": "notice", "text": "Stopped"})
                 return
@@ -366,6 +378,8 @@ class Agent:
             else:
                 continued = 0  # only replies cut off in a row count: a long task has many
             if not calls:
+                if self.steering:
+                    continue
                 if not reply["content"].strip():
                     emit({"type": "notice", "text": "The model returned an empty reply"})
                 return

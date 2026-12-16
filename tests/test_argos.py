@@ -929,6 +929,41 @@ class Extras(Base):
         Agent(self.config, self.skills).run("look", [], emit, lambda *a: "allow")
         self.assertEqual(shown, [16384, 32768])
 
+    def test_a_message_sent_during_a_reply_interrupts_it(self):
+        fake = FakeModel()
+        self.addCleanup(fake.close)
+        self.config.save_profile({"name": "fake", "type": "openai", "url": fake.url, "context": 16384})
+        self.config.data["active"] = "fake"
+        fake.replies.append((200, sse(*[{"choices": [{"delta": {"content": f"part{i} "}}]} for i in range(20)])))
+        fake.openai("Changed course")
+        events = []
+        agent = Agent(self.config, self.skills)
+
+        def emit(event):
+            events.append(event)
+            if event["type"] == "text" and len(fake.requests) == 1 and not agent.steering:
+                agent.steering.append(("m1", "do it in blue", []))
+
+        agent.run("paint", [], emit, None)
+        self.assertEqual([m["role"] for m in agent.messages], ["user", "assistant", "user", "assistant"])
+        self.assertNotIn("part19", agent.messages[1]["content"])
+        self.assertEqual(agent.messages[2]["content"], "do it in blue")
+        self.assertEqual(agent.messages[3]["content"], "Changed course")
+        self.assertIn({"type": "steered", "id": "m1"}, events)
+
+    def test_trimming_keeps_the_request_and_what_was_added(self):
+        messages = [{"role": "user", "content": "build the game"}]
+        for n in range(20):
+            call = {"id": f"c{n}", "name": "write_file", "args": {"content": "x" * 3000}}
+            messages += [{"role": "assistant", "content": "", "tool_calls": [call]},
+                         {"role": "tool", "id": f"c{n}", "name": "write_file", "content": "ok " * 200}]
+            if n == 1:
+                messages.append({"role": "user", "content": "make it blue", "steer": True})
+        history = fit(messages, 1500)[0]
+        kept = [m["content"] for m in history if m["role"] == "user"]
+        self.assertIn("build the game", kept[0])
+        self.assertIn("make it blue", kept)
+
     def test_attached_document_reaches_the_model(self):
         app = App(self.config)
         data = base64.b64encode(b"the password is banana").decode()
