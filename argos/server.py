@@ -83,8 +83,8 @@ class App:
                 settings[key] = body[key] is True
         if body.get("animations") in ("full", "calm", "off"):
             settings["animations"] = body["animations"]
-        if "max_steps" in body:
-            settings["max_steps"] = min(max(int(body["max_steps"]), 1), 500)
+        if "step_limit" in body:
+            settings["step_limit"] = min(max(int(body["step_limit"] or 0), 0), 100000)
         if "start_with_windows" in body:
             desktop.set_autostart(body["start_with_windows"] is True)
         self.config.save()

@@ -36,7 +36,8 @@ DEFAULTS = {
         "animations": "full",
         "enter_sends": True,
         "open_tools": True,
-        "max_steps": 50,
+        # A new name: the old max_steps saved 50 for everyone, chosen or not
+        "step_limit": 0,  # tool rounds before the agent pauses; 0 = no limit
     },
     "vision": {
         "detector": "rfdetr-medium",

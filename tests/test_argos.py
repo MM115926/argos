@@ -341,10 +341,10 @@ class Server(Base):
         self.assertEqual(self.config.profile("p")["key"], "")
 
     def test_app_settings_are_validated(self):
-        body = {"keep_running": True, "animations": "nope", "max_steps": "9999"}
+        body = {"keep_running": True, "animations": "nope", "step_limit": "-3"}
         self.assertEqual(self.request("POST", "/api/app-settings", body, self.auth())[0], 200)
         app = self.config.data["app"]
-        self.assertEqual((app["keep_running"], app["animations"], app["max_steps"]), (True, "full", 500))
+        self.assertEqual((app["keep_running"], app["animations"], app["step_limit"]), (True, "full", 0))
 
     def test_closes_after_the_last_window(self):
         self.assertFalse(self.app.should_exit(5))
@@ -876,6 +876,28 @@ class Extras(Base):
         out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                              cwd=Path(__file__).parent.parent)
         self.assertEqual(out.stdout.strip(), "False False", out.stderr)
+
+    def test_a_long_task_has_no_step_limit(self):
+        fake = FakeModel()
+        self.addCleanup(fake.close)
+        self.config.save_profile({"name": "fake", "type": "openai", "url": fake.url, "context": 16384,
+                                  "tools": "native"})
+        self.config.data["active"] = "fake"
+        for _ in range(60):
+            fake.openai(calls=[("list_dir", {})])
+        fake.openai("Done")
+        events = []
+        agent = Agent(self.config, self.skills)
+        agent.run("look around", [], events.append, lambda *a: "allow")
+        self.assertEqual(agent.messages[-1]["content"], "Done")
+        self.assertEqual(sum(e["type"] == "tool_result" and e["ok"] for e in events), 60)
+
+        self.config.data["app"]["step_limit"] = 2
+        for _ in range(2):
+            fake.openai(calls=[("list_dir", {})])
+        events.clear()
+        agent.run("again", [], events.append, lambda *a: "allow")
+        self.assertIn("Paused after 2 steps", json.dumps(events))
 
     def test_attached_document_reaches_the_model(self):
         app = App(self.config)

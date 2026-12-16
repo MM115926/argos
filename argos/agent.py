@@ -272,8 +272,9 @@ class Agent:
         local = profile["type"] == "ollama" or (
             profile["type"] == "openai" and urlsplit(profile["url"]).hostname != "api.openai.com")
         continued = 0
-        steps = int(self.config.data["app"]["max_steps"])
-        for _ in range(steps):
+        limit_steps, taken = int(self.config.data["app"]["step_limit"]), 0
+        while not limit_steps or taken < limit_steps:
+            taken += 1
             for attempt in range(4):
                 budget = int((context - max_tokens - 512) / self.ratio) - overhead
                 history, dropped = fit(self.messages, max(budget, 500))
@@ -356,6 +357,8 @@ class Agent:
                     nudge = SPLIT if reply["cut_call"] else CONTINUE if reply["content"].strip() else ANSWER
                     self.messages.append({"role": "user", "content": nudge, "auto": True})
                     continue
+            else:
+                continued = 0  # only replies cut off in a row count: a long task has many
             if not calls:
                 if not reply["content"].strip():
                     emit({"type": "notice", "text": "The model returned an empty reply"})
@@ -373,7 +376,7 @@ class Agent:
             if self.cancel.is_set():
                 emit({"type": "notice", "text": "Stopped"})
                 return
-        emit({"type": "notice", "text": f"Paused after {steps} steps. Type \"continue\" to go on"})
+        emit({"type": "notice", "text": f"Paused after {limit_steps} steps. Type \"continue\" to go on"})
 
     def _summarize(self, profile, history, omitted, emit):
         """Old messages no longer fit: keep what matters of them instead of just dropping them."""
