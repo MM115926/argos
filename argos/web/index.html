@@ -262,6 +262,14 @@
   <label class="toggle"><span><strong>Start silently</strong><small>At sign-in, stay in the background without a window</small></span><input type="checkbox" data-app="start_minimized"><i></i></label>
   <label class="toggle"><span><strong>Keep running when closed</strong><small>Reopening is instant; models stay loaded</small></span><input type="checkbox" data-app="keep_running"><i></i></label>
   <div class="setting"><span><strong>Desktop shortcut</strong><small>Opens Argos without any console</small></span><button type="button" id="make-shortcut" class="ghost">Create</button></div>
+  <h3>Phone</h3>
+  <label class="toggle"><span><strong>Access from your phone</strong><small>Tailscale or the same Wi-Fi. Whoever scans the code controls the agent</small></span><input type="checkbox" id="phone"><i></i></label>
+  <div id="phone-info" class="custom" hidden>
+    <img id="phone-qr" alt="QR code to open Argos on the phone" width="200" height="200">
+    <small id="phone-url"></small>
+    <small id="phone-how"></small>
+    <div><button type="button" id="phone-renew" class="ghost">New code</button></div>
+  </div>
   <h3>Interface</h3>
   <div class="setting"><span><strong>Animations</strong><small>Lower them while the GPU is busy elsewhere</small></span>
     <select data-app="animations" aria-label="Animations"><option value="full">Full</option><option value="calm">Calm</option><option value="off">Off</option></select></div>

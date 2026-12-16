@@ -113,6 +113,8 @@ main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .custom > span { display: flex; flex-direction: column; }
 .custom small { color: var(--dim); }
 .custom > div { display: flex; gap: 8px; justify-content: flex-end; }
+#phone-qr { align-self: center; border-radius: 8px; }
+#phone-url { overflow-wrap: anywhere; user-select: all; }
 .custom textarea { resize: vertical; min-height: 90px; }
 #chats input.rename { flex: 1; min-width: 0; padding: 4px 8px; }
 #speed { font-size: 11px; color: var(--soft); font-variant-numeric: tabular-nums; white-space: nowrap; }

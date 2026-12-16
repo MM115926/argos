@@ -304,14 +304,16 @@ function renderChat(messages) {
     else if (message.role === "assistant") {
       if (message.content) markdown(add(el("div", { class: "msg assistant" })), message.content);
       for (const call of message.tool_calls || []) toolCard(call.id, call.name, call.args);
-    } else toolResult(message.id, !message.content.startsWith("Error:"), message.content);
+    } else toolResult(message.id, message.ok ?? !failed(message.content), message.content);
     if (message.stats) add(statsLine(message.stats));
   }
   showEmpty();
   toBottom();
 }
 
-let used = 0;
+let used = 0, seenRun = 0;
+// Chats saved before each result recorded whether it worked
+const failed = (text) => text.startsWith("Error:") || /\n\[(exit code (?!0\])|still running|cancelled by)/.test(text);
 
 /** The context can change under an open chat: the meter follows the active model. */
 function contextChanged() {
@@ -486,6 +488,7 @@ function renderSide() {
 
 async function refresh(chat = false) {
   state = await api("/api/state");
+  seenRun = state.run.id;
   if (chat) {
     renderChat(state.chat.messages);
     $("#meter").hidden = true;
@@ -497,6 +500,7 @@ async function refresh(chat = false) {
   started = state.chat.messages.find((m) => m.time)?.time;
   showWorked();
   if (document.activeElement !== $("#instructions")) $("#instructions").value = state.instructions;
+  await renderPhone(state.phone);
 }
 
 function busy(value) {
@@ -507,10 +511,26 @@ function busy(value) {
   $("#stop").hidden = !value;
 }
 
+/** A run started somewhere else (the phone): show what there was before it and follow it. */
+async function watch() {
+  if (streaming) return;
+  busy(true);
+  try {
+    state = await api("/api/state");
+    renderChat(state.chat.messages.slice(0, state.run.base));
+    renderSide();
+  } catch (error) {
+    busy(false);
+    return;
+  }
+  return send(null, [], []);
+}
+
 async function send(text, attached, documents) {
+  const watching = text === null;
   busy(true);
   const names = [...(attached.length ? [`${attached.length} image(s)`] : []), ...documents.map((f) => f.name)];
-  add(userMessage(text + (names.length ? `\n[${names.join(", ")}]` : ""), Date.now() / 1000));
+  if (!watching) add(userMessage(text + (names.length ? `\n[${names.join(", ")}]` : ""), Date.now() / 1000));
   startedAt = Date.now();
   toBottom();
   let mini = null;
@@ -536,10 +556,10 @@ async function send(text, attached, documents) {
     if (follow) toBottom();
   };
   try {
-    const response = await fetch("/api/chat", {
-      method: "POST",
+    const response = await fetch(watching ? "/api/watch" : "/api/chat", {
+      method: watching ? "GET" : "POST",
       headers: { "X-Argos-Token": token },
-      body: JSON.stringify({ text, images: attached, files: documents }),
+      body: watching ? undefined : JSON.stringify({ text, images: attached, files: documents }),
     });
     if (!response.ok) throw new Error((await response.json()).error);
     const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
@@ -590,12 +610,19 @@ async function send(text, attached, documents) {
           toolResult(event.id, event.ok, event.text, event.images);
           add(waiting);
         } else if (event.type === "permission") permission(event);
+        else if (event.type === "permission_done") {
+          for (const node of document.querySelectorAll(".permission"))
+            if (node.dataset.id === event.id) node.remove();
+        } else if (event.type === "user") {
+          if (watching) add(userMessage(event.text, event.time));
+        }
         else if (event.type === "steered") {
           for (const item of live.values()) item.card.classList.add("bad"); // cut off: it never runs
           live.clear();
           thinking = null;
           const at = queued.findIndex((m) => m.id === event.id);
-          if (at >= 0) {
+          if (at < 0) add(userMessage(event.text, Date.now() / 1000)); // sent from the phone
+          else {
             const [[words, pictures, attached]] = queued.splice(at, 1);
             const extra = pictures.length + attached.length;
             add(userMessage(words + (extra ? `\n[${extra} attachment(s)]` : ""), Date.now() / 1000));
@@ -1106,6 +1133,35 @@ for (const field of document.querySelectorAll("[data-app]")) {
     finally { await refresh(); }
   });
 }
+let phoneQR = null;
+async function renderPhone(phone) {
+  $("#phone").checked = phone.running;
+  $("#phone-info").hidden = !phone.running && !phone.error;
+  $("#phone-url").textContent = phone.running ? phone.url : phone.error;
+  $("#phone-how").textContent = phone.via === "tailscale"
+    ? "Through Tailscale: the phone needs it turned on, and can be anywhere"
+    : "Same Wi-Fi only: this PC has no Tailscale with HTTPS";
+  $("#phone-how").hidden = !phone.running;
+  $("#phone-qr").hidden = $("#phone-renew").hidden = !phone.running;
+  if (phone.running && phoneQR !== phone.url) {
+    phoneQR = phone.url;
+    $("#phone-qr").src = (await blob("/api/phone/qr")) || "";
+  }
+}
+const setPhone = (renew) => safe(async () => {
+  try { await api("/api/phone", { enabled: $("#phone").checked, renew }); }
+  finally { await refresh(); }
+});
+$("#phone").onchange = setPhone(false);
+$("#phone-renew").onclick = setPhone(true);
+// With phone access on, a task may start without this window asking for it
+setInterval(async () => {
+  if (streaming || !state?.phone.running) return;
+  try {
+    if ((await api("/api/activity")).busy) await watch();
+    else if (seenRun !== (await api("/api/state")).run.id) await refresh(true);
+  } catch { /* the next tick tries again */ }
+}, 3000);
 $("#chat-title").ondblclick = (e) => renameChat(state.chat.id, e.currentTarget.textContent, e.currentTarget);
 $("#instructions-save").onclick = safe(async () => {
   await api("/api/instructions", { text: $("#instructions").value });

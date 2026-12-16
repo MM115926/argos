@@ -65,6 +65,8 @@ def main():
     port = server.server_port
     runtime.write_text(json.dumps({"port": port, "token": app.token}), encoding="utf-8")
     log.info("Argos started on port %d", port)
+    if config.data["app"]["phone"]:
+        app.remote.start()
     hidden = args.no_window or (args.startup and config.data["app"]["start_minimized"])
     if not hidden:
         desktop.open_window(window_url(port, app.token), config.home / "browser")

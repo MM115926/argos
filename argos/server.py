@@ -2,7 +2,6 @@
 import base64
 import json
 import logging
-import queue
 import secrets
 import threading
 import time
@@ -13,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+from .remote import Feed, Remote
 from . import __version__, applog, desktop, documents, local, mcp, providers, sandbox, vision as vision_module
 from .agent import Agent
 from .config import seal
@@ -47,6 +47,8 @@ class App:
         self.quit = threading.Event()
         self.windows, self.had_window, self.window_gone = 0, False, 0.0
         self.presence_lock = threading.Lock()
+        self.feed = Feed()
+        self.remote = Remote(self)
         self.new_chat()
 
     # -- windows -------------------------------------------------------------
@@ -70,7 +72,7 @@ class App:
         """waited: seconds since launch; a window that never shows up also ends the process."""
         if self.quit.is_set():
             return True
-        if self.config.data["app"]["keep_running"] or self.windows:
+        if self.config.data["app"]["keep_running"] or self.windows or self.remote.running:
             return False
         if not self.had_window:
             return waited > 120
@@ -124,6 +126,7 @@ class App:
 
     def close(self):
         """Nothing the agent started may outlive the app."""
+        self.remote.stop()
         self.stop_processes()
         self.mcp.stop()
         self.llama.stop()
@@ -179,6 +182,8 @@ class App:
         return {
             "config": self.config.public(),
             "instructions": self.instructions(),
+            "phone": self.remote.status(),
+            "run": {"id": self.feed.run, "base": self.feed.base},
             "chat": {"id": self.chat_id, "title": self.title, "messages": [
                 {k: v for k, v in m.items() if k != "images"} for m in self.agent.messages]},
             "chats": self.list_chats(),
@@ -246,6 +251,9 @@ class App:
             return {"message": Backups(config.home / "backups").undo()}
         elif path == "/api/chat/rename":
             self.rename_chat(str(body["id"]), str(body["title"]))
+        elif path == "/api/phone":
+            self.set_phone(body.get("enabled") is True, body.get("renew") is True)
+            return self.remote.status()
         elif path == "/api/instructions":
             text = str(body.get("text", ""))
             if len(text) > 20000:
@@ -360,13 +368,14 @@ class App:
             waiting[0].set()
 
     # -- conversation ----------------------------------------------------
-    def chat(self, body, send):
-        """Run the agent in another thread and forward its events with send()."""
+    def start(self, body):
+        """Run the agent in another thread; what it does goes to the feed, whoever asked for it."""
         if not self.busy.acquire(blocking=False):
             raise ValueError("A reply is already in progress")
-        events = queue.Queue()
         agent = self.agent
         agent.cancel.clear()
+        run, events = self.feed.begin(len(agent.messages)), self.feed
+        events.put({"type": "user", "text": str(body.get("text", "")).strip()[:4000], "time": time.time()})
 
         def ask(call_id, tool, preview):
             waiting = [threading.Event(), "deny"]
@@ -375,6 +384,7 @@ class App:
             while not waiting[0].wait(0.2) and not agent.cancel.is_set():
                 pass
             self.pending.pop(call_id, None)
+            events.put({"type": "permission_done", "id": call_id})
             return waiting[1]
 
         def work():
@@ -396,17 +406,30 @@ class App:
                     events.put(None)
 
         threading.Thread(target=work, daemon=True).start()
+        return run
+
+    def chat(self, body, send):
+        """Start a run and forward its events with send()."""
+        self.stream(self.start(body), send)
+
+    def stream(self, run, send):
         try:
-            while True:
-                try:
-                    event = events.get(timeout=2)
-                except queue.Empty:
-                    event = {"type": "ping"}  # detects a closed window
-                if event is None:
-                    break
+            for event in self.feed.follow(run):
                 send(event)
         except OSError:
-            self.stop()
+            if not self.remote.running:  # nobody else could be watching it
+                self.stop()
+
+    def set_phone(self, enabled, renew=False):
+        if renew:
+            self.remote.code(renew=True)
+        if enabled:
+            if not self.remote.running:
+                self.remote.start()
+        else:
+            self.remote.stop()
+        self.config.data["app"]["phone"] = self.remote.running
+        self.config.save()
 
     def attach(self, text, uploads, emit, files=()):
         """Uploads and camera: sent as-is when the model can see, as a text report when it cannot."""
@@ -444,6 +467,10 @@ class App:
         if not text and not images:
             raise ValueError("Empty message")
         return text, images
+
+
+# Read once: after an update on disk, a running app must not serve a page newer than itself
+PAGES = {name: (WEB / name).read_bytes() for name, _ in STATIC.values()}
 
 
 def make_handler(app):
@@ -489,7 +516,7 @@ def make_handler(app):
                 return self.reply(200, (WEB / "icon.ico").read_bytes(), "image/x-icon")
             if url.path in STATIC:
                 name, kind = STATIC[url.path]
-                return self.reply(200, (WEB / name).read_bytes(), kind)
+                return self.reply(200, PAGES[name], kind)
             if not self.authorized(query):
                 return self.reply(403, {"error": "Forbidden"})
             if url.path == "/api/ping":
@@ -507,10 +534,22 @@ def make_handler(app):
                 after = query.get("after", ["-1"])[0]
                 text, offset = applog.tail(app.config.home / name, int(after) if after.lstrip("-").isdigit() else -1)
                 return self.reply(200, {"text": text, "offset": offset})
+            if url.path == "/api/phone/qr" and app.remote.running:
+                return self.reply(200, app.remote.qr(), "image/png")
+            if url.path == "/api/watch":
+                self.close_connection = True  # the stream has no length: its end closes it
+                self.head(200, "application/x-ndjson")
+
+                def forward(event):
+                    self.wfile.write(json.dumps(event, ensure_ascii=False).encode() + b"\n")
+                    self.wfile.flush()
+
+                return app.stream(app.feed.run, forward)
             if url.path == "/api/state":
                 return self.reply(200, app.state())
             if url.path == "/api/activity":
-                return self.reply(200, {"loaded": app.loaded(), "download": app.hub.status()})
+                return self.reply(200, {"loaded": app.loaded(), "download": app.hub.status(),
+                                        "busy": app.busy.locked()})
             if url.path == "/api/vision/status" and app.vision:
                 return self.reply(200, app.vision.status())
             if url.path == "/api/vision/qr" and app.vision:

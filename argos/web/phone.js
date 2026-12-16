@@ -1,0 +1,166 @@
+"use strict";
+const $ = (selector) => document.querySelector(selector);
+// The code arrives in the address scanned from the PC; kept for later visits
+const code = location.hash.slice(1) || localStorage.getItem("argos-code") || "";
+if (code) localStorage.setItem("argos-code", code);
+
+let run = 0, after = 0, answer = null, live = {}, cards = {};
+
+async function api(path, body) {
+  const response = await fetch(path, {
+    method: body ? "POST" : "GET",
+    headers: { "X-Argos-Code": code },
+    body: body && JSON.stringify(body),
+  });
+  if (response.status === 403) throw new Error("Wrong code: scan the QR in Argos again");
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error);
+  return data;
+}
+
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    if (key === "text") node.textContent = value;
+    else if (key.startsWith("on")) node[key] = value;
+    else node.setAttribute(key, value);
+  }
+  node.append(...children.filter(Boolean));
+  return node;
+}
+
+const log = $("#log");
+const atEnd = () => log.scrollHeight - log.scrollTop - log.clientHeight < 60;
+const toEnd = () => (log.scrollTop = log.scrollHeight);
+const note = (text, kind = "") => log.append(el("p", { class: "note " + kind, text }));
+const clock = (seconds) => new Date(seconds * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+function user(text, time) {
+  log.append(el("div", { class: "user", text }, time && el("small", { text: clock(time) })));
+}
+
+function card(name, args) {
+  const target = args.path || args.command || args.query || args.url || args.pattern || args.prompt || "";
+  const out = el("pre"), shots = el("div");
+  const node = el("details", {}, el("summary", { text: `${name} ${String(target).slice(0, 80)}` }),
+    args.content || args.new ? el("pre", { text: args.content || args.new }) : null, out, shots);
+  log.append(node);
+  return { node, out, shots };
+}
+
+function show(event) {
+  if (event.type === "user") user(event.text, event.time);
+  else if (event.type === "text") {
+    if (!answer) log.append((answer = el("div", { class: "assistant" })));
+    answer.append(event.text);
+  } else if (event.type === "message_end") {
+    if (answer) answer.textContent = event.content;
+    answer = null;
+  } else if (event.type === "call") {
+    const { index, name } = event.text;
+    if (!live[index]) log.append((live[index] = el("p", { class: "note", text: `Writing ${name}…` })));
+  } else if (event.type === "tool") {
+    for (const node of Object.values(live)) node.remove();
+    live = {};
+    cards[event.id] = card(event.name, event.args);
+  } else if (event.type === "tool_result") {
+    const entry = cards[event.id];
+    if (!entry) return;
+    entry.node.className = event.ok ? "ok" : "bad";
+    entry.out.textContent = event.text;
+    for (const data of event.images || [])
+      entry.shots.append(el("img", { src: "data:image/jpeg;base64," + data, alt: "Image from the agent" }));
+    if ((event.images || []).length) entry.node.open = true;
+  } else if (event.type === "permission") {
+    const answerWith = (decision) => () => api("/api/permission", { id: event.id, decision }).catch(fail);
+    log.append(el("div", { class: "permission", "data-id": event.id },
+      el("strong", { text: `Allow ${event.tool}?` }), el("pre", { text: event.preview }),
+      el("div", {}, el("button", { type: "button", text: "Deny", onclick: answerWith("deny") }),
+        el("button", { type: "button", text: "Allow", onclick: answerWith("allow") }))));
+  } else if (event.type === "permission_done") {
+    for (const node of document.querySelectorAll(".permission"))
+      if (node.dataset.id === event.id) node.remove();
+  } else if (event.type === "steered") user(event.text, Date.now() / 1000);
+  else if (event.type === "notice") note(event.text);
+  else if (event.type === "error") note(event.text, "error");
+}
+
+function fail(error) {
+  note(error.message, "error");
+  toEnd();
+}
+
+async function load() {
+  const chat = await api("/api/chat");
+  log.textContent = "";
+  answer = null;
+  live = {};
+  cards = {};
+  for (const message of chat.messages) {
+    if (message.role === "user") user(message.text, message.time);
+    else {
+      if (message.text) log.append(el("div", { class: "assistant", text: message.text }));
+      for (const tool of message.tools) card(tool.name, tool.args);
+    }
+  }
+  $("#title").textContent = chat.title || "Argos";
+  toEnd();
+}
+
+async function follow() {
+  for (;;) {
+    try {
+      if (!run) {
+        await load();
+        run = -1; // any run number differs: its events come from the start
+      }
+      const data = await api(`/api/events?run=${Math.max(run, 0)}&after=${after}`);
+      if (data.run !== run) {
+        if (run !== -1) await load();
+        // A finished run is already part of the chat that was just read
+        else if (data.done) Object.assign(data, { events: [] });
+        run = data.run;
+      }
+      const follows = atEnd();
+      data.events.forEach(show);
+      after = data.after;
+      if (follows && data.events.length) toEnd();
+      $("#state").textContent = data.done ? "Ready" : "Working…";
+      $("#stop").hidden = data.done;
+      if (data.done && !data.events.length) await new Promise((ok) => setTimeout(ok, 1000));
+    } catch (error) {
+      $("#state").textContent = error.message;
+      await new Promise((ok) => setTimeout(ok, 3000));
+    }
+  }
+}
+
+async function screenshot() {
+  $("#screen").hidden = false;
+  try {
+    const { image, monitors } = await api(`/api/screen?monitor=${$("#monitor").value}`);
+    $("#shot").src = "data:image/jpeg;base64," + image;
+    const list = $("#monitor");
+    while (list.options.length <= monitors) list.add(new Option(`Monitor ${list.options.length}`, list.options.length));
+  } catch (error) {
+    $("#screen").hidden = true;
+    fail(error);
+  }
+}
+
+$("#show-screen").onclick = screenshot;
+$("#again").onclick = screenshot;
+$("#monitor").onchange = screenshot;
+$("#close-screen").onclick = () => ($("#screen").hidden = true);
+$("#shot").onclick = () => $("#shot").classList.toggle("zoom");
+$("#stop").onclick = () => api("/api/stop", {}).catch(fail);
+$("#composer").onsubmit = async (event) => {
+  event.preventDefault();
+  const input = $("#input"), text = input.value.trim();
+  if (!text) return;
+  try {
+    await api("/api/send", { text });
+    input.value = "";
+  } catch (error) { fail(error); }
+};
+follow();

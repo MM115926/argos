@@ -18,7 +18,7 @@ from pathlib import Path
 from unittest import mock
 
 from argos import applog, control, desktop, documents, hub, local, mcp, providers, sandbox, screen, skills, vision
-from argos import web_tools
+from argos import remote, web_tools
 import requests
 from argos import agent as agent_module
 from argos.agent import Agent, fit
@@ -949,7 +949,7 @@ class Extras(Base):
         self.assertNotIn("part19", agent.messages[1]["content"])
         self.assertEqual(agent.messages[2]["content"], "do it in blue")
         self.assertEqual(agent.messages[3]["content"], "Changed course")
-        self.assertIn({"type": "steered", "id": "m1"}, events)
+        self.assertIn({"type": "steered", "id": "m1", "text": "do it in blue"}, events)
 
     def test_trimming_keeps_the_request_and_what_was_added(self):
         messages = [{"role": "user", "content": "build the game"}]
@@ -1023,6 +1023,93 @@ class Extras(Base):
         self.assertNotIn("time", fake.requests[0][2]["messages"][1])
         self.assertGreater(app.agent.messages[0]["time"], 0)
         self.assertEqual(app.state()["instructions"], "# Always use tabs")
+
+    def test_phone_access(self):
+        fake = FakeModel()
+        self.addCleanup(fake.close)
+        self.config.save_profile({"name": "fake", "type": "openai", "url": fake.url, "context": 16384,
+                                  "tools": "native"})
+        self.config.data["active"] = "fake"
+        app = App(self.config)
+        try:
+            app.remote.start("127.0.0.1", 0)
+        finally:
+            self.addCleanup(app.remote.stop)
+        if not app.remote.running:
+            self.skipTest(app.remote.error)
+        self.assertFalse(app.should_exit(1000))
+        root = app.remote.url.rstrip("/")
+        code = {"X-Argos-Code": app.remote.code()}
+
+        def call(path, headers=code, body=None):
+            return requests.request("POST" if body is not None else "GET", root + path, headers=headers,
+                                    json=body, verify=False, timeout=30)
+
+        with mock.patch("urllib3.connectionpool.warnings.warn"):
+            self.assertEqual(call("/", {}).status_code, 200)
+            self.assertEqual(call("/api/chat", {}).status_code, 403)
+            self.assertEqual(call("/api/chat", {"X-Argos-Code": "nope"}).status_code, 403)
+            self.assertEqual(call("/api/state").status_code, 404)  # nothing of the PC's own interface
+            fake.openai(calls=[("write_file", {"path": "p.txt", "content": "hi"})])
+            fake.openai("Written")
+            self.assertEqual(call("/api/send", body={"text": "write it"}).status_code, 200)
+            events, deadline = [], time.monotonic() + 30
+            after = 0
+            while time.monotonic() < deadline:
+                data = call(f"/api/events?run={app.feed.run}&after={after}").json()
+                after = data["after"]
+                events += data["events"]
+                for event in data["events"]:
+                    if event["type"] == "permission":
+                        call("/api/permission", body={"id": event["id"], "decision": "allow"})
+                if data["done"] and not data["events"]:
+                    break
+            self.assertEqual((self.work / "p.txt").read_text(), "hi")
+            self.assertIn("permission_done", [e["type"] for e in events])
+            self.assertEqual(call("/api/chat").json()["messages"][0]["text"], "write it")
+            old = app.remote.code()
+            self.assertNotEqual(app.remote.code(renew=True), old)
+            self.assertEqual(call("/api/chat").status_code, 403)
+
+    def test_a_command_that_fails_is_not_shown_as_fine(self):
+        for output, failed in (("boom\n[exit code 1]", True), ("x\n[exit code 0]", False),
+                               ("x\n[exit code 10]\n[2 file(s) changed; Undo restores them]", True),
+                               ("the log said\n[exit code 1]\nand went on\n[exit code 0]", False),
+                               ("x\n[still running after 5 s, process killed]", True)):
+            self.assertEqual(bool(agent_module.FAILED_COMMAND.search(output)), failed, output)
+
+    def test_phone_access_through_tailscale(self):
+        app = App(self.config)
+        ran = []
+
+        def fake(*args):
+            ran.append(args)
+            if args[0] == "status":
+                return json.dumps({"BackendState": "Running", "CertDomains": ["pc.tail1.ts.net"]})
+            return "{}"
+
+        with mock.patch.object(remote, "tailscale", side_effect=fake):
+            app.remote.start(port=8497)
+            self.addCleanup(app.remote.stop)
+            self.assertEqual((app.remote.url, app.remote.status()["via"]),
+                             ("https://pc.tail1.ts.net:8497/", "tailscale"))
+            self.assertTrue(app.remote.server.server_address[0].startswith("127."))  # not open to the network
+            self.assertIn(("serve", "--bg", "--https=8497", "http://localhost:8497"), ran)
+            app.remote.stop()
+            self.assertEqual(ran[-1], ("serve", "--https=8497", "off"))
+
+    def test_shortened_history_cannot_pass_for_file_content(self):
+        call = {"id": "c", "name": "write_file", "args": {"path": "a.js", "content": "const x = 1;\n" * 300}}
+        messages = [{"role": "user", "content": "go"}, {"role": "assistant", "content": "", "tool_calls": [call]},
+                    {"role": "tool", "id": "c", "name": "write_file", "content": "ok"}]
+        messages += [{"role": "assistant", "content": "a" * 900, "tool_calls": []} for _ in range(5)]
+        history = fit(messages, 2500)[0]
+        shown = next(c["args"]["content"] for m in history for c in m.get("tool_calls") or [])
+        self.assertNotIn("const x", shown)
+        self.assertNotIn("\u2026", shown)
+        with self.assertRaisesRegex(ToolError, "shortened history"):
+            self.box.run("write_file", {"path": "b.js", "content": "start\n" + shown})
+        self.assertFalse((self.work / "b.js").exists())
 
     def test_attached_document_reaches_the_model(self):
         app = App(self.config)

@@ -12,6 +12,7 @@ A local coding agent with eyes: it reads, edits and runs code with the model you
 - **Web, desktop and extensions.** Web search and page reading, mouse and keyboard control, MCP servers and helper agents for subtasks.
 - **Attachments.** Images, video (as frames), PDF, Word, Excel, PowerPoint and text files.
 - **Long conversations.** When the context fills up, old tool output is trimmed and older steps are replaced by a structured summary. The model can still search the whole conversation word for word.
+- **From your phone.** Turn on phone access, scan the code and watch the work live, send requests, answer permission prompts and see the screen. With Tailscale it works from anywhere at one fixed HTTPS address; otherwise on the same Wi-Fi.
 - **Your way.** Add your own Markdown instructions to every chat, rename chats, and see when each message was sent and how long the agent has worked. A queued message can be sent while the model is working.
 - **You stay in control.** Writes, commands, web access, screenshots, mouse and keyboard and MCP tools are shown before they happen, unless you turn on *Free mode*. The agent cannot operate the Argos window itself.
 - **Skills.** `SKILL.md` skills, with one-click sync from Claude Code and Codex. The originals are only read.

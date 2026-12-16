@@ -27,6 +27,9 @@ _S = {"type": "string"}
 _I = {"type": "integer"}
 _B = {"type": "boolean"}
 
+# What Argos itself puts where it shortens something: it must never end up inside a file
+LEFT_OUT = re.compile(r"\[Argos left out \d+ characters")
+
 SPECS = [
     _spec("read_file", "Read a text file with line numbers.", ["path"], path=_S, offset=_I, limit=_I),
     _spec("write_file", "Create or overwrite a whole file.", ["path", "content"], path=_S, content=_S),
@@ -247,11 +250,15 @@ class Toolbox:
         missing = [k for k in spec["parameters"]["required"] if k not in args]
         if missing:
             raise ToolError(f"Missing arguments: {', '.join(missing)}")
+        if name in ("write_file", "edit_file", "run_command") and any(
+                isinstance(v, str) and LEFT_OUT.search(v) for v in args.values()):
+            raise ToolError("Not done: the text contains Argos' note about shortened history, not real code. "
+                            "Read the file and send the full text.")
         result = getattr(self, "_" + name)(args)
         text, images = result if isinstance(result, tuple) else (result, [])
         if len(text) > self.limit:
             half = self.limit // 2
-            text = f"{text[:half]}\n… [{len(text) - self.limit} characters trimmed] …\n{text[-half:]}"
+            text = f"{text[:half]}\n[Argos left out {len(text) - self.limit} characters here]\n{text[-half:]}"
         return text, images
 
     def _read_file(self, args):
@@ -273,7 +280,7 @@ class Toolbox:
             out.append(row)
         end = start + len(out) - 1
         if end < len(lines):
-            out.append(f"… ({len(lines)} lines; continue with offset={end + 1})")
+            out.append(f"[{len(lines)} lines in all; continue with offset={end + 1}]")
         return "\n".join(out)
 
     def _write_file(self, args):

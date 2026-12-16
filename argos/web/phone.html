@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="theme-color" content="#0b0d11">
+  <title>Argos</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="stylesheet" href="/phone.css">
+</head>
+<body>
+  <header>
+    <div><strong id="title">Argos</strong><small id="state">Connecting…</small></div>
+    <button type="button" id="show-screen">Screen</button>
+    <button type="button" id="stop" hidden>Stop</button>
+  </header>
+  <main id="log"></main>
+  <section id="screen" hidden>
+    <div><select id="monitor" aria-label="Monitor"><option value="0">All monitors</option></select>
+      <button type="button" id="again">Refresh</button><button type="button" id="close-screen">Close</button></div>
+    <div id="picture"><img id="shot" alt="Screenshot of the PC"></div>
+  </section>
+  <form id="composer">
+    <textarea id="input" rows="1" placeholder="Ask Argos…" aria-label="Message"></textarea>
+    <button type="submit">Send</button>
+  </form>
+  <script src="/phone.js"></script>
+</body>
+</html>
