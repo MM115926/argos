@@ -394,8 +394,9 @@ class App:
         text = "\n\n".join([text, *attached]).strip()
         if uploads:
             frames = [vision_module.decode(data) for data in uploads[:4]] + frames
-        elif not frames and self.config.data["vision"]["attach_camera"] and self.vision and self.vision.frame is not None:
-            frames = [self.vision.frame.copy()]
+        elif not frames and self.config.data["vision"]["attach_camera"] and self.vision:
+            frame = self.vision.frame
+            frames = [] if frame is None else [frame]
         images = []
         for number, frame in enumerate(frames, 1):
             if profile.get("vision"):
@@ -483,8 +484,10 @@ def make_handler(app):
                 image = app.vision.qr()
                 if image:
                     return self.reply(200, image, "image/png")
-            if url.path == "/api/vision/frame" and app.vision and app.vision.jpeg:
-                return self.reply(200, app.vision.jpeg, "image/jpeg")
+            if url.path == "/api/vision/frame" and app.vision:
+                jpeg = app.vision.jpeg
+                if jpeg:
+                    return self.reply(200, jpeg, "image/jpeg")
             self.reply(404, {"error": "Not found"})
 
         def do_POST(self):

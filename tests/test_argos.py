@@ -23,6 +23,7 @@ import requests
 from argos import agent as agent_module
 from argos.agent import Agent, fit
 from argos.config import Config, seal, unseal
+from argos.eyes import Worker
 from argos.server import App, create_server
 from argos.tools import ToolError, Toolbox
 
@@ -467,17 +468,61 @@ class Sight(Base):
         self.assertEqual(app.loaded(), [])
 
     def test_camera_turned_on_for_one_picture_is_turned_off(self):
-        eyes = vision.Vision(self.config)
         calls = []
 
-        def start(source):
-            calls.append(source)
-            eyes.frame = mock.Mock()
+        def call(method, settings, *args, start=True):
+            calls.append(method)
+            if method == "status":
+                return {"running": False, "error": "", "phone_url": ""}
+            return "frame" if method == "frame" else None
 
-        eyes.start, eyes.stop = start, lambda: calls.append("stop")
+        worker = mock.Mock(call=call, error="")
+        eyes = vision.Vision(self.config, worker)
         with mock.patch("argos.vision.encode", return_value="jpeg"):
             images = eyes.look(sees=True, cancel=mock.Mock(is_set=lambda: False))[1]
-        self.assertEqual((images, calls), (["jpeg"], ["0", "stop"]))
+        self.assertEqual(images, ["jpeg"])
+        self.assertLess(calls.index("start"), calls.index("stop"))
+        worker.close.assert_called_once_with(idle_only=True)
+
+    def test_vision_runs_in_a_process_that_ends_with_the_camera(self):
+        try:
+            import cv2
+            import numpy
+        except ImportError:
+            self.skipTest("OpenCV is not installed")
+        (self.work / "fake_detector.py").write_text(
+            "import cv2\n"
+            "MODELS = ['yolo']\n"
+            "class Detector:\n"
+            "    def __init__(self, *args): pass\n"
+            "    def __call__(self, frame, confidence): return [(1, 1, 5, 5, 0.9, 'person')]\n"
+            "def color_for(label): return (0, 255, 0)\n"
+            "def put_text(*args): pass\n"
+            "def open_source(source):\n"
+            "    image = cv2.imread(source)\n"
+            "    return lambda: image\n", encoding="utf-8")
+        cv2.imwrite(str(self.work / "scene.png"), numpy.zeros((32, 32, 3), numpy.uint8))
+        self.config.data["vision"].update(detector="yolo", ocr=False, describe=False)
+        sys.path.insert(0, str(self.work))  # the new process inherits it
+        self.addCleanup(sys.path.remove, str(self.work))
+        eyes = vision.Vision(self.config, Worker(self.config.home, "fake_detector"))
+        self.addCleanup(eyes.worker.close)
+        self.assertFalse(eyes.running)
+        self.assertIsNone(eyes.jpeg)
+        self.assertFalse(eyes.worker.alive)  # asking must not start it
+        eyes.start(str(self.work / "scene.png"))
+        deadline = time.monotonic() + 30
+        while not eyes.status()["labels"] and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(eyes.status()["labels"], {"person": 1}, eyes.error)
+        self.assertEqual(eyes.frame.shape, (32, 32, 3))
+        self.assertEqual(eyes.loaded(), ["detectors"])
+        self.assertIn("person", eyes.analyze(numpy.zeros((8, 8, 3), numpy.uint8)))
+        process = eyes.worker.process
+        eyes.stop()
+        self.assertFalse(process.is_alive())
+        self.assertEqual((eyes.running, eyes.loaded(), eyes.error), (False, [], ""))
+
 
     def test_screen_asks_and_lets_the_model_pick_a_monitor(self):
         found = [(0, 0, 1920, 1080), (-1280, 0, 0, 720)]

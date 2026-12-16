@@ -1,18 +1,15 @@
 """Argos' eyes: camera, local detectors, OCR and a small model that describes the image."""
 import base64
-import gc
 import logging
 import os
-import sys
 import tempfile
 import threading
 import time
-from collections import Counter
 
 import requests
 
 from . import local, providers, weights
-from .config import ROOT
+from .eyes import Worker
 
 MODEL = "Qwen3.5-2B-Q4_K_M.gguf"
 PROJECTOR = "mmproj-Qwen3.5-2B-BF16.gguf"
@@ -22,16 +19,6 @@ FILES = {  # size and SHA-256 of what SOURCE publishes
     PROJECTOR: (671372416, "31a8b681d34e70eaef158f7bacf1bc726a7a29babd185119ab3ebf402890dfbc"),
 }
 log = logging.getLogger("argos")
-DETECT_EVERY = 0.2  # the camera shares the GPU with the main model
-
-
-def _detector_module():
-    # Importing it loads torch: only when vision is used
-    if str(ROOT) not in sys.path:
-        sys.path.insert(0, str(ROOT))
-    import detector
-
-    return detector
 
 
 def position(box, width, height):
@@ -84,155 +71,77 @@ class Describer:
 
 
 class Vision:
-    def __init__(self, config):
+    """What the rest of the app talks to. Anything that needs torch happens in another process."""
+
+    def __init__(self, config, worker=None):
         self.config = config
         self.describer = Describer(config)
         self.download = local.ModelDownload(config.home / "models", FILES, SOURCE)
-        self.models = {}
-        self.reader = None
         self.weights = weights.download()
-        self.infer = threading.Lock()  # the models cannot run two inferences at once
-        self.state = threading.Lock()
-        self.thread, self.stopping = None, threading.Event()
-        self.phone = None
-        self.frame, self.detections, self.jpeg = None, [], None
-        self.source, self.error, self.phone_url = None, "", ""
+        self.worker = worker or Worker(config.home)
+        self.source = None
 
-    # -- models ---------------------------------------------------------
-    def _model(self, name):
-        module = _detector_module()
-        if name not in module.MODELS:
-            raise ValueError(f"Unknown detector: {name}")
-        if name not in self.models:
-            self.models[name] = module.Detector(name, ["person", "glasses", "phone", "keyboard", "headphones"])
-        return self.models[name]
+    def _eyes(self, method, *args, start=True):
+        return self.worker.call(method, self.config.data["vision"], *args, start=start)
+
+    def _peek(self, method):
+        try:
+            return self._eyes(method, start=False)
+        except RuntimeError:
+            return None  # it was closed while being asked
 
     def detect(self, frame):
-        settings = self.config.data["vision"]
-        with self.infer:
-            return self._model(settings["detector"])(frame, float(settings["confidence"]))
+        return self._eyes("detect", frame)
 
     def read(self, frame):
-        with self.infer:
-            if self.reader is None:
-                self.reader = _detector_module().TextReader()
-            return [text for _, text, _ in self.reader(frame)]
+        return self._eyes("read", frame)
 
     def loaded(self):
-        names = ["detectors"] if self.models else []
-        names += ["OCR"] if self.reader else []
+        names = self._peek("loaded") or []
         return names + (["image model"] if self.describer.server.loaded else [])
 
     def unload(self):
-        """Frees the GPU. The camera stops too, or its detector would load again at once."""
-        self.stop()
+        """Frees the memory. The camera stops too, or its detector would load again at once."""
         self.describer.stop()
-        with self.infer:
-            self.models.clear()
-            self.reader = None
-        gc.collect()
-        torch = sys.modules.get("torch")
-        if torch and torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        self.worker.close()
 
     # -- camera ----------------------------------------------------------
     @property
     def running(self):
-        return bool(self.thread and self.thread.is_alive())
+        return bool((self._peek("status") or {}).get("running"))
+
+    @property
+    def frame(self):
+        return self._peek("frame")
+
+    @property
+    def jpeg(self):
+        return self._peek("jpeg")
+
+    @property
+    def error(self):
+        return (self._peek("status") or {}).get("error") or self.worker.error
+
+    @property
+    def phone_url(self):
+        return (self._peek("status") or {}).get("phone_url", "")
 
     def start(self, source):
-        with self.state:
-            self._stop()
-            self.source, self.error, self.phone_url = str(source), "", ""
-            self.stopping = threading.Event()
-            self.thread = threading.Thread(target=self._loop, args=(self.source, self.stopping), daemon=True)
-            self.thread.start()
+        self.source = str(source)
+        self._eyes("start", self.source)
 
     def stop(self):
-        with self.state:
-            self._stop()
-
-    def _stop(self):
-        self.stopping.set()
-        if self.thread:
-            self.thread.join(15)
-        self.thread, self.frame, self.jpeg, self.detections = None, None, None, []
-
-    def _open(self, source):
-        if source != "iphone":
-            module = _detector_module()
-            if source.isdigit():
-                capture = module.cv2.VideoCapture(int(source), module.cv2.CAP_DSHOW)
-                if not capture.isOpened():
-                    raise RuntimeError(f"Cannot open camera {source}")
-
-                def read():
-                    ok, frame = capture.read()
-                    return frame if ok else None
-
-                return read, capture.release
-            return module.open_source(source), lambda: None
-        if str(ROOT) not in sys.path:
-            sys.path.insert(0, str(ROOT))
-        if self.phone is None:
-            from phone_camera import PhoneCamera
-
-            self.phone = PhoneCamera()
-        self.phone_url = self.phone.url
-        self.phone.frame = None
-        return self.phone.read, lambda: None
-
-    def _loop(self, source, stopping):
-        release = lambda: None
-        try:
-            module = _detector_module()
-            read, release = self._open(source)
-            last = 0.0
-            while not stopping.is_set():
-                frame = read()
-                if frame is None:
-                    if source == "iphone":
-                        continue  # waiting for the phone to connect
-                    raise RuntimeError("The source stopped sending images")
-                self.frame = frame
-                if time.monotonic() - last >= DETECT_EVERY:
-                    self.detections = self.detect(frame)
-                    last = time.monotonic()
-                    if source == "iphone":
-                        self.phone.publish(frame.shape, [
-                            (x1, y1, x2, y2, f"{label} {score:.2f}", module.color_for(label))
-                            for x1, y1, x2, y2, score, label in self.detections], [])
-                self.jpeg = self._draw(frame, self.detections)
-                stopping.wait(1 / 20)
-        except (Exception, SystemExit) as error:
-            self.error = f"{type(error).__name__}: {error}"
-            log.exception("Camera stopped")
-        finally:
-            release()
-            self.frame = self.jpeg = None
-
-    def _draw(self, frame, detections):
-        module = _detector_module()
-        cv2 = module.cv2
-        k = min(1920 / frame.shape[1], 1.0)  # sharp enough for full screen
-        out = cv2.resize(frame, None, fx=k, fy=k) if k < 1 else frame.copy()
-        for x1, y1, x2, y2, score, label in detections:
-            color = module.color_for(label)
-            cv2.rectangle(out, (int(x1 * k), int(y1 * k)), (int(x2 * k), int(y2 * k)), color, 2)
-            module.put_text(out, f"{label} {score:.2f}", (int(x1 * k), max(int(y1 * k) - 6, 14)), color)
-        return cv2.imencode(".jpg", out, [cv2.IMWRITE_JPEG_QUALITY, 75])[1].tobytes()
+        """Turns the camera off and, unless something else is using it, ends the process."""
+        self._peek("stop")
+        self.worker.close(idle_only=True)
 
     def status(self):
-        return {"running": self.running, "source": self.source, "error": self.error,
-                "phone_url": self.phone_url if self.running else "",
-                "labels": dict(Counter(d[5] for d in self.detections)) if self.running else {},
-                "model": self.download.status(), "weights": self.weights.status()}
+        state = self._peek("status") or {"running": False, "source": self.source, "error": self.worker.error,
+                                         "phone_url": "", "labels": {}}
+        return {**state, "model": self.download.status(), "weights": self.weights.status()}
 
     def qr(self):
-        if not self.phone_url:
-            return None
-        module = _detector_module()
-        return module.cv2.imencode(".png", module.qr_image(self.phone_url))[1].tobytes()
+        return self._peek("qr")
 
     # -- analysis --------------------------------------------------------
     def analyze(self, frame, question="", objects=True):
@@ -278,25 +187,29 @@ class Vision:
             if started:
                 self.start(self.source or "0")
                 self._wait_frame(cancel or threading.Event())
-            frame = None if self.frame is None else self.frame.copy()
+            frame = self.frame
             sequence = [frame]
-            while frame is not None and len(sequence) < frames and self.frame is not None:
+            while frame is not None and len(sequence) < frames:
                 (cancel or threading.Event()).wait(0.5)
-                sequence.append(self.frame.copy())
-            phone = self.phone_url
+                frame = self.frame
+                if frame is None:
+                    break
+                sequence.append(frame)
+            phone, error = self.phone_url, self.error
+            if started:
+                self._peek("stop")  # the camera only: the models may be needed just below
+            if sequence[0] is None:
+                reason = error or "The camera sent no image"
+                hint = f" The iPhone has to open {phone} with the camera on." if phone else ""
+                return f"{reason}.{hint} Ask the user to check the Vision panel.", []
+            images = [encode(f) for f in sequence]
+            if sees:
+                return f"{len(images)} camera image(s) attached, oldest first.", images
+            picked = sequence[::max(len(sequence) // 3, 1)]
+            return "\n\n".join(self.analyze(f, question) for f in picked), images
         finally:
             if started:
                 self.stop()
-        if frame is None:
-            reason = self.error or "The camera sent no image"
-            hint = f" The iPhone has to open {phone} with the camera on." if phone else ""
-            return f"{reason}.{hint} Ask the user to check the Vision panel.", []
-        images = [encode(f) for f in sequence]
-        if sees:
-            return f"{len(images)} camera image(s) attached, oldest first.", images
-        picked = sequence[::max(len(sequence) // 3, 1)]
-        report = "\n\n".join(self.analyze(f, question) for f in picked)
-        return report, images
 
 
 def encode(frame):
