@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from .remote import Feed, Remote
-from . import __version__, applog, desktop, documents, local, mcp, providers, sandbox, vision as vision_module
+from . import __version__, applog, desktop, documents, local, mcp, memory, providers, sandbox, vision as vision_module
 from .agent import Agent
 from .config import seal
 from .hub import Hub, search
@@ -98,6 +98,7 @@ class App:
         self.chat_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
         self.title = ""
         self.agent = Agent(self.config, self.skills, self.vision, self.llama, self.mcp, self.processes)
+        self.agent.chat_id = self.chat_id
         self.agent.gap = self.take_queued
 
     def loaded(self):
@@ -179,6 +180,7 @@ class App:
         chat = json.loads(self.chat_path(chat_id).read_text(encoding="utf-8"))
         self.new_chat()
         self.chat_id, self.agent.messages = chat_id, chat["messages"]
+        self.agent.chat_id = chat_id
         self.title = chat.get("title", "")
 
     def state(self):
@@ -186,6 +188,7 @@ class App:
         return {
             "config": self.config.public(),
             "instructions": self.instructions(),
+            "memory": {scope: memory.read(self.config.home, scope, self.chat_id) for scope in memory.SCOPES},
             "phone": self.remote.status(),
             "run": {"id": self.feed.run, "base": self.feed.base},
             "chat": {"id": self.chat_id, "title": self.title, "messages": [
@@ -269,6 +272,8 @@ class App:
             if len(text) > 20000:
                 raise ValueError("Keep the instructions under 20,000 characters")
             (config.home / "instructions.md").write_text(text, encoding="utf-8")
+        elif path == "/api/memory":
+            memory.write(config.home, body.get("scope"), self.chat_id, str(body.get("text", "")))
         elif path == "/api/chat/steer":
             if not self.busy.locked():
                 raise ValueError("No reply is in progress")
@@ -291,6 +296,7 @@ class App:
                 self.open_chat(body["id"])
             else:
                 self.chat_path(body["id"]).unlink()
+                memory.path(config.home, "chat", body["id"]).unlink(missing_ok=True)
                 if body["id"] == self.chat_id:
                     self.new_chat()
         elif path == "/api/skills/sync":

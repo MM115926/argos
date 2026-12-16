@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 import requests
 
-from . import providers, skills as skills_module
+from . import memory, providers, skills as skills_module
 from .tools import OUTSIDE, SPECS, ToolError, Toolbox
 
 log = logging.getLogger("argos")
@@ -253,6 +253,7 @@ class Agent:
         self.skills = skills
         self.vision = vision
         self.server = server  # llama-server for the downloaded model
+        self.chat_id = ""  # names the memory of this conversation
         self.mcp = mcp
         self.processes = {} if processes is None else processes
         self.helper = helper  # started by the task tool: cannot start helpers of its own
@@ -333,7 +334,7 @@ class Agent:
 
         available = {"look": self.vision, "screen": self.vision or box.sees, "skill": active}
         available["computer"] = box.sees  # coordinates only make sense to a model that sees
-        available["task"] = not self.helper
+        available["task"] = available["memory"] = not self.helper
         if box.sandboxed:
             available.update(dict.fromkeys(OUTSIDE, False))
         specs = [s for s in SPECS if available.get(s["name"], True)]
@@ -344,6 +345,8 @@ class Agent:
         own = self.config.home / "instructions.md"
         system = system_prompt(box.workspace, context, active, {s["name"] for s in specs},
                                own.read_text(encoding="utf-8", errors="replace") if own.is_file() else "")
+        if not self.helper:
+            system += memory.prompt(self.config.home, self.chat_id)
         if box.sandboxed:
             system += ("\nCommands run in a sandbox: they only reach the working folder, there is no network, "
                        "and installed programs other than Windows tools and Python may be unavailable. "
@@ -548,6 +551,8 @@ class Agent:
                 output, pictures = recall(self.messages[:-1], str(args.get("query") or ""),
                                           int(args.get("message") or 0), int(args.get("offset") or 0),
                                           min(box.limit, 8000)), []
+            elif name == "memory" and not self.helper:
+                output, pictures = memory.change(self.config.home, self.chat_id, args), []
             elif name == "task" and not self.helper and args.get("prompt"):
                 output, pictures = self._task(str(args["prompt"]), emit, ask)[:box.limit], []
             else:

@@ -60,9 +60,10 @@ SPECS = [
     _spec("web_search", "Search the web.", ["query"], query=_S),
     _spec("web_fetch", "Read a web page or a PDF from a public address.", ["url"], url=_S),
     _spec("computer", "Use the mouse and keyboard. Take a screenshot of the monitor first: x and y are pixels "
-          "of that screenshot. action: click, double_click, right_click, move, type, key or scroll. type and key "
-          "click at x,y first. text is what to type or a shortcut such as ctrl+s. amount scrolls (negative: down).",
-          ["action", "monitor", "x", "y"], action=_S, monitor=_I, x=_I, y=_I, text=_S, amount=_I),
+          "of that screenshot. action: screenshot, click, double_click, right_click, move, type, key or scroll. "
+          "screenshot needs no x or y; the others need monitor, x and y. type and key click at x,y first. text "
+          "is what to type or a shortcut such as ctrl+s. amount scrolls (negative: down).",
+          ["action"], action=_S, monitor=_I, x=_I, y=_I, text=_S, amount=_I),
     _spec("task", "Give a self-contained job to a helper agent with an empty memory; it returns only its "
           "conclusion. Use it for wide searches or separate subtasks, to keep your own context small.",
           ["prompt"], prompt=_S),
@@ -72,6 +73,9 @@ SPECS = [
           "once. The result lists the monitors, so you can then pick one to see it in detail.", [],
           monitor=_I, question=_S),
     _spec("skill", "Load a skill's instructions before doing a task it covers.", ["name"], name=_S),
+    _spec("memory", "Keep something for later conversations. action: add (text), replace (old by text) or "
+          "remove (old). scope: chat (only this conversation) or global (every conversation). What is saved "
+          "is already in your instructions.", ["action", "scope"], action=_S, scope=_S, text=_S, old=_S),
 ]
 
 # Everything that changes something or sends something out. A web address can carry data away.
@@ -230,6 +234,8 @@ class Toolbox:
             return f"{args.get('action')} on background command {args.get('id')}\n{args.get('text', '')}"
         if name in ("web_search", "web_fetch"):
             return str(args.get("query") or args.get("url"))
+        if name == "computer" and args.get("action") == "screenshot":
+            name = "screen"
         if name == "computer":
             return (f"{args.get('action')} at monitor {args.get('monitor')}, x={args.get('x')}, y={args.get('y')}"
                     f"\n{args.get('text', '')}")
@@ -527,6 +533,11 @@ class Toolbox:
         return documents.extract("page.pdf", data) if kind == "application/pdf" else text
 
     def _computer(self, args):
+        if args["action"] == "screenshot":  # models ask for it here as often as with the screen tool
+            return self._screen(args)
+        missing = [k for k in ("monitor", "x", "y") if k not in args]
+        if missing:
+            raise ToolError(f"Missing arguments: {', '.join(missing)}")
         control.act(str(args["action"]), args["monitor"], args["x"], args["y"],
                     str(args.get("text", "")), args.get("amount", 0))
         time.sleep(0.5)

@@ -13,6 +13,7 @@ there and compiles but nobody has used it yet.
 - Permission card and **Allow**
 - Header: title, work time, tokens per second, context meter, mode badge
 - Chat list, opening a chat
+- Memory notes shown in Settings
 - Following a task started outside the window, as the phone does
 - Settings, model configuration (including a failed connection), Hugging Face search, log panel
 - Confirmation dialog, Skills tab with no skills, Vision panel with the camera off

@@ -97,7 +97,7 @@ function add(node) {
 }
 
 const TOOLS = {
-  read_file: ["Read file", "file"], write_file: ["Write file", "pen"], edit_file: ["Edit file", "pen"],
+  memory: ["Memory", "book"], read_file: ["Read file", "file"], write_file: ["Write file", "pen"], edit_file: ["Edit file", "pen"],
   list_dir: ["List folder", "folder"], glob: ["Find files", "search"], grep: ["Search code", "search"],
   run_command: ["Run command", "term"], look: ["Look", "eye"], screen: ["Screenshot", "image"], process: ["Background command", "term"],
   web_search: ["Search the web", "search"], web_fetch: ["Read web page", "file"], computer: ["Mouse and keyboard", "bolt"],
@@ -135,7 +135,7 @@ function fillCard(entry, name, args) {
     String(text).replace(/\n$/, "").split("\n").map((line) => el("span", { class: kind, text: mark + line }))));
   if (atEnd) entry.source.scrollTop = entry.source.scrollHeight;
   // What changes files or runs is shown without having to ask; once, so it can be folded again
-  if (!entry.opened && openTools() && ["write_file", "edit_file", "run_command"].includes(name))
+  if (!entry.opened && openTools() && ["write_file", "edit_file", "run_command", "memory"].includes(name))
     entry.card.open = entry.opened = true;
 }
 
@@ -454,6 +454,10 @@ async function refresh(chat = false) {
   started = state.chat.messages.find((m) => m.time)?.time;
   showWorked();
   if (document.activeElement !== $("#instructions")) $("#instructions").value = state.instructions;
+  for (const scope of ["global", "chat"]) {
+    const field = $(`#memory-${scope}`);
+    if (document.activeElement !== field) field.value = state.memory[scope];
+  }
   await renderPhone(state.phone);
 }
 
@@ -1150,6 +1154,13 @@ $("#instructions-save").onclick = safe(async () => {
   await refresh();
   toast("Instructions saved");
 });
+for (const button of document.querySelectorAll("[data-memory]")) {
+  button.onclick = safe(async () => {
+    const scope = button.dataset.memory;
+    await api("/api/memory", { scope, text: $(`#memory-${scope}`).value });
+    toast("Memory saved");
+  });
+}
 $("#instructions-load").onclick = () => $("#instructions-file").click();
 $("#instructions-file").onchange = safe(async (e) => {
   const [file] = e.target.files;
@@ -1157,7 +1168,10 @@ $("#instructions-file").onchange = safe(async (e) => {
   e.target.value = "";
   if (file) toast("Loaded: press Save to use it");
 });
-$("#open-settings").onclick = () => $("#settings").showModal();
+$("#open-settings").onclick = safe(async () => {
+  $("#settings").showModal();
+  await refresh();  // Argos, or an editor, may have changed the memory
+});
 $("#settings-close").onclick = () => $("#settings").close();
 $("#make-shortcut").onclick = safe(async () => toast("Shortcut created: " + (await api("/api/system/shortcut", {})).path));
 $("#open-folder").onclick = safe(() => api("/api/system/folder", {}));

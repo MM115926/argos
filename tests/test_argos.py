@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from argos import applog, control, desktop, documents, hub, local, mcp, providers, sandbox, screen, skills, vision
+from argos import memory, applog, control, desktop, documents, hub, local, mcp, providers, sandbox, screen, skills, vision
 from argos import remote, web_tools
 import requests
 from argos import agent as agent_module
@@ -1209,6 +1209,66 @@ class Extras(Base):
 
 
 @unittest.skipUnless(os.name == "nt", "Windows")
+class ComputerScreenshot(Base):
+    def test_computer_also_takes_screenshots(self):
+        box = Toolbox(self.work, self.config.home, self.skills, sees=True)
+        args = {"action": "screenshot", "monitor": 2, "x": 1280, "y": 800}
+        self.assertTrue(box.needs_permission("computer", args))
+        self.assertIn("monitor 2", box.preview("computer", args))
+        with mock.patch.object(Toolbox, "_screen", return_value=("shot", ["image"])) as screen_tool, \
+                mock.patch("argos.control.act") as act:
+            self.assertEqual(box.run("computer", {"action": "screenshot"}), ("shot", ["image"]))
+        screen_tool.assert_called_once()
+        act.assert_not_called()
+        with self.assertRaisesRegex(ToolError, "monitor, x, y"):
+            box.run("computer", {"action": "click"})
+
+
+class Memory(Base):
+    def test_notes_are_added_changed_and_limited(self):
+        home = self.config.home
+        change = lambda **args: memory.change(home, "c1", args)
+        change(action="add", scope="global", text="- Answers in Spanish")
+        change(action="add", scope="chat", text="- Working on the parser")
+        change(action="add", scope="chat", text="- Working on the parser")
+        self.assertEqual(memory.read(home, "chat", "c1"), "- Working on the parser\n")
+        change(action="replace", scope="chat", old="parser", text="lexer")
+        self.assertIn("lexer", memory.prompt(home, "c1"))
+        self.assertNotIn("lexer", memory.prompt(home, "other"))
+        self.assertIn("Spanish", memory.prompt(home, "other"))
+        change(action="remove", scope="chat", old="- Working on the lexer")
+        self.assertFalse(memory.path(home, "chat", "c1").is_file())
+        for bad in ({"action": "add", "scope": "disk", "text": "x"}, {"action": "drop", "scope": "chat"},
+                    {"action": "remove", "scope": "global", "old": "not there"},
+                    {"action": "add", "scope": "global", "text": "x" * memory.LIMIT}):
+            with self.assertRaises(ValueError):
+                change(**bad)
+        with self.assertRaises(ValueError):
+            memory.path(home, "chat", "../global")
+
+
+class MemoryInUse(Base):
+    def test_a_note_the_model_saves_reaches_the_next_message(self):
+        fake = FakeModel()
+        self.addCleanup(fake.close)
+        self.config.save_profile({"name": "fake", "type": "openai", "url": fake.url, "context": 16384})
+        self.config.data["active"] = "fake"
+        app = App(self.config)
+        fake.openai(calls=[("memory", {"action": "add", "scope": "chat", "text": "- Uses tabs"})])
+        fake.openai("Noted.")
+        fake.openai("Tabs.")
+        asked = []
+        for text in ("I use tabs", "What do I use?"):
+            app.agent.run(text, [], lambda event: None, lambda *a: asked.append(a) or "deny")
+        self.assertEqual(asked, [])  # writing a note does not need permission
+        self.assertNotIn("Uses tabs", fake.requests[0][2]["messages"][0]["content"])
+        self.assertIn("- Uses tabs", fake.requests[2][2]["messages"][0]["content"])
+        self.assertEqual(app.state()["memory"], {"global": "", "chat": "- Uses tabs\n"})
+        app.save_chat()
+        app.action("/api/chat/delete", {"id": app.chat_id})
+        self.assertEqual(list((self.config.home / "memory" / "chats").glob("*.md")), [])
+
+
 class Desktop(Base):
     KEY = r"Software\ArgosTest"  # never the real Run key
 

@@ -93,6 +93,9 @@ pub struct SettingsDialog {
     pub open: bool,
     pub instructions: String,
     pub editing_instructions: bool,
+    /// Memory of every chat and of the open one
+    pub memory: [String; 2],
+    pub editing_memory: [bool; 2],
     pub step_limit: String,
     hf_token: String,
     phone_url: String,
@@ -819,6 +822,30 @@ impl App {
                 });
             }
         });
+        for (i, scope, title, detail) in [
+            (0, "global", "Memory", "What Argos keeps for every chat; it writes here by itself"),
+            (1, "chat", "Memory of this chat", "Only the open conversation"),
+        ] {
+            ui.label(title);
+            ui.label(dim(detail));
+            let field = egui::ScrollArea::vertical().id_salt(scope).max_height(110.0).show(ui, |ui| {
+                ui.add(egui::TextEdit::multiline(&mut self.settings.memory[i]).margin(FIELD).desired_rows(5)
+                    .char_limit(6000).desired_width(f32::INFINITY))
+            }).inner;
+            if field.changed() {
+                self.settings.editing_memory[i] = true;
+            }
+            buttons_row(ui, |ui| {
+                if ghost(ui, "Save").clicked() {
+                    let body = json!({"scope": scope, "text": self.settings.memory[i]});
+                    self.send_then("/api/memory", body, move |app, _| {
+                        app.settings.editing_memory[i] = false;
+                        app.say("Memory saved", false);
+                        app.refresh();
+                    });
+                }
+            });
+        }
         setting(ui, "MCP servers", "Extra tools, listed in mcp.json", |ui| {
             if ghost(ui, "Edit").clicked() {
                 self.send_then("/api/system/mcp", json!({}), |_, _| {});

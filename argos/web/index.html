@@ -282,6 +282,16 @@
     <textarea id="instructions" rows="7" maxlength="20000" aria-label="Custom instructions" placeholder="# How I want you to work"></textarea>
     <div><input type="file" id="instructions-file" accept=".md,.markdown,.txt" hidden><button type="button" id="instructions-load" class="ghost">Load .md file</button><button type="button" id="instructions-save" class="ghost">Save</button></div>
   </div>
+  <div class="custom">
+    <span><strong>Memory</strong><small>What Argos keeps for every chat; it writes here by itself</small></span>
+    <textarea id="memory-global" rows="5" maxlength="6000" aria-label="Memory for every chat"></textarea>
+    <div><button type="button" class="ghost" data-memory="global">Save</button></div>
+  </div>
+  <div class="custom">
+    <span><strong>Memory of this chat</strong><small>Only the open conversation</small></span>
+    <textarea id="memory-chat" rows="5" maxlength="6000" aria-label="Memory of this chat"></textarea>
+    <div><button type="button" class="ghost" data-memory="chat">Save</button></div>
+  </div>
   <div class="setting"><span><strong>MCP servers</strong><small>Extra tools, listed in mcp.json</small></span><button type="button" id="edit-mcp" class="ghost">Edit</button></div>
   <div class="setting"><span><strong>Hugging Face token</strong><small id="hf-state"></small></span><input type="password" id="hf-token" autocomplete="new-password" aria-label="Hugging Face token"><button type="button" id="hf-save" class="ghost">Save</button></div>
   <h3>System</h3>

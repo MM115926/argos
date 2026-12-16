@@ -132,6 +132,7 @@ impl Tool {
             "computer" => ("Mouse and keyboard", icon::BOLT),
             "task" => ("Helper agent", icon::BOOK),
             "skill" => ("Load skill", icon::BOOK),
+            "memory" => ("Memory", icon::BOOK),
             other => (other, icon::BOLT),
         }
     }
@@ -241,7 +242,7 @@ fn separator(ui: &mut Ui) {
 }
 
 fn tool_card(ui: &mut Ui, key: u64, tool: &mut Tool, open_tools: bool, actions: &mut Vec<Action>) {
-    let changes = matches!(tool.name.as_str(), "write_file" | "edit_file" | "run_command");
+    let changes = matches!(tool.name.as_str(), "write_file" | "edit_file" | "run_command" | "memory");
     let open = tool.open.unwrap_or(open_tools && (changes || !tool.images.is_empty()));
     let line = if tool.ok == Some(false) { BAD.gamma_multiply(0.35) } else { LINE };
     frame(SURFACE, line, 10, 0).show(ui, |ui| {

@@ -279,6 +279,11 @@ impl App {
         if !self.settings.editing_instructions {
             self.settings.instructions = text(&self.state["instructions"]).into();
         }
+        for (i, scope) in ["global", "chat"].into_iter().enumerate() {
+            if !self.settings.editing_memory[i] {
+                self.settings.memory[i] = text(&self.state["memory"][scope]).into();
+            }
+        }
         self.settings.step_limit = self.option("step_limit").to_string();
         self.phone_picture();
         if !self.state["vision"].is_null() {
