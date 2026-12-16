@@ -7,6 +7,8 @@ if (location.hash.length > 1) {
 const token = sessionStorage.token || "";
 let state = null;
 let images = [];
+let files = [];
+const queued = [];
 let streaming = false;
 let editing = null;
 let probed = "";
@@ -153,13 +155,16 @@ function add(node) {
 const TOOLS = {
   read_file: ["Read file", "file"], write_file: ["Write file", "pen"], edit_file: ["Edit file", "pen"],
   list_dir: ["List folder", "folder"], glob: ["Find files", "search"], grep: ["Search code", "search"],
-  run_command: ["Run command", "term"], look: ["Look", "eye"], screen: ["Screenshot", "image"], skill: ["Load skill", "book"],
+  run_command: ["Run command", "term"], look: ["Look", "eye"], screen: ["Screenshot", "image"], process: ["Background command", "term"],
+  web_search: ["Search the web", "search"], web_fetch: ["Read web page", "file"], computer: ["Mouse and keyboard", "bolt"],
+  task: ["Helper agent", "book"], skill: ["Load skill", "book"],
 };
 const toolCards = {};
 
 function toolCard(id, name, args) {
   const [verb, symbol] = TOOLS[name] || [name, "bolt"];
-  const detail = args.command || args.path || args.pattern || args.name || args.question || (args.monitor ? `monitor ${args.monitor}` : "");
+  const detail = args.command || args.path || args.pattern || args.name || args.question || args.query || args.url
+    || args.prompt || args.action || (args.monitor ? `monitor ${args.monitor}` : "");
   const out = el("pre");
   const card = el("details", { class: "tool" },
     el("summary", {}, icon(symbol), el("span", { class: "verb", text: verb }), el("span", { class: "target", text: detail }), el("span", { class: "state" })),
@@ -190,8 +195,10 @@ function permission(event) {
     await api("/api/permission", { id: event.id, decision });
     box.remove();
   });
-  const what = { run_command: "running this command", write_file: "writing this file", edit_file: "editing this file", look: "turning on the camera", screen: "taking a screenshot" }[event.tool]
-    || "reading outside the working folder";
+  const what = { run_command: "running this command", write_file: "writing this file", edit_file: "editing this file", look: "turning on the camera", screen: "taking a screenshot",
+    process: "controlling this background command", web_search: "searching the web for this", web_fetch: "reading this web page",
+    computer: "using the mouse and keyboard" }[event.tool]
+    || (event.tool.startsWith("mcp__") ? "using this MCP tool" : "reading outside the working folder");
   const box = el("div", { class: "permission" },
     el("header", {}, icon("shield"), `Allow ${what}?`), view,
     el("footer", {},
@@ -306,6 +313,8 @@ function renderSide() {
   if (document.activeElement !== $("#workspace")) $("#workspace").value = config.workspace;
   $("#workspace").title = config.workspace;
   $("#free").checked = config.free_mode;
+  $("#sandbox").checked = config.sandbox;
+  $("#hf-state").textContent = config.has_hf_token ? "Saved. Empty and Save to remove it" : "For private or gated models";
 
   const profile = activeProfile();
   const folder = config.workspace.split(/[\\/]/).filter(Boolean).pop();
@@ -347,9 +356,10 @@ function busy(value) {
   $("#stop").hidden = !value;
 }
 
-async function send(text, attached) {
+async function send(text, attached, documents) {
   busy(true);
-  add(userMessage(text + (attached.length ? `\n[${attached.length} image(s)]` : "")));
+  const names = [...(attached.length ? [`${attached.length} image(s)`] : []), ...documents.map((f) => f.name)];
+  add(userMessage(text + (names.length ? `\n[${names.join(", ")}]` : "")));
   toBottom();
   let mini = null;
   const waiting = add(el("div", { class: "typing", title: "Thinking" }, el("canvas", { class: "core-mini" })));
@@ -367,7 +377,7 @@ async function send(text, attached) {
     const response = await fetch("/api/chat", {
       method: "POST",
       headers: { "X-Argos-Token": token },
-      body: JSON.stringify({ text, images: attached }),
+      body: JSON.stringify({ text, images: attached, files: documents }),
     });
     if (!response.ok) throw new Error((await response.json()).error);
     const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
@@ -422,6 +432,7 @@ async function send(text, attached) {
     busy(false);
     document.querySelectorAll(".permission").forEach((n) => n.remove());
     await refresh().catch((e) => toast(e.message, true));
+    if (queued.length && !streaming) send(...queued.shift());
   }
 }
 
@@ -435,13 +446,16 @@ input.addEventListener("input", grow);
 $("#composer").addEventListener("submit", (event) => {
   event.preventDefault();
   const text = input.value.trim();
-  if (streaming || (!text && !images.length)) return;
-  const attached = images;
+  if (!text && !images.length && !files.length) return;
+  const message = [text, images, files];
   images = [];
+  files = [];
   $("#thumbs").textContent = "";
   input.value = "";
   grow();
-  send(text, attached);
+  if (!streaming) return send(...message);
+  queued.push(message);
+  toast("Queued: it is sent when this reply ends");
 });
 input.addEventListener("keydown", (event) => {
   const sends = state?.app.enter_sends ? !event.shiftKey : event.ctrlKey;
@@ -450,7 +464,7 @@ input.addEventListener("keydown", (event) => {
     $("#composer").requestSubmit();
   }
 });
-$("#stop").onclick = safe(() => api("/api/stop", {}));
+$("#stop").onclick = safe(() => { queued.length = 0; return api("/api/stop", {}); });
 for (const card of document.querySelectorAll("[data-prompt]")) {
   card.onclick = () => {
     input.value = card.dataset.prompt;
@@ -460,15 +474,17 @@ for (const card of document.querySelectorAll("[data-prompt]")) {
 }
 
 function attach(file) {
-  if (!file.type.startsWith("image/")) return;
+  if (file.size > 100e6) return toast(`${file.name} is larger than 100 MB`, true);
   const reader = new FileReader();
   reader.onload = () => {
     const data = reader.result.split(",")[1];
-    images.push(data);
-    $("#thumbs").append(el("img", { src: reader.result, title: "Remove", alt: "Attached image", onclick: (e) => {
-      images.splice(images.indexOf(data), 1);
-      e.target.remove();
-    } }));
+    const picture = file.type.startsWith("image/");
+    const item = picture ? data : { name: file.name, data };
+    const list = () => (picture ? images : files);
+    list().push(item);
+    const remove = (e) => { list().splice(list().indexOf(item), 1); e.target.remove(); };
+    $("#thumbs").append(picture ? el("img", { src: reader.result, title: "Remove", alt: "Attached image", onclick: remove })
+      : el("span", { class: "file-chip", title: "Remove", text: file.name, onclick: remove }));
   };
   reader.readAsDataURL(file);
 }
@@ -487,6 +503,14 @@ $("#free").onchange = safe(async (e) => {
     return;
   }
   settings({ free_mode: on });
+});
+
+$("#sandbox").onchange = (e) => settings({ sandbox: e.target.checked });
+$("#edit-mcp").onclick = safe(() => api("/api/system/mcp", {}));
+$("#hf-save").onclick = safe(async () => {
+  await api("/api/hub/token", { token: $("#hf-token").value });
+  $("#hf-token").value = "";
+  await refresh();
 });
 
 const newChat = safe(async () => { await api("/api/chat/new", {}); await refresh(true); input.focus(); });
@@ -599,7 +623,8 @@ function activity({ loaded, download }) {
   const percent = download.total ? Math.floor((download.done / download.total) * 100) : 0;
   $("#open-hub").textContent = download.running ? `Downloading ${percent}%` : "Hugging Face";
   $("#hub-progress").hidden = !download.running;
-  $("#hub-label").textContent = `${download.label} · ${gb(download.done)} of ${gb(download.total)}`;
+  $("#hub-label").textContent = `${download.label} · ${gb(download.done)} of ${gb(download.total)}`
+    + (download.queued ? ` · ${download.queued} waiting` : "");
   $("#hub-fill").style.width = percent + "%";
   if (downloading && !download.running) {
     hubError(download.error);
@@ -692,6 +717,26 @@ $("#open-hub").onclick = () => {
   $("#hub").showModal();
   if (!results.length) searchHub();
 };
+const showMine = safe(async () => {
+  repo = "";
+  searches++;
+  hubError("");
+  $("#hub-head").hidden = false;
+  $("#hub-all").hidden = true;
+  $("#hub-repo").textContent = "On this PC";
+  const { models } = await api("/api/hub/local", {});
+  if (!models.length) return note("Nothing downloaded yet.");
+  $("#hub-list").replaceChildren(...models.map((m) => el("li", {},
+    el("div", {}, el("strong", { text: m.id }), el("small", { text: gb(m.size) })),
+    el("button", { type: "button", text: "Open", onclick: () => showFiles(m.id) }),
+    el("button", { type: "button", class: "ghost danger", text: "Delete", onclick: async () => {
+      if (!(await ask("Delete download", `All downloaded files of “${m.id}” will be deleted for good.`, "Delete"))) return;
+      try { await api("/api/hub/delete", { repo: m.id }); } catch (error) { return hubError(error.message); }
+      await refresh();
+      showMine();
+    } }))));
+});
+$("#hub-mine").onclick = showMine;
 $("#hub-close").onclick = () => $("#hub").close();
 $("#hub-back").onclick = showResults;
 $("#hub-search").onsubmit = (e) => { e.preventDefault(); searchHub(); };
@@ -711,6 +756,7 @@ function visionStatus(status) {
   }
   $("#full").hidden = !status.running;
   modelStatus(status.model);
+  weightStatus(status.weights);
   if (!status.phone_url) $("#qr").hidden = true;
 }
 // Nothing to download when the main model sees by itself or another server describes
@@ -725,6 +771,17 @@ function modelStatus(model) {
   $("#download-error").textContent = model.error;
   $("#download-error").hidden = !needed || !model.error;
 }
+function weightStatus(weights) {
+  const button = $("#weights");
+  button.hidden = !weights.missing;
+  button.disabled = weights.running;
+  button.textContent = weights.running ? `Downloading… ${Math.floor((weights.done / weights.total) * 100)}%`
+    : weights.error || "Download detector and OCR files";
+}
+$("#weights").onclick = safe(async () => {
+  await api("/api/vision/weights", {});
+  visionStatus(await api("/api/vision/status"));
+});
 async function blob(path) {
   const response = await fetch(path, { headers: { "X-Argos-Token": token } });
   return response.ok ? URL.createObjectURL(await response.blob()) : null;

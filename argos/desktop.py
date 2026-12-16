@@ -75,6 +75,10 @@ def open_log_terminal(path):
                      creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
 
 
+def edit_file(path):
+    subprocess.Popen(["notepad", str(path)])
+
+
 def open_folder(path):
     os.startfile(path)
 

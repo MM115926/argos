@@ -1,6 +1,7 @@
 # Core
 requests
 pillow
+pypdf
 numpy
 opencv-python
 

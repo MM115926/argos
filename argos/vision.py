@@ -2,14 +2,16 @@
 import base64
 import gc
 import logging
+import os
 import sys
+import tempfile
 import threading
 import time
 from collections import Counter
 
 import requests
 
-from . import local, providers
+from . import local, providers, weights
 from .config import ROOT
 
 MODEL = "Qwen3.5-2B-Q4_K_M.gguf"
@@ -88,6 +90,7 @@ class Vision:
         self.download = local.ModelDownload(config.home / "models", FILES, SOURCE)
         self.models = {}
         self.reader = None
+        self.weights = weights.download()
         self.infer = threading.Lock()  # the models cannot run two inferences at once
         self.state = threading.Lock()
         self.thread, self.stopping = None, threading.Event()
@@ -223,7 +226,7 @@ class Vision:
         return {"running": self.running, "source": self.source, "error": self.error,
                 "phone_url": self.phone_url if self.running else "",
                 "labels": dict(Counter(d[5] for d in self.detections)) if self.running else {},
-                "model": self.download.status()}
+                "model": self.download.status(), "weights": self.weights.status()}
 
     def qr(self):
         if not self.phone_url:
@@ -266,7 +269,7 @@ class Vision:
         if self.frame is not None:
             cancel.wait(1)  # the first frames of a webcam are dark until exposure settles
 
-    def look(self, question="", sees=False, cancel=None):
+    def look(self, question="", sees=False, cancel=None, frames=1):
         """One picture. A camera that was off is turned on for it and off again afterwards.
 
         sees: the main model reads the image itself, so the local models are not needed."""
@@ -276,6 +279,10 @@ class Vision:
                 self.start(self.source or "0")
                 self._wait_frame(cancel or threading.Event())
             frame = None if self.frame is None else self.frame.copy()
+            sequence = [frame]
+            while frame is not None and len(sequence) < frames and self.frame is not None:
+                (cancel or threading.Event()).wait(0.5)
+                sequence.append(self.frame.copy())
             phone = self.phone_url
         finally:
             if started:
@@ -284,9 +291,12 @@ class Vision:
             reason = self.error or "The camera sent no image"
             hint = f" The iPhone has to open {phone} with the camera on." if phone else ""
             return f"{reason}.{hint} Ask the user to check the Vision panel.", []
+        images = [encode(f) for f in sequence]
         if sees:
-            return "Camera image attached.", [encode(frame)]
-        return self.analyze(frame, question), [encode(frame)]
+            return f"{len(images)} camera image(s) attached, oldest first.", images
+        picked = sequence[::max(len(sequence) // 3, 1)]
+        report = "\n\n".join(self.analyze(f, question) for f in picked)
+        return report, images
 
 
 def encode(frame):
@@ -294,6 +304,29 @@ def encode(frame):
     k = min(1024 / max(frame.shape[:2]), 1.0)
     small = cv2.resize(frame, None, fx=k, fy=k) if k < 1 else frame
     return base64.b64encode(cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, 85])[1].tobytes()).decode()
+
+
+def video_frames(data, suffix, count=8):
+    """Frames spread over an uploaded video."""
+    module = _detector_module()
+    handle, path = tempfile.mkstemp(suffix=suffix)
+    try:
+        with os.fdopen(handle, "wb") as file:
+            file.write(data)
+        capture = module.cv2.VideoCapture(path)
+        total = int(capture.get(module.cv2.CAP_PROP_FRAME_COUNT))
+        frames = []
+        for number in range(count):
+            capture.set(module.cv2.CAP_PROP_POS_FRAMES, max(total - 1, 0) * number // max(count - 1, 1))
+            ok, frame = capture.read()
+            if ok:
+                frames.append(frame)
+        capture.release()
+    finally:
+        os.unlink(path)
+    if not frames:
+        raise ValueError("I cannot read that video")
+    return frames
 
 
 def decode(data):

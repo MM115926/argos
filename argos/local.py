@@ -18,8 +18,10 @@ log = logging.getLogger("argos")
 class ModelDownload:
     """Fetches model files in the background; an interrupted download resumes."""
 
-    def __init__(self, folder, files, source):
-        self.folder, self.files, self.source = folder, files, source  # name: (size, SHA-256 or None)
+    def __init__(self, folder, files, source, headers=None):
+        # files: name -> (size, SHA-256 or None); source: a base address or name -> address
+        self.folder, self.files, self.source = folder, files, source
+        self.headers = headers or {}  # requests drops Authorization when redirected to another host
         self.thread, self.error = None, ""
         self.cancel = threading.Event()
         self.lock = threading.Lock()
@@ -56,8 +58,9 @@ class ModelDownload:
         part.parent.mkdir(parents=True, exist_ok=True)
         have = part.stat().st_size if part.is_file() else 0
         if have < size or not part.is_file():
-            headers = {"Range": f"bytes={have}-"} if have else {}
-            with requests.get(self.source + quote(name), headers=headers, stream=True, timeout=(10, 60)) as response:
+            headers = {**self.headers, **({"Range": f"bytes={have}-"} if have else {})}
+            url = self.source[name] if isinstance(self.source, dict) else self.source + quote(name)
+            with requests.get(url, headers=headers, stream=True, timeout=(10, 60)) as response:
                 response.raise_for_status()
                 with open(part, "ab" if response.status_code == 206 else "wb") as out:
                     for chunk in response.iter_content(1 << 20):

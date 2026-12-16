@@ -27,6 +27,8 @@ DEFAULTS = {
     "active": "Local (llama-server)",
     "workspace": str(Path.home() / "Argos"),
     "free_mode": False,
+    "sandbox": False,
+    "hf_token_sealed": "",
     "disabled_skills": [],
     "app": {
         "start_minimized": True,  # applies to the launch done by Windows at sign-in
@@ -128,6 +130,7 @@ class Config:
     def public(self):
         """Copy without keys, for the interface."""
         data = copy.deepcopy(self.data)
+        data["has_hf_token"] = bool(data.pop("hf_token_sealed", ""))
         for profile in data["profiles"]:
             profile["has_key"] = bool(profile.pop("key_sealed", ""))
         return data

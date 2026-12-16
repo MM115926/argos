@@ -1,4 +1,5 @@
 """Local server for the interface. Listens on loopback only and requires a per-launch token."""
+import base64
 import json
 import logging
 import queue
@@ -12,17 +13,19 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from . import __version__, applog, desktop, local, providers, vision as vision_module
+from . import __version__, applog, desktop, documents, local, mcp, providers, sandbox, vision as vision_module
 from .agent import Agent
+from .config import seal
 from .hub import Hub, search
 from .skills import Skills
-from .tools import Backups
+from .tools import Backups, kill_tree
 
 log = logging.getLogger("argos")
 WEB = Path(__file__).resolve().parent / "web"
 STATIC = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
           "/style.css": ("style.css", "text/css"), "/core.js": ("core.js", "text/javascript")}
-MAX_BODY = 30 * 1024 * 1024
+MAX_BODY = 200 * 1024 * 1024
+VIDEOS = (".mp4", ".mov", ".webm", ".avi", ".mkv")
 CSP = "default-src 'self'; img-src 'self' data: blob:; frame-ancestors 'none'"
 
 
@@ -34,6 +37,8 @@ class App:
         self.llama = local.LlamaServer(config, "model.log")
         self.hub = Hub(config)
         self.ollama = set()  # (URL, model) that Argos made Ollama load
+        self.mcp = mcp.Manager(config.home)
+        self.processes = {}  # background commands, shared by all chats
         self.token = secrets.token_urlsafe(24)
         self.chats = config.home / "chats"
         self.chats.mkdir(exist_ok=True)
@@ -86,7 +91,7 @@ class App:
 
     def new_chat(self):
         self.chat_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
-        self.agent = Agent(self.config, self.skills, self.vision, self.llama)
+        self.agent = Agent(self.config, self.skills, self.vision, self.llama, self.mcp, self.processes)
 
     def loaded(self):
         """What Argos can take out of memory."""
@@ -107,6 +112,20 @@ class App:
             self.ollama.discard((url, model))
         if self.vision:
             self.vision.unload()
+
+    def stop_processes(self):
+        for process, _, _ in self.processes.values():
+            try:
+                kill_tree(process)
+            except OSError as error:
+                log.warning("Could not stop a background command: %s", error)
+        self.processes.clear()
+
+    def close(self):
+        """Nothing the agent started may outlive the app."""
+        self.stop_processes()
+        self.mcp.stop()
+        self.llama.stop()
 
     def save_chat(self):
         if self.agent.messages:
@@ -181,6 +200,10 @@ class App:
             self.app_settings(body)
         elif path == "/api/system/terminal":
             desktop.open_log_terminal(applog.log_path(config.home))
+        elif path == "/api/system/mcp":
+            if not self.mcp.path.exists():
+                self.mcp.path.write_text('{\n  "mcpServers": {}\n}\n', encoding="utf-8")
+            desktop.edit_file(self.mcp.path)
         elif path == "/api/system/folder":
             desktop.open_folder(config.home)
         elif path == "/api/system/shortcut":
@@ -226,11 +249,24 @@ class App:
         elif path == "/api/unload":
             self.unload()
         elif path == "/api/hub/search":
-            return {"models": search(body.get("query", ""), body.get("format", ""), body.get("sort", ""))}
+            return {"models": search(body.get("query", ""), body.get("format", ""), body.get("sort", ""),
+                                     self.hub.token())}
         elif path == "/api/hub/files":
             return {"files": self.hub.files(body["repo"])}
         elif path == "/api/hub/download":
             self.hub.start(body["repo"], body.get("name", ""))
+        elif path == "/api/hub/local":
+            return {"models": self.hub.downloaded()}
+        elif path == "/api/hub/delete":
+            if self.busy.locked():
+                raise ValueError("Wait for the reply to finish or stop it")
+            self.llama.stop()  # Windows cannot delete a file that is loaded
+            self.hub.delete(body["repo"])
+        elif path == "/api/hub/token":
+            config.data["hf_token_sealed"] = seal(str(body.get("token", "")).strip())
+            config.save()
+        elif path == "/api/vision/weights":
+            self.need_vision().weights.start()
         elif path == "/api/hub/cancel":
             self.hub.cancel()
         elif path == "/api/hub/use":
@@ -247,10 +283,15 @@ class App:
 
     def settings(self, body):
         data = self.config.data
+        if ("sandbox" in body or ("workspace" in body and data["sandbox"])) and self.busy.locked():
+            raise ValueError("Wait for the reply to finish or stop it")
         if "workspace" in body:
             folder = Path(str(body["workspace"]).strip().strip('"')).expanduser()
             if not folder.is_dir():
                 raise ValueError("That folder does not exist")
+            if data["sandbox"] and folder.resolve() != Path(data["workspace"]).resolve():
+                sandbox.open_folder(folder, [self.config.home])
+                sandbox.close_folder(data["workspace"])
             data["workspace"] = str(folder.resolve())
             self.agent.always.clear()
         if "active" in body:
@@ -259,6 +300,14 @@ class App:
             data["active"] = body["active"]
             if not self.config.profile().get("local") and not self.busy.locked():
                 self.llama.stop()  # frees the GPU
+        if "sandbox" in body and (body["sandbox"] is True) != data["sandbox"]:
+            if body["sandbox"] is True:
+                sandbox.open_folder(data["workspace"], [self.config.home])
+            else:
+                sandbox.close_folder(data["workspace"])
+            data["sandbox"] = body["sandbox"] is True
+            self.stop_processes()  # commands started outside must not survive into the sandbox
+            self.agent.always.clear()
         if "free_mode" in body:
             data["free_mode"] = body["free_mode"] is True
             self.agent.always.clear()
@@ -298,7 +347,7 @@ class App:
         def work():
             try:
                 text = str(body.get("text", "")).strip()
-                text, images = self.attach(text, body.get("images") or [], events.put)
+                text, images = self.attach(text, body.get("images") or [], events.put, body.get("files") or [])
                 profile = self.config.profile()
                 if profile["type"] == "ollama":
                     self.ollama.add((profile["url"].rstrip("/").removesuffix("/v1"), profile["model"]))
@@ -326,13 +375,26 @@ class App:
         except OSError:
             self.stop()
 
-    def attach(self, text, uploads, emit):
+    def attach(self, text, uploads, emit, files=()):
         """Uploads and camera: sent as-is when the model can see, as a text report when it cannot."""
         profile = self.config.profile()
-        frames = []
+        frames, attached = [], []
+        for file in files[:8]:
+            name, data = str(file.get("name", "file"))[:200], base64.b64decode(file.get("data", ""))
+            suffix = Path(name).suffix.lower()
+            if suffix in VIDEOS:
+                frames += vision_module.video_frames(data, suffix)
+                text += f"\n\n[{name}: the images are frames of this video, in order]"
+            else:
+                content = documents.extract(name, data)
+                limit = profile["context"] // max(len(files), 1)  # about a third of the context in all
+                if len(content) > limit:
+                    content = content[:limit] + "\n… [the rest of the file does not fit]"
+                attached.append(f"[Attached file: {name}]\n{content}")
+        text = "\n\n".join([text, *attached]).strip()
         if uploads:
-            frames = [vision_module.decode(data) for data in uploads[:4]]
-        elif self.config.data["vision"]["attach_camera"] and self.vision and self.vision.frame is not None:
+            frames = [vision_module.decode(data) for data in uploads[:4]] + frames
+        elif not frames and self.config.data["vision"]["attach_camera"] and self.vision and self.vision.frame is not None:
             frames = [self.vision.frame.copy()]
         images = []
         for number, frame in enumerate(frames, 1):

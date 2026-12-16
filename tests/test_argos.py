@@ -1,18 +1,24 @@
 """python -m unittest discover -s tests   (no GPU or models needed)"""
+import base64
 import hashlib
 import http.client
+import io
 import json
 import os
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from argos import applog, desktop, hub, local, providers, screen, skills, vision
+from argos import applog, control, desktop, documents, hub, local, mcp, providers, sandbox, screen, skills, vision
+from argos import web_tools
 from argos.agent import Agent, fit
 from argos.config import Config, seal, unseal
 from argos.server import App, create_server
@@ -67,6 +73,7 @@ class FakeModel:
 class Base(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
         root = Path(self.temp.name).resolve()
         self.work = root / "project"
         self.work.mkdir()
@@ -74,9 +81,6 @@ class Base(unittest.TestCase):
         self.config.data["workspace"] = str(self.work)
         self.skills = skills.Skills(self.config.home / "skills")
         self.box = Toolbox(self.work, self.config.home, self.skills)
-
-    def tearDown(self):
-        self.temp.cleanup()
 
 
 class Tools(Base):
@@ -414,6 +418,12 @@ class Sight(Base):
         self.assertIn("damaged", status["error"])
         self.assertFalse((folder / "b.gguf").exists() or (folder / "b.gguf.part").exists())
         self.assertTrue(status["missing"])
+        # Weights come from several sites: one address per file, subfolders included
+        address = {"ocr/c.bin": f"http://localhost:{server.server_port}/elsewhere"}
+        other = local.ModelDownload(folder, {"ocr/c.bin": (len(data), None)}, address)
+        other.start()
+        other.thread.join(20)
+        self.assertEqual((folder / "ocr" / "c.bin").read_bytes(), data)
 
     def test_hub_groups_parts_and_rejects_unsafe_names(self):
         def reply(paths):
@@ -479,6 +489,186 @@ class Sight(Base):
                 box.run("screen", {"monitor": 3})
         self.assertIn("2: 1280x720 at (-1280, 0)", text)
         self.assertEqual(images, ["jpeg"])
+
+
+MCP_SERVER = r"""
+import json, sys
+for line in sys.stdin:
+    message = json.loads(line)
+    if "id" not in message:
+        continue
+    method = message["method"]
+    result = {}
+    if method == "tools/list":
+        result = {"tools": [{"name": "echo", "description": "d", "inputSchema": {"type": "object"}}]}
+    elif method == "tools/call":
+        result = {"content": [{"type": "text", "text": "echo " + message["params"]["arguments"]["text"]}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
+"""
+
+
+class Extras(Base):
+    def test_office_documents_become_text(self):
+        def pack(files):
+            out = io.BytesIO()
+            with zipfile.ZipFile(out, "w") as archive:
+                for name, xml in files.items():
+                    archive.writestr(name, xml)
+            return out.getvalue()
+
+        word = pack({"word/document.xml": "<d><p><t>Hello </t><t>Word</t></p><p><t>two</t></p></d>"})
+        self.assertEqual(documents.extract("a.docx", word), "Hello Word\ntwo")
+        excel = pack({"xl/sharedStrings.xml": "<s><si><t>name</t></si></s>", "xl/worksheets/sheet1.xml":
+                      '<w><row><c r="A1" t="s"><v>0</v></c><c r="B1"><v>5</v></c></row></w>'})
+        self.assertIn("A1=name  B1=5", documents.extract("a.xlsx", excel))
+        with self.assertRaises(ValueError):
+            documents.extract("a.docx", b"not a zip")
+
+    def test_pdf_becomes_text(self):
+        try:
+            import pypdf  # noqa: F401
+        except ImportError:
+            self.skipTest("pypdf is not installed")
+        content = b"BT /F1 12 Tf 10 100 Td (Hello from a PDF) Tj ET"
+        objects = [b"<</Type/Catalog/Pages 2 0 R>>", b"<</Type/Pages/Kids[3 0 R]/Count 1>>",
+                   b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Contents 4 0 R"
+                   b"/Resources<</Font<</F1 5 0 R>>>>>>",
+                   b"<</Length %d>>stream\n%s\nendstream" % (len(content), content),
+                   b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"]
+        data, offsets = bytearray(b"%PDF-1.4\n"), []
+        for number, body in enumerate(objects, 1):
+            offsets.append(len(data))
+            data += b"%d 0 obj%s endobj\n" % (number, body)
+        start = len(data)
+        data += b"xref\n0 6\n0000000000 65535 f \n" + b"".join(b"%010d 00000 n \n" % o for o in offsets)
+        data += b"trailer<</Size 6/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF" % start
+        self.assertIn("Hello from a PDF", documents.extract("a.pdf", bytes(data)))
+
+    def test_addresses_of_this_pc_are_refused(self):
+        with self.assertRaises(ValueError):
+            web_tools.public_url("file:///c:/x")
+        for address in ("127.0.0.1", "192.168.1.1", "::1"):
+            with mock.patch("socket.getaddrinfo", return_value=[(0, 0, 0, "", (address, 80))]), \
+                    self.assertRaises(ValueError):
+                web_tools.public_url("http://innocent.example/x")
+
+    def test_control_maps_screenshot_points_and_spares_argos(self):
+        found = [(0, 0, 3840, 2160), (-1280, 0, 0, 720)]
+        self.assertEqual(control.real_point(found, 1, 960, 540), (1920, 1080))
+        self.assertEqual(control.real_point(found, 2, 10, 10), (-1270, 10))
+        with self.assertRaises(ValueError):
+            control.real_point(found, 2, 1500, 10)
+        self.assertTrue(control.is_own_window("Argos"))
+        self.assertFalse(control.is_own_window("main.py - Argos - Visual Studio Code"))
+        self.assertEqual(control.parse_keys("ctrl+s"), [0x11, ord("S")])
+
+    def test_mcp_tool_is_listed_and_called(self):
+        script = Path(self.temp.name) / "server.py"
+        script.write_text(MCP_SERVER)
+        (self.config.home / "mcp.json").write_text(json.dumps(
+            {"mcpServers": {"fake": {"command": sys.executable, "args": [str(script)]}}}))
+        manager = mcp.Manager(self.config.home)
+        self.addCleanup(manager.stop)
+        self.assertEqual([t["name"] for t in manager.specs()], ["mcp__fake__echo"])
+        self.assertEqual(manager.call("mcp__fake__echo", {"text": "hi"})[0], "echo hi")
+        self.assertTrue(self.box.needs_permission("mcp__fake__echo", {}))
+
+    @unittest.skipUnless(os.name == "nt", "PowerShell")
+    def test_undo_reverts_what_a_command_did(self):
+        (self.work / "keep.txt").write_text("before")
+        (self.work / "gone.txt").write_text("here")
+        out = self.box.run("run_command", {"command": "Set-Content keep.txt after; Remove-Item gone.txt; "
+                                                      "Set-Content new.txt x"})[0]
+        self.assertIn("3 file(s) changed", out)
+        self.box.backups.undo()
+        self.assertEqual((self.work / "keep.txt").read_text(), "before")
+        self.assertEqual((self.work / "gone.txt").read_text(), "here")
+        self.assertFalse((self.work / "new.txt").exists())
+
+    @unittest.skipUnless(os.name == "nt", "PowerShell")
+    def test_background_command_can_be_read_and_stopped(self):
+        self.addCleanup(lambda: self.box.run("process", {"id": 1, "action": "stop"}))
+        self.box.run("run_command", {"command": "Write-Output started; Start-Sleep 60", "background": True})
+        seen = ""
+        for _ in range(100):
+            seen += self.box.run("process", {"id": 1, "action": "output"})[0]
+            if "started" in seen:
+                break
+            time.sleep(0.2)
+        self.assertIn("started", seen)
+        self.assertIn("exit code", self.box.run("process", {"id": 1, "action": "stop"})[0])
+
+    @unittest.skipUnless(os.name == "nt", "AppContainer")
+    def test_sandbox_cannot_read_or_write_outside(self):
+        outside = Path(self.temp.name) / "secret.txt"
+        outside.write_text("TOPSECRET")
+        box = Toolbox(self.work, self.config.home, self.skills, sandboxed=True)
+        self.addCleanup(sandbox.close_folder, self.work)
+        command = (f"Set-Content inside.txt ok; Get-Content inside.txt; "
+                   f"try {{ Get-Content '{outside}' -ErrorAction Stop }} catch {{ 'no read' }}; "
+                   f"try {{ Set-Content '{outside}' changed -ErrorAction Stop }} catch {{ 'no write' }}")
+        out = box.run("run_command", {"command": command})[0]
+        self.assertIn("ok", out)
+        self.assertIn("no read", out)
+        self.assertIn("no write", out)
+        self.assertEqual(outside.read_text(), "TOPSECRET")
+        for name, args in (("read_file", {"path": str(outside)}), ("web_fetch", {"url": "https://example.com"})):
+            with self.assertRaises(ToolError):
+                box.run(name, args)
+
+    def test_sandbox_refuses_folders_that_would_let_it_out(self):
+        for folder in (Path.home(), self.config.home, Path(self.temp.name), Path(__file__).parent.parent):
+            with self.assertRaises(ValueError):
+                sandbox.refuse_broad(folder, [self.config.home])
+
+    @unittest.skipUnless(os.name == "nt", "junctions")
+    def test_undo_does_not_write_through_a_link(self):
+        outside = Path(self.temp.name) / "outside"
+        outside.mkdir()
+        inside = self.work / "sub"
+        inside.mkdir()
+        self.box.backups.save_group([(inside / "a.txt", b"old")])
+        inside.rmdir()
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(inside), str(outside)], check=True, capture_output=True)
+        self.box.backups.undo()
+        self.assertFalse((outside / "a.txt").exists())
+        inside.rmdir()
+
+    def test_helper_agent_returns_only_its_conclusion(self):
+        fake = FakeModel()
+        self.addCleanup(fake.close)
+        self.config.save_profile({"name": "fake", "type": "openai", "url": fake.url, "context": 8000})
+        self.config.data["active"] = "fake"
+        fake.openai(calls=[("task", {"prompt": "find it"})])
+        fake.openai("Found: 42")
+        fake.openai("The answer is 42")
+        agent = Agent(self.config, self.skills)
+        agent.run("search", [], lambda event: None, None)
+        self.assertEqual(agent.messages[2]["content"], "Found: 42")
+        self.assertEqual(agent.messages[-1]["content"], "The answer is 42")
+        self.assertNotIn("task", [t["function"]["name"] for t in fake.requests[1][2]["tools"]])
+
+    def test_old_messages_are_summarized_when_the_context_is_full(self):
+        fake = FakeModel()
+        self.addCleanup(fake.close)
+        self.config.save_profile({"name": "fake", "type": "openai", "url": fake.url, "context": 8000})
+        self.config.data["active"] = "fake"
+        agent = Agent(self.config, self.skills)
+        for n in range(8):
+            agent.messages += [{"role": "user", "content": f"u{n} " + "z" * 3000},
+                               {"role": "assistant", "content": "a" * 3000, "tool_calls": []}]
+        fake.openai("SUMMARY OF IT")
+        fake.openai("Done")
+        agent.run("next", [], lambda event: None, None)
+        self.assertIn("SUMMARY OF IT", json.dumps(fake.requests[1][2]["messages"]))
+        self.assertEqual(len(agent.messages), 18)
+
+    def test_attached_document_reaches_the_model(self):
+        app = App(self.config)
+        data = base64.b64encode(b"the password is banana").decode()
+        text, images = app.attach("read it", [], lambda event: None, [{"name": "a.txt", "data": data}])
+        self.assertIn("banana", text)
+        self.assertEqual(images, [])
 
 
 @unittest.skipUnless(os.name == "nt", "Windows")

@@ -9,7 +9,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import screen
+from . import control, documents, sandbox, screen, web_tools
 
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "target", "dist", "build", ".godot"}
 
@@ -37,17 +37,33 @@ SPECS = [
     _spec("glob", "Find files by pattern, e.g. **/*.py", ["pattern"], pattern=_S, path=_S),
     _spec("grep", "Search file contents with a regular expression.", ["pattern"], pattern=_S, path=_S,
           glob=_S, ignore_case=_B),
-    _spec("run_command", "Run a Windows PowerShell command in the working folder.", ["command"],
-          command=_S, timeout=_I),
-    _spec("look", "Take a picture with the camera (turning it on if needed) to see what is in front of it.",
-          [], question=_S),
+    _spec("run_command", "Run a Windows PowerShell command in the working folder. background=true leaves it "
+          "running (servers, watchers, programs that ask questions) and returns an id for the process tool.",
+          ["command"], command=_S, timeout=_I, background=_B),
+    _spec("process", "Manage a background command: action is output (what it printed since last time), "
+          "input (send text to it) or stop.", ["id", "action"], id=_I, action=_S, text=_S),
+    _spec("web_search", "Search the web.", ["query"], query=_S),
+    _spec("web_fetch", "Read a web page or a PDF from a public address.", ["url"], url=_S),
+    _spec("computer", "Use the mouse and keyboard. Take a screenshot of the monitor first: x and y are pixels "
+          "of that screenshot. action: click, double_click, right_click, move, type, key or scroll. type and key "
+          "click at x,y first. text is what to type or a shortcut such as ctrl+s. amount scrolls (negative: down).",
+          ["action", "monitor", "x", "y"], action=_S, monitor=_I, x=_I, y=_I, text=_S, amount=_I),
+    _spec("task", "Give a self-contained job to a helper agent with an empty memory; it returns only its "
+          "conclusion. Use it for wide searches or separate subtasks, to keep your own context small.",
+          ["prompt"], prompt=_S),
+    _spec("look", "Take a picture with the camera (turning it on if needed) to see what is in front of it. "
+          "frames (2-8) takes a sequence, half a second apart, to see movement.", [], question=_S, frames=_I),
     _spec("screen", "Take a screenshot. monitor is a monitor number; omit it or use 0 for all monitors at "
           "once. The result lists the monitors, so you can then pick one to see it in detail.", [],
           monitor=_I, question=_S),
     _spec("skill", "Load a skill's instructions before doing a task it covers.", ["name"], name=_S),
 ]
 
-ASK = {"write_file", "edit_file", "run_command"}
+# Everything that changes something or sends something out. A web address can carry data away.
+ASK = {"write_file", "edit_file", "run_command", "process", "web_search", "web_fetch", "computer", "screen"}
+# Not offered in the sandbox: they would reach outside it
+OUTSIDE = ("web_search", "web_fetch", "computer", "screen", "look")
+SNAPSHOT_FILE, SNAPSHOT_TOTAL, SNAPSHOT_COUNT = 5_000_000, 100_000_000, 5000
 
 
 def read_text(path):
@@ -75,6 +91,15 @@ def _write(path, text, encoding, newline):
     path.write_bytes(text.replace("\n", newline).encode(encoding))
 
 
+def kill_tree(process):
+    if process.poll() is None:
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        process.wait(10)
+    if process.stdin:
+        process.stdin.close()
+
+
 class Backups:
     """Copy of every file before the agent touches it, so changes can be undone."""
 
@@ -90,12 +115,38 @@ class Backups:
         (self.folder / (key + ".json")).write_text(
             json.dumps({"path": str(path), "existed": existed}), encoding="utf-8")
 
+    def save_group(self, changes):
+        """changes: (path, previous bytes or None when it did not exist). One undo restores all."""
+        key = f"{time.time_ns()}-{uuid.uuid4().hex[:6]}"
+        files = []
+        for number, (path, data) in enumerate(changes):
+            if data is not None:
+                (self.folder / f"{key}.{number}.bak").write_bytes(data)
+            files.append({"path": str(path), "existed": data is not None})
+        (self.folder / (key + ".json")).write_text(json.dumps({"files": files}), encoding="utf-8")
+
     def undo(self):
         entries = sorted(self.folder.glob("*.json"))
         if not entries:
             return "Nothing to undo"
         entry = entries[-1]
         data = json.loads(entry.read_text(encoding="utf-8"))
+        if "files" in data:
+            for number, item in enumerate(data["files"]):
+                path, copy = Path(item["path"]), self.folder / f"{entry.stem}.{number}.bak"
+                if path.resolve() != path:
+                    continue  # now behind a link: restoring would write somewhere else
+                if item["existed"]:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(copy.read_bytes())
+                    copy.unlink()
+                else:
+                    path.unlink(missing_ok=True)
+            entry.unlink()
+            return f"Undid the last command: {len(data['files'])} file(s) restored"
+        if Path(data["path"]).resolve() != Path(data["path"]):
+            entry.unlink()
+            raise ToolError(f"{data['path']} is now a link to another place; not restored")
         path, copy = Path(data["path"]), entry.with_suffix(".bak")
         if data["existed"]:
             path.write_bytes(copy.read_bytes())
@@ -109,7 +160,8 @@ class Backups:
 
 
 class Toolbox:
-    def __init__(self, workspace, home, skills, vision=None, limit=12000, cancel=None, disabled=(), sees=False):
+    def __init__(self, workspace, home, skills, vision=None, limit=12000, cancel=None, disabled=(), sees=False,
+                 sandboxed=False, processes=None):
         self.workspace = Path(workspace).resolve()
         self.home = Path(home).resolve()
         self.skills = skills
@@ -118,6 +170,8 @@ class Toolbox:
         self.cancel = cancel
         self.disabled = set(disabled)
         self.sees = sees
+        self.sandboxed = sandboxed
+        self.processes = {} if processes is None else processes  # id: [process, log, bytes read]
         self.backups = Backups(self.home / "backups")
 
     def resolve(self, path):
@@ -128,12 +182,18 @@ class Toolbox:
         # Not even in free mode: keys and permission settings live there
         if path.is_relative_to(self.home) and not path.is_relative_to(self.skills.folder.resolve()):
             raise ToolError("The Argos settings folder is protected")
+        # These tools run outside the container, so the limit is enforced here
+        if self.sandboxed and not any(path.is_relative_to(root)
+                                      for root in (self.workspace, self.skills.folder.resolve())):
+            raise ToolError("The sandbox only allows files inside the working folder")
         return path
 
     def needs_permission(self, name, args):
         """Writing, running and screenshots always; the camera only if it is off; reading only outside
         the working folder."""
-        if name in ASK or name == "screen":
+        if name == "process":
+            return args.get("action") != "output"
+        if name in ASK or name.startswith("mcp__"):
             return True
         if name == "look":
             return bool(self.vision) and not self.vision.running
@@ -147,7 +207,17 @@ class Toolbox:
     def preview(self, name, args):
         """What the user sees before accepting."""
         if name == "run_command":
-            return str(args.get("command", ""))
+            where = "[sandbox] " if self.sandboxed else ""
+            return where + str(args.get("command", "")) + ("\n(in the background)" if args.get("background") else "")
+        if name == "process":
+            return f"{args.get('action')} on background command {args.get('id')}\n{args.get('text', '')}"
+        if name in ("web_search", "web_fetch"):
+            return str(args.get("query") or args.get("url"))
+        if name == "computer":
+            return (f"{args.get('action')} at monitor {args.get('monitor')}, x={args.get('x')}, y={args.get('y')}"
+                    f"\n{args.get('text', '')}")
+        if name.startswith("mcp__"):
+            return f"{name}\n{json.dumps(args, ensure_ascii=False, indent=2)[:4000]}"
         if name == "look":
             return "The camera is off: it will be turned on, take one picture and be turned off."
         if name == "screen":
@@ -172,6 +242,8 @@ class Toolbox:
         spec = next((s for s in SPECS if s["name"] == name), None)
         if not spec:
             raise ToolError(f"There is no tool called {name}")
+        if self.sandboxed and name in OUTSIDE:
+            raise ToolError(f"{name} is not available in the sandbox")
         missing = [k for k in spec["parameters"]["required"] if k not in args]
         if missing:
             raise ToolError(f"Missing arguments: {', '.join(missing)}")
@@ -186,7 +258,10 @@ class Toolbox:
         path = self.resolve(args["path"])
         if not path.is_file():
             raise ToolError(f"File not found: {path}")
-        lines = read_text(path)[0].split("\n")
+        if path.suffix.lower() in documents.DOCUMENTS:
+            lines = documents.extract(path.name, path.read_bytes()).split("\n")
+        else:
+            lines = read_text(path)[0].split("\n")
         start = max(int(args.get("offset") or 1), 1)
         count = max(int(args.get("limit") or 2000), 1)
         out, size = [], 0
@@ -243,7 +318,8 @@ class Toolbox:
     def _walk(self, root):
         deadline = time.monotonic() + 20
         for folder, dirs, files in os.walk(root):
-            dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and Path(folder, d).resolve() != self.home)
+            dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and Path(folder, d).resolve() != self.home
+                             and Path(folder, d).resolve().is_relative_to(Path(root).resolve()))
             for name in files:
                 yield Path(folder, name)
             if time.monotonic() > deadline or (self.cancel and self.cancel.is_set()):
@@ -286,21 +362,65 @@ class Toolbox:
                         return "\n".join(found) + "\n… (more results)"
         return "\n".join(found) or "No results"
 
-    def _run_command(self, args):
-        timeout = min(max(int(args.get("timeout") or 120), 1), 1800)
+    def _snapshot(self):
+        """Contents of the working folder before a command, or None when it is too big to keep."""
+        files, total = {}, 0
+        for path in self._walk(self.workspace):
+            try:
+                stat = path.stat()
+                total += stat.st_size
+                if stat.st_size > SNAPSHOT_FILE or total > SNAPSHOT_TOTAL or len(files) >= SNAPSHOT_COUNT:
+                    return None
+                files[path] = (stat.st_mtime_ns, stat.st_size, path.read_bytes())
+            except OSError:
+                return None
+        return files
+
+    def _changes(self, before):
+        changes, seen = [], set()
+        for path in self._walk(self.workspace):
+            seen.add(path)
+            old = before.get(path)
+            try:
+                stat = path.stat()
+                if old is None:
+                    changes.append((path, None))
+                elif (stat.st_mtime_ns, stat.st_size) != old[:2] and path.read_bytes() != old[2]:
+                    changes.append((path, old[2]))
+            except OSError:
+                continue
+        return changes + [(path, old[2]) for path, old in before.items() if path not in seen and not path.exists()]
+
+    def _spawn(self, command, out, stdin=subprocess.DEVNULL):
         script = ("$ProgressPreference='SilentlyContinue';"
-                  "[Console]::OutputEncoding=[Text.Encoding]::UTF8;$OutputEncoding=[Text.Encoding]::UTF8;\n"
-                  f"{args['command']}\n"
-                  "if ($LASTEXITCODE) { exit $LASTEXITCODE } elseif (-not $?) { exit 1 }")
+                  "[Console]::OutputEncoding=[Text.Encoding]::UTF8;$OutputEncoding=[Text.Encoding]::UTF8;\n")
+        if self.sandboxed:
+            # A contained process cannot walk C:\, so PowerShell gets the folder as its own drive
+            root = str(self.workspace).replace("'", "''")
+            script += f"New-PSDrive -Name W -PSProvider FileSystem -Root '{root}' | Out-Null; Set-Location W:\\\n"
+        script += f"{command}\nif ($LASTEXITCODE) {{ exit $LASTEXITCODE }} elseif (-not $?) {{ exit 1 }}"
+        line = ["powershell", "-NoProfile", "-NonInteractive", "-Command", script]
+        if self.sandboxed:
+            sandbox.open_folder(self.workspace, [self.home])
+            return sandbox.Process(line, self.workspace, out)
+        return subprocess.Popen(line, cwd=self.workspace, stdin=stdin, stdout=out, stderr=subprocess.STDOUT,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+    def _run_command(self, args):
         # To a file, not a pipe: a grandchild that inherits it cannot leave us hanging
         log = self.home / f"cmd-{uuid.uuid4().hex}.log"
+        if args.get("background"):
+            with open(log, "wb") as out:
+                process = self._spawn(args["command"], out, subprocess.PIPE)
+            number = max(self.processes, default=0) + 1
+            self.processes[number] = [process, log, 0]
+            return f"Running in the background with id {number}. Use the process tool to read its output."
+        timeout = min(max(int(args.get("timeout") or 120), 1), 1800)
+        before = self._snapshot()
         status = None
         try:
             with open(log, "wb") as out:
-                process = subprocess.Popen(
-                    ["powershell", "-NoProfile", "-NonInteractive", "-Command", script], cwd=self.workspace,
-                    stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                process = self._spawn(args["command"], out)
                 start = time.monotonic()
                 while process.poll() is None:
                     if self.cancel and self.cancel.is_set():
@@ -308,9 +428,7 @@ class Toolbox:
                     elif time.monotonic() - start > timeout:
                         status = f"still running after {timeout} s, process killed"
                     if status:
-                        subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True,
-                                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                        process.wait(10)
+                        kill_tree(process)
                         break
                     time.sleep(0.05)
             output = log.read_bytes()[-200_000:].decode("utf-8", "replace").replace("\r\n", "\n").strip()
@@ -319,12 +437,59 @@ class Toolbox:
                 log.unlink(missing_ok=True)
             except OSError:
                 pass  # a process still alive keeps it open
-        return f"{output or '(no output)'}\n[{status or f'exit code {process.returncode}'}]"
+        note = ""
+        if before is None:
+            note = "\n[The working folder is too large to back up: Undo cannot revert this command]"
+        else:
+            changes = self._changes(before)
+            if changes:
+                self.backups.save_group(changes)
+                note = f"\n[{len(changes)} file(s) changed; Undo restores them]"
+        return f"{output or '(no output)'}\n[{status or f'exit code {process.returncode}'}]{note}"
+
+    def _process(self, args):
+        number, action = int(args["id"]), args["action"]
+        if number not in self.processes:
+            raise ToolError(f"There is no background command {number}")
+        process, log, offset = self.processes[number]
+        if action == "input":
+            if not process.stdin or process.poll() is not None:
+                raise ToolError("That command does not accept input (finished or sandboxed)")
+            process.stdin.write((str(args.get("text", "")) + "\n").encode())
+            process.stdin.flush()
+            time.sleep(1)
+        elif action == "stop":
+            kill_tree(process)
+        elif action != "output":
+            raise ToolError("action must be output, input or stop")
+        with open(log, "rb") as file:
+            file.seek(offset)
+            data = file.read()
+        self.processes[number][2] = offset + len(data)
+        state = "running" if process.poll() is None else f"exit code {process.returncode}"
+        text = data.decode("utf-8", "replace").replace("\r\n", "\n").strip()
+        return f"{text or '(nothing new)'}\n[{state}]"
+
+    def _web_search(self, args):
+        return web_tools.search(str(args["query"]))
+
+    def _web_fetch(self, args):
+        text, data, kind = web_tools.fetch(str(args["url"]))
+        return documents.extract("page.pdf", data) if kind == "application/pdf" else text
+
+    def _computer(self, args):
+        control.act(str(args["action"]), args["monitor"], args["x"], args["y"],
+                    str(args.get("text", "")), args.get("amount", 0))
+        time.sleep(0.5)
+        number = int(args["monitor"])
+        image = screen.grab(number, screen.monitors())
+        return "Done. The image shows the monitor afterwards.", [screen.encode(image)]
 
     def _look(self, args):
         if not self.vision:
             raise ToolError("Vision is not available")
-        return self.vision.look(str(args.get("question") or ""), self.sees, self.cancel)
+        frames = min(max(int(args.get("frames") or 1), 1), 8)
+        return self.vision.look(str(args.get("question") or ""), self.sees, self.cancel, frames)
 
     def _screen(self, args):
         if not self.sees and not self.vision:

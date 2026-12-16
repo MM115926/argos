@@ -7,8 +7,12 @@ A local coding agent with eyes: it reads, edits and runs code with the model you
 ## Features
 
 - **Any model, by URL.** llama-server, LM Studio and other OpenAI-compatible servers, Ollama, the Claude API and the OpenAI API.
-- **Coding tools.** Read, search, write and edit files, and run PowerShell commands. File edits can be undone.
-- **You stay in control.** Every write and command is shown before it happens, unless you turn on *Free mode*.
+- **Coding tools.** Read, search, write and edit files, and run PowerShell commands, also in the background. File edits, and what a command changed in the working folder, can be undone.
+- **Sandbox.** Optionally run commands inside a Windows AppContainer: only the working folder, no network.
+- **Web, desktop and extensions.** Web search and page reading, mouse and keyboard control, MCP servers and helper agents for subtasks.
+- **Attachments.** Images, video (as frames), PDF, Word, Excel, PowerPoint and text files.
+- **Long conversations.** Older messages are summarized when the context fills up.
+- **You stay in control.** Writes, commands, web access, screenshots, mouse and keyboard and MCP tools are shown before they happen, unless you turn on *Free mode*. The agent cannot operate the Argos window itself.
 - **Skills.** `SKILL.md` skills, with one-click sync from Claude Code and Codex. The originals are only read.
 - **Vision.** Webcam or iPhone camera, local object detectors, OCR and a small image model. Models that cannot see receive a text report. The model can ask for a camera picture or a screenshot of any monitor (you are asked first, unless free mode is on). The camera view can go full screen.
 - **Models from Hugging Face.** Search the Hub, see downloads, likes, formats and file sizes, download, run the GGUF ones and unload them from memory.
@@ -40,19 +44,25 @@ py -3.12 -m venv .venv
 
 Install the CUDA build of PyTorch first if you want the detectors on the GPU. The agent alone only needs the packages under *Core* in `requirements.txt`.
 
-Model weights are not included. Put them in these places:
+Model weights are not included. **Download detector and OCR files** in the Vision panel fetches the missing ones into `weights/` from their publishers and checks each hash. **Download image model** fetches `Qwen3.5-2B` (1.9 GB) into `%LOCALAPPDATA%\argos\models\`; it only shows when it is missing and the main model cannot see. The image model also needs `llama-server` from llama.cpp on your `PATH`.
 
-| What | Where |
-|---|---|
-| Object detectors, face detector | `weights/` (the file names are listed in `detector.py`) |
-| OCR (PP-OCRv6 det, rec and dictionary) | `weights/ocr/` |
-| Image model: `Qwen3.5-2B-Q4_K_M.gguf` and `mmproj-Qwen3.5-2B-BF16.gguf` | `%LOCALAPPDATA%\argos\models\` |
+**Hugging Face** under the Model selector searches the Hub, queues downloads and lists or deletes what is on this PC. For private or gated models, save your access token in Settings. **Use** on a downloaded GGUF adds it as a model that Argos serves with `llama-server`. **Unload** takes out of memory what Argos loaded.
 
-The **Download image model** button in the Vision panel fetches both image model files (1.9 GB); it only shows when they are missing and the main model cannot see.
+## Sandbox
 
-**Hugging Face** under the Model selector searches the Hub (downloads, likes and formats shown) and downloads any public model. **Use** on a downloaded GGUF adds it as a model that Argos serves with `llama-server`. **Unload** takes out of memory what Argos loaded.
+With **Sandbox** on, commands run in a Windows AppContainer with no capabilities: no network, no access to your files outside the working folder, and no way to create processes through WMI or scheduled tasks. Python is readable so scripts and tests work; other tools installed only for your user may not be found. The file tools are limited to the working folder, and web access, screenshots, camera, mouse, keyboard and MCP are turned off.
 
-The image model also needs `llama-server` from llama.cpp on your `PATH`.
+What it does not protect: files inside the working folder, including scripts that you might later run yourself outside the sandbox. Clipboard access from inside has not been verified. A drive, your user folder, and any folder containing Argos or its settings are refused.
+
+## MCP servers
+
+**Settings → MCP servers** opens `mcp.json`:
+
+```json
+{"mcpServers": {"name": {"command": "npx", "args": ["-y", "package"], "env": {}}}}
+```
+
+Only add servers you trust: they run with your permissions.
 
 ## Tests
 
@@ -64,11 +74,15 @@ They need no GPU and no models: the model server is simulated.
 
 ## Known limits
 
-- The camera, the detectors, the OCR and the image model are not covered by the tests.
+- Windows only.
+- The camera, the detectors, the OCR, the image model and mouse and keyboard input are not covered by the tests.
 - Running a model downloaded from Hugging Face and unloading it have only been tested with a simulated server.
-- Only public Hugging Face models can be downloaded, and only GGUF files can be run.
+- Only GGUF files can be run, and only what Argos loaded can be unloaded.
+- One reply at a time. Messages sent meanwhile are queued.
+- Undo does not revert what a command changed outside the working folder, in background commands, or in folders too large to back up.
 - The Claude, OpenAI and Ollama connections are tested against a simulated server.
-- In Free mode a command can reach anything your Windows user can, including stored settings. Use it in folders you can afford to lose.
+- Outside the sandbox, Free mode lets the model reach anything your Windows user can, including stored settings.
+- Web search reads DuckDuckGo result pages, which may refuse automated requests.
 - Skills that depend on another agent's tools are marked *partial*.
 
 ## Layout

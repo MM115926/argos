@@ -88,7 +88,7 @@ def main():
     finally:
         app.stop()
         app.quit.set()
-        app.llama.stop()
+        app.close()
         if app.vision:
             app.vision.stop()
             app.vision.describer.stop()

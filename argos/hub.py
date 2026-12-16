@@ -1,12 +1,14 @@
 """Search Hugging Face, download any model and use the GGUF ones."""
 import re
 import shutil
+import threading
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote
 
 import requests
 
 from . import local
+from .config import unseal
 
 SITE = "https://huggingface.co"
 FORMATS = ("gguf", "safetensors", "mlx", "onnx", "pytorch")
@@ -17,15 +19,20 @@ SUFFIXES = {".gguf": "GGUF", ".safetensors": "safetensors", ".onnx": "ONNX", ".b
             ".pt": "PyTorch", ".pth": "PyTorch"}
 
 
-def _get(url, params=None):
-    response = requests.get(url, params=params, timeout=30)
+def _auth(token):
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
+def _get(url, params=None, token=""):
+    response = requests.get(url, params=params, headers=_auth(token), timeout=30)
     if response.status_code in (401, 403):
-        raise ValueError("This model is private or gated: it needs a Hugging Face account")
+        raise ValueError("This model is private or gated: accept its terms on huggingface.co and "
+                         "save your access token in Settings")
     response.raise_for_status()
     return response
 
 
-def search(query, form="", sort="downloads"):
+def search(query, form="", sort="downloads", token=""):
     params = [("search", str(query)[:100]), ("limit", 40), ("direction", -1),
               ("sort", sort if sort in SORTS else "downloads")]
     params += [("expand[]", field) for field in
@@ -35,7 +42,7 @@ def search(query, form="", sort="downloads"):
     return [{"id": m["id"], "downloads": m.get("downloads", 0), "likes": m.get("likes", 0),
              "task": m.get("pipeline_tag") or "", "updated": str(m.get("lastModified", ""))[:10],
              "gated": bool(m.get("gated")), "formats": [f for f in FORMATS if f in m.get("tags", [])]}
-            for m in _get(SITE + "/api/models", params).json()]
+            for m in _get(SITE + "/api/models", params, token).json()]
 
 
 def _safe(repo, path=None):
@@ -70,6 +77,11 @@ class Hub:
         self.config = config
         self.folder = config.home / "models" / "hf"
         self.download = None
+        self.queue, self.worker = [], None
+        self.lock = threading.Lock()
+
+    def token(self):
+        return unseal(self.config.data.get("hf_token_sealed", ""))
 
     def repo_folder(self, repo):
         _safe(repo)
@@ -80,7 +92,7 @@ class Hub:
         url = f"{SITE}/api/models/{quote(repo)}/tree/main?recursive=true"
         files = []
         while url and len(files) < 5000:
-            response = _get(url)
+            response = _get(url, token=self.token())
             for item in response.json():
                 if item.get("type") == "file":
                     _safe(repo, item["path"])
@@ -101,10 +113,8 @@ class Hub:
         return entries
 
     def start(self, repo, name=""):
-        """Download one entry, or the whole repository when name is empty. A GGUF model brings
+        """Queue one entry, or the whole repository when name is empty. A GGUF model brings
         the smallest image projector of its repository, so it can see."""
-        if self.download and self.download.running:
-            raise ValueError("A download is already running")
         entries = self.listing(repo)
         chosen = [e for e in entries if not name or e["name"] == name]
         if not chosen:
@@ -118,18 +128,62 @@ class Hub:
         free = shutil.disk_usage(folder).free
         if need > free:
             raise ValueError(f"Not enough disk space: {need / 1e9:.1f} GB needed, {free / 1e9:.1f} GB free")
-        self.download = local.ModelDownload(folder, files, f"{SITE}/{quote(repo)}/resolve/main/")
-        self.download.label = f"{repo}: {name or 'all files'}"
-        self.download.start()
+        job = local.ModelDownload(folder, files, f"{SITE}/{quote(repo)}/resolve/main/", _auth(self.token()))
+        job.label = f"{repo}: {name or 'all files'}"
+        with self.lock:
+            if any(j.label == job.label for j in self.queue):
+                return
+            self.queue.append(job)
+            if not (self.worker and self.worker.is_alive()):
+                self.worker = threading.Thread(target=self._work, daemon=True)
+                self.worker.start()
+
+    def _work(self):
+        """One download at a time, in the order they were asked for."""
+        while True:
+            with self.lock:
+                if not self.queue:
+                    self.worker = None
+                    return
+                self.download = self.queue[0]
+                self.download.start()
+            self.download.thread.join()
+            with self.lock:
+                if self.queue and self.queue[0] is self.download:
+                    self.queue.pop(0)
 
     def status(self):
         if not self.download:
-            return {"running": False, "error": "", "done": 0, "total": 0, "label": ""}
-        return {**self.download.status(), "label": self.download.label}
+            return {"running": False, "error": "", "done": 0, "total": 0, "label": "", "queued": 0}
+        worker = self.worker
+        return {**self.download.status(), "label": self.download.label,
+                "running": bool(worker and worker.is_alive()), "queued": max(len(self.queue) - 1, 0)}
 
     def cancel(self):
-        if self.download:
-            self.download.cancel.set()
+        with self.lock:
+            del self.queue[1:]
+            if self.download:
+                self.download.cancel.set()
+
+    def downloaded(self):
+        """Repositories with files on this PC."""
+        found = []
+        for folder in sorted(self.folder.glob("*")) if self.folder.is_dir() else []:
+            files = [p for p in folder.rglob("*") if p.is_file()]
+            if files:
+                found.append({"id": folder.name.replace("--", "/", 1), "size": sum(p.stat().st_size for p in files)})
+        return found
+
+    def delete(self, repo):
+        folder = self.repo_folder(repo)
+        if any(job.folder == folder for job in self.queue):
+            raise ValueError("Stop its download first")
+        if folder.is_dir():
+            shutil.rmtree(folder)
+        base = f"hf/{folder.name}/"
+        for profile in list(self.config.data["profiles"]):
+            if str((profile.get("local") or {}).get("model", "")).startswith(base):
+                self.config.delete_profile(profile["name"])
 
     def profile(self, repo, name):
         """Model settings that make Argos serve a downloaded GGUF."""

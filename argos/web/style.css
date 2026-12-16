@@ -191,6 +191,7 @@ pre:empty { display: none; }
 #stop { background: var(--raised); color: var(--text); }
 #thumbs { display: flex; flex-wrap: wrap; gap: 8px; padding: 4px 6px 0; }
 #thumbs:empty { display: none; }
+.file-chip { padding: 4px 10px; border: 1px solid var(--line); border-radius: 8px; font-size: 12px; cursor: pointer; }
 #thumbs img { height: 52px; border-radius: 8px; border: 1px solid var(--line); cursor: pointer; }
 
 /* vision */
