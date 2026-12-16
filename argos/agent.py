@@ -85,6 +85,57 @@ def fit(messages, budget):
     return messages, dropped
 
 
+SUMMARY = """Summarize this part of a working session so the work can go on without it, in under 500 words and \
+under these headings:
+Goal: what the user asked for, with their own words for requirements and corrections.
+Done: what was built or changed, naming files, functions and values.
+Decisions: what was chosen and why.
+Problems: errors met, and how they were solved or not.
+Pending: what is left, and the next step.
+Keep what the earlier summary says unless it is no longer true. Invent nothing."""
+
+RECALL = {"name": "recall",
+          "description": "Search the whole conversation, word for word, including what was trimmed or summarized "
+                         "to fit: old requests, file contents written, command output. Give query to find "
+                         "passages, or message (a number from a result) to read that message, from offset.",
+          "parameters": {"type": "object", "required": [], "properties": {
+              "query": {"type": "string"}, "message": {"type": "integer"}, "offset": {"type": "integer"}}}}
+
+
+def recall(messages, query="", message=0, offset=0, limit=8000):
+    def whole(m):
+        calls = [c for c in m.get("tool_calls") or [] if c["name"] != "recall"]
+        return (m.get("content") or "") + "".join(
+            f"\n[{c['name']}]\n" + "\n".join(f"{k}: {v}" for k, v in c["args"].items()) for c in calls)
+
+    # Its own earlier results would only repeat what they found
+    texts = {n: (m["role"], whole(m)) for n, m in enumerate(messages, 1) if m.get("name") != "recall"}
+    if message:
+        if message not in texts:
+            return f"There is no message {message}"
+        role, text = texts[message]
+        offset = max(offset, 0)
+        rest = len(text) - offset - limit
+        return f"#{message} {role}:\n{text[offset:offset + limit]}" + (
+            f"\n… {rest} more characters: offset={offset + limit}" if rest > 0 else "")
+    words = query.lower().split()
+    if not words:
+        return "Give query or message"
+    found, length = [], 0
+    for number in reversed(texts):
+        role, text = texts[number]
+        low = text.lower()
+        if not all(w in low for w in words):
+            continue
+        at = low.find(query.lower())
+        at = max((at if at >= 0 else low.find(words[0])) - 200, 0)
+        found.append(f"#{number} {role}: {text[at:at + 800]}")
+        length += len(found[-1])
+        if len(found) == 8 or length >= limit:
+            break
+    return "\n\n".join(found)[:limit] or "Nothing matches: try fewer or different words"
+
+
 def system_prompt(workspace, context, skills, tools):
     workspace = Path(workspace)
     text = (
@@ -295,6 +346,8 @@ class Agent:
                 history, dropped = fit(self.messages, max(budget, 500))
                 if dropped:
                     self._summarize(profile, history, len(self.messages) - len(history), emit)
+                if history != self.messages and RECALL not in specs:
+                    specs = [*specs, RECALL]  # only offered once something is out of sight
                 reply, partial, rejected = None, [], None
                 log.info("Model request: %s (%s), %d messages", profile["name"], profile["url"], len(history))
                 estimate = overhead + sum(size(m) for m in history)
@@ -403,21 +456,21 @@ class Agent:
         # Not at every step: a summary costs a whole request
         if omitted >= self.summarized + (8 if self.summary else 1):
             emit({"type": "notice", "text": "Context full: summarizing the oldest messages"})
-            old = "\n".join(f"{m['role']}: {m.get('content') or ''}"[:600]
+            old = "\n".join(f"{m['role']}: {m.get('content') or ''}"[:2000 if m["role"] == "user" else 600]
                             + "".join(f" [{c['name']} {json.dumps(c['args'])[:200]}]" for c in m.get("tool_calls") or [])
                             for m in self.messages[self.summarized:omitted])
-            request = ("Summarize this part of a working session in under 250 words: the goal, what was done, "
-                       "files touched, decisions and what is pending.\n\nEarlier summary:\n"
-                       f"{self.summary or '(none)'}\n\n{old[-profile['context']:]}")
+            request = (f"{SUMMARY}\n\nEarlier summary:\n{self.summary or '(none)'}\n\n"
+                       f"Session:\n{old[-profile['context']:]}")
             try:
                 for kind, value in providers.stream(profile, "You summarize accurately.",
-                                                    [{"role": "user", "content": request}], (), 1024):
+                                                    [{"role": "user", "content": request}], (), 2048):
                     if kind == "done" and value["content"].strip():
                         self.summary, self.summarized = value["content"].strip(), omitted
             except providers.ProviderError as error:
                 log.warning("Could not summarize: %s", error)
         if self.summary and history:
-            history[0]["content"] = (f"[Summary of the earlier conversation]\n{self.summary}\n\n"
+            history[0]["content"] = (f"[Summary of the earlier conversation; recall searches all of it]\n"
+                                     f"{self.summary}\n\n"
                                      f"{history[0]['content']}")
 
     def _task(self, prompt, emit, ask):
@@ -451,6 +504,10 @@ class Agent:
             if name.startswith("mcp__") and self.mcp and not box.sandboxed:
                 output, pictures = self.mcp.call(name, args)
                 output = output[:box.limit]
+            elif name == "recall":
+                output, pictures = recall(self.messages[:-1], str(args.get("query") or ""),
+                                          int(args.get("message") or 0), int(args.get("offset") or 0),
+                                          min(box.limit, 8000)), []
             elif name == "task" and not self.helper and args.get("prompt"):
                 output, pictures = self._task(str(args["prompt"]), emit, ask)[:box.limit], []
             else:

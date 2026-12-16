@@ -11,7 +11,7 @@ A local coding agent with eyes: it reads, edits and runs code with the model you
 - **Sandbox.** Optionally run commands inside a Windows AppContainer: only the working folder, no network.
 - **Web, desktop and extensions.** Web search and page reading, mouse and keyboard control, MCP servers and helper agents for subtasks.
 - **Attachments.** Images, video (as frames), PDF, Word, Excel, PowerPoint and text files.
-- **Long conversations.** Older messages are summarized when the context fills up.
+- **Long conversations.** When the context fills up, old tool output is trimmed and older steps are replaced by a structured summary. The model can still search the whole conversation word for word.
 - **You stay in control.** Writes, commands, web access, screenshots, mouse and keyboard and MCP tools are shown before they happen, unless you turn on *Free mode*. The agent cannot operate the Argos window itself.
 - **Skills.** `SKILL.md` skills, with one-click sync from Claude Code and Codex. The originals are only read.
 - **Vision.** Webcam or iPhone camera, local object detectors, OCR and a small image model. Models that cannot see receive a text report. The model can ask for a camera picture or a screenshot of any monitor (you are asked first, unless free mode is on). The camera view can go full screen.

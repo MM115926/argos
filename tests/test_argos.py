@@ -964,6 +964,37 @@ class Extras(Base):
         self.assertIn("build the game", kept[0])
         self.assertIn("make it blue", kept)
 
+    def test_what_was_trimmed_can_be_searched(self):
+        fake = FakeModel()
+        self.addCleanup(fake.close)
+        self.config.save_profile({"name": "fake", "type": "openai", "url": fake.url, "context": 8000,
+                                  "tools": "native"})
+        self.config.data["active"] = "fake"
+        agent = Agent(self.config, self.skills)
+        agent.messages = [{"role": "user", "content": "the boss is called Vortex"},
+                          {"role": "assistant", "content": "noted " + "z" * 9000, "tool_calls": []}]
+        for n in range(6):
+            agent.messages += [{"role": "user", "content": f"u{n} " + "z" * 3000},
+                               {"role": "assistant", "content": "a" * 3000, "tool_calls": []}]
+        fake.openai("SUMMARY")
+        fake.openai(calls=[("recall", {"query": "boss called"})])
+        fake.openai("Vortex")
+        results = []
+        agent.run("what was the boss called?", [],
+                  lambda event: results.append(event) if event["type"] == "tool_result" else None, None)
+        self.assertIn("under these headings", fake.requests[0][2]["messages"][-1]["content"])
+        self.assertIn("recall", [t["function"]["name"] for t in fake.requests[1][2]["tools"]])
+        self.assertIn("Vortex", results[0]["text"])
+
+    def test_recall_reads_one_message_in_parts(self):
+        messages = [{"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c", "name": "write_file", "args": {"content": "A" * 100 + "needle"}}]}]
+        self.assertIn("#1 assistant", agent_module.recall(messages, "needle"))
+        first = agent_module.recall(messages, message=1, limit=50)
+        self.assertIn("offset=50", first)
+        self.assertIn("needle", agent_module.recall(messages, message=1, offset=100, limit=200))
+        self.assertIn("Nothing matches", agent_module.recall(messages, "absent"))
+
     def test_attached_document_reaches_the_model(self):
         app = App(self.config)
         data = base64.b64encode(b"the password is banana").decode()
