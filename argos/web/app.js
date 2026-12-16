@@ -291,7 +291,16 @@ function renderChat(messages) {
   toBottom();
 }
 
-function usage(used, context) {
+let used = 0;
+
+/** The context can change under an open chat: the meter follows the active model. */
+function contextChanged() {
+  const profile = state.config.profiles.find((p) => p.name === state.config.active);
+  if (profile && !$("#meter").hidden) usage(used, profile.context);
+}
+
+function usage(tokens, context) {
+  used = tokens;
   $("#meter").hidden = false;
   $("#usage").textContent = `${(used / 1000).toFixed(1)}k / ${(context / 1000).toFixed(0)}k tokens`;
   $("#meter-fill").style.width = Math.min(100, (used / context) * 100) + "%";
@@ -439,6 +448,7 @@ async function refresh(chat = false) {
     $("#speed").textContent = "– tok/s";
   }
   renderSide();
+  contextChanged();
 }
 
 function busy(value) {
