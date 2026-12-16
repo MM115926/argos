@@ -107,6 +107,14 @@ main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .badge { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border: 1px solid var(--line); border-radius: 20px; font-size: 11.5px; color: var(--soft); white-space: nowrap; }
 .badge .icon { width: 13px; height: 13px; }
 .badge.free { border-color: var(--bad); color: var(--bad); background: var(--bad-soft); }
+#worked { font-size: 11px; color: var(--soft); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.msg.user .when { display: block; margin-top: 3px; font-size: 10px; color: var(--dim); text-align: right; }
+.custom { display: flex; flex-direction: column; gap: 6px; padding: 8px 0; }
+.custom > span { display: flex; flex-direction: column; }
+.custom small { color: var(--dim); }
+.custom > div { display: flex; gap: 8px; justify-content: flex-end; }
+.custom textarea { resize: vertical; min-height: 90px; }
+#chats input.rename { flex: 1; min-width: 0; padding: 4px 8px; }
 #speed { font-size: 11px; color: var(--soft); font-variant-numeric: tabular-nums; white-space: nowrap; }
 #meter { width: 132px; font-size: 11px; color: var(--dim); font-variant-numeric: tabular-nums; }
 .track { height: 4px; margin-top: 3px; border-radius: 4px; background: var(--line); overflow: hidden; }

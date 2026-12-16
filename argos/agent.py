@@ -136,7 +136,7 @@ def recall(messages, query="", message=0, offset=0, limit=8000):
     return "\n\n".join(found)[:limit] or "Nothing matches: try fewer or different words"
 
 
-def system_prompt(workspace, context, skills, tools):
+def system_prompt(workspace, context, skills, tools, custom=""):
     workspace = Path(workspace)
     text = (
         "You are Argos, a coding agent working on the user's PC (Windows, PowerShell). "
@@ -158,6 +158,8 @@ def system_prompt(workspace, context, skills, tools):
             text += f"\n# Project instructions ({name})\n" \
                     f"{path.read_text(encoding='utf-8', errors='replace')[:limit]}\n"
             break
+    if custom.strip():
+        text += f"\n# Instructions from the user, for every project\n{custom[:min(context * 3 // 8, 12000)]}\n"
     if skills:
         text += "\n# Skills\nIf one fits the task, load it with the skill tool before starting.\n"
         text += skills_module.index(skills, min(context * CHARS_PER_TOKEN // 10, 12000))
@@ -256,13 +258,14 @@ class Agent:
     def run(self, text, images, emit, ask):
         self.steering.clear()  # (id, text, images) sent while this answer is being made
         self.totals = {"input": 0, "output": 0, "seconds": 0.0, "exact": True}
-        before = len(self.messages)
+        before, began = len(self.messages), time.monotonic()
         try:
             self._run(text, images, emit, ask)
         finally:
             # What the whole answer cost, kept with the chat to show it under the message
             if self.totals["output"] and len(self.messages) > before:
-                stats = {**self.totals, "tps": 0.0}
+                stats = {**self.totals, "tps": 0.0, "took": round(time.monotonic() - began, 1),
+                         "time": time.time()}
                 if stats["seconds"]:
                     stats["tps"] = round(stats["output"] / stats["seconds"], 1)
                 del stats["seconds"]
@@ -307,14 +310,16 @@ class Agent:
             specs += self.mcp.specs()
             for error in self.mcp.errors:
                 emit({"type": "notice", "text": error})
-        system = system_prompt(box.workspace, context, active, {s["name"] for s in specs})
+        own = self.config.home / "instructions.md"
+        system = system_prompt(box.workspace, context, active, {s["name"] for s in specs},
+                               own.read_text(encoding="utf-8", errors="replace") if own.is_file() else "")
         if box.sandboxed:
             system += ("\nCommands run in a sandbox: they only reach the working folder, there is no network, "
                        "and installed programs other than Windows tools and Python may be unavailable. "
                        "Use relative paths.\n")
         max_tokens = max(1024, min(16000, context // 4))
         overhead = (len(system) + len(json.dumps(specs))) // CHARS_PER_TOKEN
-        self.messages.append({"role": "user", "content": text, "images": images})
+        self.messages.append({"role": "user", "content": text, "images": images, "time": time.time()})
 
         if profile.get("local"):
             emit({"type": "notice", "text": "Loading the model on this PC (the first message takes a while)…"})
@@ -333,7 +338,8 @@ class Agent:
             taken += 1
             while self.steering:
                 number, added, pictures = self.steering.popleft()
-                self.messages.append({"role": "user", "content": added, "images": pictures, "steer": True})
+                self.messages.append({"role": "user", "content": added, "images": pictures, "steer": True,
+                                      "time": time.time()})
                 emit({"type": "steered", "id": number})
             # A task can last hours: a context changed in Settings applies to its next step
             latest = self.config.profile(profile["name"])

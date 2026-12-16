@@ -263,15 +263,35 @@ function permission(event) {
   box.scrollIntoView({ block: "nearest" });
 }
 
-function statsLine({ input, output, tps, exact }) {
+const clock = (seconds) => new Date(seconds * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+function duration(seconds) {
+  const s = Math.round(seconds), h = Math.floor(s / 3600);
+  const rest = `${String(Math.floor(s / 60) % 60).padStart(h ? 2 : 1, "0")}:${String(s % 60).padStart(2, "0")}`;
+  return h ? `${h}:${rest}` : rest;
+}
+
+// The time Argos has worked in this chat; it keeps counting while a reply is being made
+let worked = 0, startedAt = 0, started = null;
+function showWorked() {
+  const total = worked + (startedAt ? (Date.now() - startedAt) / 1000 : 0);
+  $("#worked").hidden = !total;
+  $("#worked").textContent = `⏱ ${duration(total)}`;
+  $("#worked").title = "Time Argos has worked in this chat" + (started ? ` · started ${clock(started)}` : "");
+}
+setInterval(() => startedAt && showWorked(), 1000);
+
+function statsLine({ input, output, tps, exact, took, time }) {
   const about = exact ? "" : "≈ ";
   const parts = [input && `${input.toLocaleString("en")} tokens read`, `${about}${output.toLocaleString("en")} written`,
-    tps && `${about}${tps.toFixed(1)} tok/s`];
+    tps && `${about}${tps.toFixed(1)} tok/s`, took && `took ${duration(took)}`, time && clock(time)];
   return el("div", { class: "notice stats", text: parts.filter(Boolean).join("  ·  ") });
 }
 
-function userMessage(text) {
-  return el("div", { class: "msg user", text });
+function userMessage(text, time) {
+  const bubble = el("div", { class: "msg user", text });
+  if (time) bubble.append(el("small", { class: "when", text: clock(time) }));
+  return bubble;
 }
 
 function renderChat(messages) {
@@ -279,7 +299,7 @@ function renderChat(messages) {
   Core.busy(false);
   for (const message of messages) {
     if (message.role === "user") {
-      if (!message.auto) add(userMessage(message.content));
+      if (!message.auto) add(userMessage(message.content, message.time));
     }
     else if (message.role === "assistant") {
       if (message.content) markdown(add(el("div", { class: "msg assistant" })), message.content);
@@ -375,6 +395,8 @@ function renderChats() {
       el("a", { text: chat.title || "(untitled)", title: chat.title, tabindex: "0",
         onclick: safe(async () => { await api("/api/chat/open", { id: chat.id }); await refresh(true); }),
         onkeydown: (e) => e.key === "Enter" && e.target.click() }),
+      el("button", { class: "icon-button", title: "Rename chat",
+        onclick: (e) => renameChat(chat.id, chat.title, e.currentTarget.parentNode.firstChild) }, icon("pen")),
       el("button", { class: "icon-button", title: "Delete chat", onclick: safe(async () => {
         if (!(await ask("Delete chat", `“${chat.title}” will be deleted for good.`, "Delete"))) return;
         await api("/api/chat/delete", { id: chat.id });
@@ -384,7 +406,29 @@ function renderChats() {
   $("#chats").replaceChildren(...(items.length ? items : [el("li", { class: "empty-list", text: "No conversations yet." })]));
   const current = state.chats.find((c) => c.id === state.chat.id);
   const first = state.chat.messages.find((m) => m.role === "user");
-  $("#chat-title").textContent = current?.title || first?.content.slice(0, 60) || "New chat";
+  $("#chat-title").textContent = current?.title || state.chat.title || first?.content.slice(0, 60) || "New chat";
+}
+
+/** The name becomes a field: Enter or clicking away keeps it, Escape does not. */
+function renameChat(id, current, node) {
+  const field = el("input", { class: "rename", maxlength: "60", "aria-label": "Chat name" });
+  field.value = current;
+  node.replaceWith(field);
+  field.focus();
+  field.select();
+  const done = safe(async (keep) => {
+    if (!field.isConnected) return;
+    const title = field.value.trim();
+    field.replaceWith(node);
+    if (!keep || !title || title === current) return;
+    await api("/api/chat/rename", { id, title });
+    await refresh();
+  });
+  field.onkeydown = (e) => {
+    if (e.key === "Enter") done(true);
+    else if (e.key === "Escape") done(false);
+  };
+  field.onblur = () => done(true);
 }
 
 function renderSkills() {
@@ -449,6 +493,10 @@ async function refresh(chat = false) {
   }
   renderSide();
   contextChanged();
+  worked = state.chat.messages.reduce((total, m) => total + (m.stats?.took || 0), 0);
+  started = state.chat.messages.find((m) => m.time)?.time;
+  showWorked();
+  if (document.activeElement !== $("#instructions")) $("#instructions").value = state.instructions;
 }
 
 function busy(value) {
@@ -462,7 +510,8 @@ function busy(value) {
 async function send(text, attached, documents) {
   busy(true);
   const names = [...(attached.length ? [`${attached.length} image(s)`] : []), ...documents.map((f) => f.name)];
-  add(userMessage(text + (names.length ? `\n[${names.join(", ")}]` : "")));
+  add(userMessage(text + (names.length ? `\n[${names.join(", ")}]` : ""), Date.now() / 1000));
+  startedAt = Date.now();
   toBottom();
   let mini = null;
   const waiting = add(el("div", { class: "typing", title: "Thinking" }, el("canvas", { class: "core-mini" })));
@@ -549,7 +598,7 @@ async function send(text, attached, documents) {
           if (at >= 0) {
             const [[words, pictures, attached]] = queued.splice(at, 1);
             const extra = pictures.length + attached.length;
-            add(userMessage(words + (extra ? `\n[${extra} attachment(s)]` : "")));
+            add(userMessage(words + (extra ? `\n[${extra} attachment(s)]` : ""), Date.now() / 1000));
             renderQueue();
             toBottom();
           }
@@ -569,6 +618,7 @@ async function send(text, attached, documents) {
   } catch (error) {
     add(el("div", { class: "notice error", text: error.message }));
   } finally {
+    startedAt = 0; // the saved figure replaces the running one
     cancelAnimationFrame(frame);
     draw();
     cancelAnimationFrame(liveFrame);
@@ -1056,6 +1106,19 @@ for (const field of document.querySelectorAll("[data-app]")) {
     finally { await refresh(); }
   });
 }
+$("#chat-title").ondblclick = (e) => renameChat(state.chat.id, e.currentTarget.textContent, e.currentTarget);
+$("#instructions-save").onclick = safe(async () => {
+  await api("/api/instructions", { text: $("#instructions").value });
+  await refresh();
+  toast("Instructions saved");
+});
+$("#instructions-load").onclick = () => $("#instructions-file").click();
+$("#instructions-file").onchange = safe(async (e) => {
+  const [file] = e.target.files;
+  if (file) $("#instructions").value = await file.text();
+  e.target.value = "";
+  if (file) toast("Loaded: press Save to use it");
+});
 $("#open-settings").onclick = () => $("#settings").showModal();
 $("#settings-close").onclick = () => $("#settings").close();
 $("#make-shortcut").onclick = safe(async () => toast("Shortcut created: " + (await api("/api/system/shortcut", {})).path));

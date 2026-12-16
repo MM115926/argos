@@ -995,6 +995,35 @@ class Extras(Base):
         self.assertIn("needle", agent_module.recall(messages, message=1, offset=100, limit=200))
         self.assertIn("Nothing matches", agent_module.recall(messages, "absent"))
 
+    def test_chats_can_be_renamed_and_keep_the_name(self):
+        app = App(self.config)
+        app.action("/api/chat/rename", {"id": app.chat_id, "title": "  My   game "})
+        app.agent.messages = [{"role": "user", "content": "hello"}]
+        app.save_chat()
+        self.assertEqual(app.list_chats()[0]["title"], "My game")
+        app.action("/api/chat/rename", {"id": app.chat_id, "title": "Other"})
+        chat = app.chat_id
+        app.new_chat()
+        app.open_chat(chat)
+        app.save_chat()
+        self.assertEqual(app.list_chats()[0]["title"], "Other")
+        with self.assertRaises(ValueError):
+            app.action("/api/chat/rename", {"id": "../../config", "title": "x"})
+
+    def test_custom_instructions_and_times(self):
+        fake = FakeModel()
+        self.addCleanup(fake.close)
+        app = App(self.config)
+        self.config.save_profile({"name": "fake", "type": "openai", "url": fake.url, "context": 16384})
+        self.config.data["active"] = "fake"
+        app.action("/api/instructions", {"text": "# Always use tabs"})
+        fake.openai("ok")
+        app.agent.run("hi", [], lambda event: None, None)
+        self.assertIn("Always use tabs", fake.requests[0][2]["messages"][0]["content"])
+        self.assertNotIn("time", fake.requests[0][2]["messages"][1])
+        self.assertGreater(app.agent.messages[0]["time"], 0)
+        self.assertEqual(app.state()["instructions"], "# Always use tabs")
+
     def test_attached_document_reaches_the_model(self):
         app = App(self.config)
         data = base64.b64encode(b"the password is banana").decode()

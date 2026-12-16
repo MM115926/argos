@@ -91,6 +91,7 @@ class App:
 
     def new_chat(self):
         self.chat_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+        self.title = ""
         self.agent = Agent(self.config, self.skills, self.vision, self.llama, self.mcp, self.processes)
 
     def loaded(self):
@@ -127,13 +128,30 @@ class App:
         self.mcp.stop()
         self.llama.stop()
 
+    def instructions(self):
+        path = self.config.home / "instructions.md"
+        return path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
+
+    def rename_chat(self, chat_id, title):
+        title = " ".join(title.split())[:60]
+        if not title:
+            raise ValueError("Write a name for the chat")
+        current = chat_id == self.chat_id
+        if current:
+            self.title = title
+        if current and not (self.chats / f"{chat_id}.json").is_file():
+            return  # not saved yet: the name goes with it when it is
+        path = self.chat_path(chat_id)
+        chat = json.loads(path.read_text(encoding="utf-8"))
+        path.write_text(json.dumps({**chat, "title": title}, ensure_ascii=False), encoding="utf-8")
+
     def save_chat(self):
         if self.agent.messages:
             # No images: they fill the disk and camera frames should not be stored
             messages = [{k: v for k, v in m.items() if k != "images"} for m in self.agent.messages]
             first = next((m["content"] for m in messages if m["role"] == "user"), "")
             (self.chats / f"{self.chat_id}.json").write_text(
-                json.dumps({"title": first[:60], "messages": messages}, ensure_ascii=False), encoding="utf-8")
+                json.dumps({"title": self.title or first[:60], "messages": messages}, ensure_ascii=False), encoding="utf-8")
 
     def list_chats(self):
         found = []
@@ -151,15 +169,17 @@ class App:
         return path
 
     def open_chat(self, chat_id):
-        messages = json.loads(self.chat_path(chat_id).read_text(encoding="utf-8"))["messages"]
+        chat = json.loads(self.chat_path(chat_id).read_text(encoding="utf-8"))
         self.new_chat()
-        self.chat_id, self.agent.messages = chat_id, messages
+        self.chat_id, self.agent.messages = chat_id, chat["messages"]
+        self.title = chat.get("title", "")
 
     def state(self):
         disabled = set(self.config.data["disabled_skills"])
         return {
             "config": self.config.public(),
-            "chat": {"id": self.chat_id, "messages": [
+            "instructions": self.instructions(),
+            "chat": {"id": self.chat_id, "title": self.title, "messages": [
                 {k: v for k, v in m.items() if k != "images"} for m in self.agent.messages]},
             "chats": self.list_chats(),
             "skills": [{"name": s["name"], "description": s["description"], "partial": s["partial"],
@@ -224,6 +244,13 @@ class App:
             self.stop()
         elif path == "/api/undo":
             return {"message": Backups(config.home / "backups").undo()}
+        elif path == "/api/chat/rename":
+            self.rename_chat(str(body["id"]), str(body["title"]))
+        elif path == "/api/instructions":
+            text = str(body.get("text", ""))
+            if len(text) > 20000:
+                raise ValueError("Keep the instructions under 20,000 characters")
+            (config.home / "instructions.md").write_text(text, encoding="utf-8")
         elif path == "/api/chat/steer":
             if not self.busy.locked():
                 raise ValueError("No reply is in progress")
