@@ -12,8 +12,8 @@ A local coding agent with eyes: it reads, edits and runs code with the model you
 - **Web, desktop and extensions.** Web search and page reading, mouse and keyboard control, MCP servers and helper agents for subtasks.
 - **Attachments.** Images, video (as frames), PDF, Word, Excel, PowerPoint and text files.
 - **Long conversations.** When the context fills up, old tool output is trimmed and older steps are replaced by a structured summary. The model can still search the whole conversation word for word.
-- **From your phone.** Turn on phone access, scan the code and watch the work live, send requests, answer permission prompts and see the screen. With Tailscale it works from anywhere at one fixed HTTPS address; otherwise on the same Wi-Fi.
-- **Your way.** Add your own Markdown instructions to every chat, rename chats, and see when each message was sent and how long the agent has worked. A queued message can be sent while the model is working.
+- **From your phone.** Turn on phone access, scan the code and watch the work live, send requests, see the same formatting, times and speed as on the PC, answer permission prompts and see the screen. With Tailscale it works from anywhere at one fixed HTTPS address; otherwise on the same Wi-Fi.
+- **Your way.** Add your own Markdown instructions to every chat, rename chats, and see when each message was sent and how long the agent has worked. Queued messages reach the model between two commands, or at once with Send now.
 - **You stay in control.** Writes, commands, web access, screenshots, mouse and keyboard and MCP tools are shown before they happen, unless you turn on *Free mode*. The agent cannot operate the Argos window itself.
 - **Skills.** `SKILL.md` skills, with one-click sync from Claude Code and Codex. The originals are only read.
 - **Vision.** Webcam or iPhone camera, local object detectors, OCR and a small image model. Models that cannot see receive a text report. The model can ask for a camera picture or a screenshot of any monitor (you are asked first, unless free mode is on). The camera view can go full screen.
@@ -80,7 +80,7 @@ They need no GPU and no models: the model server is simulated.
 - The camera, the detectors, the OCR, the image model and mouse and keyboard input are not covered by the tests.
 - Running a model downloaded from Hugging Face and unloading it have only been tested with a simulated server.
 - Only GGUF files can be run, and only what Argos loaded can be unloaded.
-- One reply at a time. Messages sent meanwhile are queued.
+- One reply at a time. Messages sent meanwhile are queued and handed to the model between commands.
 - Undo does not revert what a command changed outside the working folder, in background commands, or in folders too large to back up.
 - The Claude, OpenAI and Ollama connections are tested against a simulated server.
 - Outside the sandbox, Free mode lets the model reach anything your Windows user can, including stored settings.

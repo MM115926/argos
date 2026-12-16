@@ -4,7 +4,9 @@ const $ = (selector) => document.querySelector(selector);
 const code = location.hash.slice(1) || localStorage.getItem("argos-code") || "";
 if (code) localStorage.setItem("argos-code", code);
 
-let run = 0, after = 0, answer = null, live = {}, cards = {};
+let run = 0, after = 0, answer = null, answerText = "", live = {}, cards = {};
+// Time worked in the chat: finished answers, plus the one being made
+let worked = 0, startedAt = 0;
 
 async function api(path, body) {
   const response = await fetch(path, {
@@ -35,6 +37,24 @@ const toEnd = () => (log.scrollTop = log.scrollHeight);
 const note = (text, kind = "") => log.append(el("p", { class: "note " + kind, text }));
 const clock = (seconds) => new Date(seconds * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
+function duration(seconds) {
+  const s = Math.round(seconds), h = Math.floor(s / 3600);
+  const rest = `${String(Math.floor(s / 60) % 60).padStart(h ? 2 : 1, "0")}:${String(s % 60).padStart(2, "0")}`;
+  return h ? `${h}:${rest}` : rest;
+}
+
+function showWorked() {
+  const total = worked + (startedAt ? Math.max(Date.now() / 1000 - startedAt, 0) : 0);
+  $("#worked").textContent = total ? `⏱ ${duration(total)}` : "";
+}
+
+function stats({ input, output, tps, exact, took, time }) {
+  const about = exact ? "" : "≈ ";
+  note([input && `${input.toLocaleString("en")} read`, `${about}${output.toLocaleString("en")} written`,
+    tps && `${about}${tps.toFixed(1)} tok/s`, took && `took ${duration(took)}`, time && clock(time)]
+    .filter(Boolean).join("  ·  "));
+}
+
 function user(text, time) {
   log.append(el("div", { class: "user", text }, time && el("small", { text: clock(time) })));
 }
@@ -48,13 +68,31 @@ function card(name, args) {
   return { node, out, shots };
 }
 
+function assistant(text) {
+  const node = el("div", { class: "assistant" });
+  markdown(node, text);
+  log.append(node);
+  return node;
+}
+
+function result(entry, ok, text) {
+  entry.node.className = ok ? "ok" : "bad";
+  entry.out.textContent = text;
+}
+
 function show(event) {
-  if (event.type === "user") user(event.text, event.time);
-  else if (event.type === "text") {
-    if (!answer) log.append((answer = el("div", { class: "assistant" })));
-    answer.append(event.text);
+  if (event.type === "user") {
+    user(event.text, event.time);
+    startedAt = event.time;
+  } else if (event.type === "text") {
+    if (!answer) {
+      answer = assistant("");
+      answerText = "";
+    }
+    answerText += event.text;
+    markdown(answer, answerText);
   } else if (event.type === "message_end") {
-    if (answer) answer.textContent = event.content;
+    if (answer) event.content ? markdown(answer, event.content) : answer.remove();
     answer = null;
   } else if (event.type === "call") {
     const { index, name } = event.text;
@@ -66,8 +104,7 @@ function show(event) {
   } else if (event.type === "tool_result") {
     const entry = cards[event.id];
     if (!entry) return;
-    entry.node.className = event.ok ? "ok" : "bad";
-    entry.out.textContent = event.text;
+    result(entry, event.ok, event.text);
     for (const data of event.images || [])
       entry.shots.append(el("img", { src: "data:image/jpeg;base64," + data, alt: "Image from the agent" }));
     if ((event.images || []).length) entry.node.open = true;
@@ -81,7 +118,15 @@ function show(event) {
     for (const node of document.querySelectorAll(".permission"))
       if (node.dataset.id === event.id) node.remove();
   } else if (event.type === "steered") user(event.text, Date.now() / 1000);
-  else if (event.type === "notice") note(event.text);
+  else if (event.type === "speed") $("#speed").textContent = `${event.exact ? "" : "≈ "}${event.tps.toFixed(1)} tok/s`;
+  else if (event.type === "usage")
+    $("#meter").textContent = `${(event.used / 1000).toFixed(1)}k / ${(event.context / 1000).toFixed(0)}k`;
+  else if (event.type === "stats") {
+    stats(event);
+    worked += event.took || 0;
+    startedAt = 0;
+    showWorked();
+  } else if (event.type === "notice") note(event.text);
   else if (event.type === "error") note(event.text, "error");
 }
 
@@ -96,13 +141,22 @@ async function load() {
   answer = null;
   live = {};
   cards = {};
+  worked = 0;
   for (const message of chat.messages) {
     if (message.role === "user") user(message.text, message.time);
     else {
-      if (message.text) log.append(el("div", { class: "assistant", text: message.text }));
-      for (const tool of message.tools) card(tool.name, tool.args);
+      if (message.text) assistant(message.text);
+      for (const tool of message.tools) {
+        const entry = card(tool.name, tool.args);
+        if (tool.result !== undefined) result(entry, tool.ok, tool.result);
+      }
+      if (message.stats) {
+        stats(message.stats);
+        worked += message.stats.took || 0;
+      }
     }
   }
+  showWorked();
   $("#title").textContent = chat.title || "Argos";
   toEnd();
 }
@@ -124,6 +178,9 @@ async function follow() {
       const follows = atEnd();
       data.events.forEach(show);
       after = data.after;
+      showQueue(data.queue);
+      if (data.done) startedAt = 0;
+      showWorked();
       if (follows && data.events.length) toEnd();
       $("#state").textContent = data.done ? "Ready" : "Working…";
       $("#stop").hidden = data.done;
@@ -134,6 +191,19 @@ async function follow() {
     }
   }
 }
+
+let shownQueue = "";
+function showQueue(queue) {
+  const key = JSON.stringify(queue);
+  if (key === shownQueue) return; // redrawing would take the button from under a finger
+  shownQueue = key;
+  const act = (id, action) => () => api("/api/queue", { id, action }).catch(fail);
+  $("#queue").replaceChildren(...queue.map((message) => el("li", {}, el("small", { text: "Queued" }),
+    el("span", { text: message.text }),
+    el("button", { type: "button", text: "Send now", onclick: act(message.id, "now") }),
+    el("button", { type: "button", text: "✕", "aria-label": "Remove", onclick: act(message.id, "remove") }))));
+}
+setInterval(() => startedAt && showWorked(), 1000);
 
 async function screenshot() {
   $("#screen").hidden = false;

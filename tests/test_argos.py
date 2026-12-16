@@ -23,7 +23,7 @@ import requests
 from argos import agent as agent_module
 from argos.agent import Agent, fit
 from argos.config import Config, seal, unseal
-from argos.eyes import Worker
+from argos.eyes import Eyes, Worker
 from argos.server import App, create_server
 from argos.tools import ToolError, Toolbox
 
@@ -1110,6 +1110,58 @@ class Extras(Base):
         with self.assertRaisesRegex(ToolError, "shortened history"):
             self.box.run("write_file", {"path": "b.js", "content": "start\n" + shown})
         self.assertFalse((self.work / "b.js").exists())
+
+    def test_a_single_picture_loads_no_detector(self):
+        class Camera:
+            def __init__(self, *args):
+                pass
+
+            def isOpened(self):
+                return True
+
+            def read(self):
+                return True, "picture"
+
+            def release(self):
+                pass
+
+        eyes = Eyes("no_such_detector_module")
+        with mock.patch.dict(sys.modules, {"cv2": mock.Mock(VideoCapture=Camera, CAP_DSHOW=0)}):
+            eyes.start("0", detect=False)
+            deadline = time.monotonic() + 10
+            while eyes.frame() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual((eyes.frame(), eyes.error, eyes.loaded()), ("picture", "", []))
+            eyes.stop()
+
+    def test_messages_from_the_phone_queue_up(self):
+        app = App(self.config)
+        app.busy.acquire()
+        app.enqueue("first")
+        app.enqueue("second")
+        self.assertEqual([m["text"] for m in app.queue], ["first", "second"])
+        app.queued(app.queue[1]["id"], True)
+        self.assertEqual([s[1] for s in app.agent.steering], ["second"])
+        app.queued(app.queue[0]["id"], False)
+        self.assertEqual(app.queue, [])
+        with self.assertRaises(ValueError):
+            app.queued("phone-0", False)
+        app.enqueue("later")
+        app.busy.release()
+        with mock.patch.object(app, "start") as start:
+            app.next_queued()
+        start.assert_called_once_with({"text": "later"})
+        self.assertEqual(app.queue, [])
+
+    def test_queued_messages_go_in_between_commands(self):
+        app = App(self.config)
+        app.waiting["pc"] = ("from the PC", [])
+        app.busy.acquire()
+        app.enqueue("from the phone")
+        app.agent.gap()
+        self.assertEqual([s[1] for s in app.agent.steering], ["from the PC", "from the phone"])
+        self.assertEqual((app.waiting, app.queue), ({}, []))
+        app.busy.release()
 
     def test_attached_document_reaches_the_model(self):
         app = App(self.config)

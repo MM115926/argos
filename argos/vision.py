@@ -126,9 +126,9 @@ class Vision:
     def phone_url(self):
         return (self._peek("status") or {}).get("phone_url", "")
 
-    def start(self, source):
+    def start(self, source, detect=True):
         self.source = str(source)
-        self._eyes("start", self.source)
+        self._eyes("start", self.source, detect)
 
     def stop(self):
         """Turns the camera off and, unless something else is using it, ends the process."""
@@ -185,7 +185,7 @@ class Vision:
         started = not self.running
         try:
             if started:
-                self.start(self.source or "0")
+                self.start(self.source or "0", detect=not sees)
                 self._wait_frame(cancel or threading.Event())
             frame = self.frame
             sequence = [frame]

@@ -257,6 +257,7 @@ class Agent:
         self.always = set()
         self.cancel = threading.Event()
         self.steering = deque()
+        self.gap = lambda: None  # called between commands, to take in what is queued
 
     def toolbox(self, context):
         data = self.config.data
@@ -466,6 +467,7 @@ class Agent:
             if self.cancel.is_set():
                 emit({"type": "notice", "text": "Stopped"})
                 return
+            self.gap()  # every call has its result: a user message may follow
         emit({"type": "notice", "text": f"Paused after {limit_steps} steps. Type \"continue\" to go on"})
 
     def _summarize(self, profile, history, omitted, emit):

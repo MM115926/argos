@@ -23,6 +23,7 @@ PORT = 8444  # 8443 belongs to the phone camera
 WEB = Path(__file__).parent / "web"
 STATIC = {"/": ("phone.html", "text/html; charset=utf-8"),
           "/phone.js": ("phone.js", "text/javascript; charset=utf-8"),
+          "/markdown.js": ("markdown.js", "text/javascript; charset=utf-8"),
           "/phone.css": ("phone.css", "text/css; charset=utf-8"),
           "/manifest.webmanifest": ("phone.webmanifest", "application/manifest+json"),
           "/favicon.ico": ("icon.ico", "image/x-icon")}
@@ -112,16 +113,22 @@ class Feed:
                 yield {"type": "ping"}
 
 
-def history(messages, limit=60):
+def history(messages, limit=80):
     """The end of the chat, light enough for a phone."""
-    shown = []
+    shown, asked = [], {}
     for m in messages[-limit:]:
         if m["role"] == "user" and not m.get("auto"):
             shown.append({"role": "user", "text": m["content"][:4000], "time": m.get("time")})
         elif m["role"] == "assistant":
-            tools = [{"name": c["name"], "args": {k: str(v)[:200] for k, v in c["args"].items()}}
-                     for c in m.get("tool_calls") or []]
-            shown.append({"role": "assistant", "text": (m.get("content") or "")[:8000], "tools": tools})
+            tools = []
+            for call in m.get("tool_calls") or []:
+                tool = {"name": call["name"], "args": {k: str(v)[:2000] for k, v in call["args"].items()}}
+                asked[call["id"]] = tool
+                tools.append(tool)
+            shown.append({"role": "assistant", "text": (m.get("content") or "")[:8000], "tools": tools,
+                          "stats": m.get("stats")})
+        elif m["role"] == "tool" and m.get("id") in asked:
+            asked[m["id"]].update(result=(m.get("content") or "")[:2000], ok=m.get("ok", True))
     return shown
 
 
@@ -286,7 +293,8 @@ def _handler(remote):
                                             "run": app.feed.run})
                 if url.path == "/api/events":
                     run, events, after, done = app.feed.read(number("run"), number("after"), wait=20)
-                    return self.reply(200, {"run": run, "events": events, "after": after, "done": done})
+                    return self.reply(200, {"run": run, "events": events, "after": after, "done": done,
+                                            "queue": list(app.queue)})
                 if url.path == "/api/screen":
                     found = screen.monitors()
                     monitor = number("monitor")
@@ -313,12 +321,11 @@ def _handler(remote):
                     if not text:
                         raise ValueError("Write something first")
                     log.info("Message from the phone")
-                    if app.busy.locked():
-                        app.action("/api/chat/steer", {"id": f"phone-{time.time_ns()}", "text": text})
-                    else:
-                        app.start({"text": text})
+                    app.enqueue(text)
                 elif self.path == "/api/stop":
                     app.stop()
+                elif self.path == "/api/queue":
+                    app.queued(str(body.get("id", "")), body.get("action") == "now")
                 elif self.path == "/api/permission":
                     decision = "allow" if body.get("decision") == "allow" else "deny"
                     app.action("/api/permission", {"id": str(body.get("id", "")), "decision": decision})

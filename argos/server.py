@@ -23,7 +23,8 @@ from .tools import Backups, kill_tree
 log = logging.getLogger("argos")
 WEB = Path(__file__).resolve().parent / "web"
 STATIC = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
-          "/style.css": ("style.css", "text/css"), "/core.js": ("core.js", "text/javascript")}
+          "/style.css": ("style.css", "text/css"), "/core.js": ("core.js", "text/javascript"),
+          "/markdown.js": ("markdown.js", "text/javascript")}
 MAX_BODY = 200 * 1024 * 1024
 VIDEOS = (".mp4", ".mov", ".webm", ".avi", ".mkv")
 CSP = "default-src 'self'; img-src 'self' data: blob:; frame-ancestors 'none'"
@@ -48,6 +49,8 @@ class App:
         self.windows, self.had_window, self.window_gone = 0, False, 0.0
         self.presence_lock = threading.Lock()
         self.feed = Feed()
+        self.queue = []  # messages from the phone not yet given to the model
+        self.waiting = {}  # the same for this computer's window, which keeps its own list
         self.remote = Remote(self)
         self.new_chat()
 
@@ -95,6 +98,7 @@ class App:
         self.chat_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
         self.title = ""
         self.agent = Agent(self.config, self.skills, self.vision, self.llama, self.mcp, self.processes)
+        self.agent.gap = self.take_queued
 
     def loaded(self):
         """What Argos can take out of memory."""
@@ -264,7 +268,14 @@ class App:
                 raise ValueError("No reply is in progress")
             text, images = self.attach(str(body.get("text", "")).strip(), body.get("images") or [],
                                        lambda event: None, body.get("files") or [])
-            self.agent.steering.append((str(body.get("id", ""))[:40], text, images))
+            number = str(body.get("id", ""))[:40]
+            self.waiting.pop(number, None)
+            if body.get("wait"):
+                self.waiting[number] = (text, images)
+            else:
+                self.agent.steering.append((number, text, images))
+        elif path == "/api/chat/unsteer":
+            self.waiting.pop(str(body.get("id", ""))[:40], None)
         elif path in ("/api/chat/new", "/api/chat/open", "/api/chat/delete"):
             if self.busy.locked():
                 raise ValueError("Wait for the reply to finish or stop it")
@@ -363,6 +374,8 @@ class App:
         return self.vision
 
     def stop(self):
+        self.queue.clear()
+        self.waiting.clear()
         self.agent.cancel.set()
         for waiting in list(self.pending.values()):
             waiting[0].set()
@@ -375,7 +388,8 @@ class App:
         agent = self.agent
         agent.cancel.clear()
         run, events = self.feed.begin(len(agent.messages)), self.feed
-        events.put({"type": "user", "text": str(body.get("text", "")).strip()[:4000], "time": time.time()})
+        events.put({"type": "user", "run": run, "text": str(body.get("text", "")).strip()[:4000],
+                    "time": time.time()})
 
         def ask(call_id, tool, preview):
             waiting = [threading.Event(), "deny"]
@@ -402,11 +416,52 @@ class App:
                 try:
                     self.save_chat()
                 finally:
+                    # Sent "now" but the task ended before reading it: it waits its turn again
+                    late = [{"id": n, "text": t} for n, t, _ in agent.steering if n.startswith("phone-")]
+                    agent.steering.clear()
+                    self.waiting.clear()  # the window still has them and sends them next
+                    self.queue[:0] = late
                     self.busy.release()
                     events.put(None)
+                    self.next_queued()
 
         threading.Thread(target=work, daemon=True).start()
         return run
+
+    def take_queued(self):
+        """Between two commands of a task: everything queued goes in, without cutting anything."""
+        for number in list(self.waiting):
+            text, images = self.waiting.pop(number)
+            self.agent.steering.append((number, text, images))
+        while self.queue:
+            message = self.queue.pop(0)
+            self.agent.steering.append((message["id"], message["text"], []))
+
+    def enqueue(self, text):
+        """A message from the phone: now if nothing is running, else after it."""
+        self.queue.append({"id": f"phone-{uuid.uuid4().hex}", "text": text})
+        self.next_queued()
+
+    def next_queued(self):
+        if not self.queue or self.busy.locked():
+            return
+        try:
+            self.start({"text": self.queue[0]["text"]})
+        except ValueError:
+            return  # someone else started first: it stays queued
+        self.queue.pop(0)
+
+    def queued(self, number, now):
+        """Take a queued message out: to give it to the running task at once, or to drop it."""
+        message = next((m for m in self.queue if m["id"] == number), None)
+        if not message:
+            raise ValueError("That message is no longer queued")
+        self.queue.remove(message)
+        if now and self.busy.locked():
+            self.agent.steering.append((message["id"], message["text"], []))
+        elif now:
+            self.queue.insert(0, message)
+            self.next_queued()
 
     def chat(self, body, send):
         """Start a run and forward its events with send()."""
@@ -549,7 +604,7 @@ def make_handler(app):
                 return self.reply(200, app.state())
             if url.path == "/api/activity":
                 return self.reply(200, {"loaded": app.loaded(), "download": app.hub.status(),
-                                        "busy": app.busy.locked()})
+                                        "busy": app.busy.locked(), "run": app.feed.run})
             if url.path == "/api/vision/status" and app.vision:
                 return self.reply(200, app.vision.status())
             if url.path == "/api/vision/qr" and app.vision:

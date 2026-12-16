@@ -63,12 +63,13 @@ class Eyes:
     def running(self):
         return bool(self.thread and self.thread.is_alive())
 
-    def start(self, source):
+    def start(self, source, detect=True):
+        """detect=False: pictures only, for a model that sees them itself; nothing loads torch."""
         with self.state:
             self._stop()
             self.source, self.error, self.phone_url = source, "", ""
             self.stopping = threading.Event()
-            self.thread = threading.Thread(target=self._loop, args=(source, self.stopping), daemon=True)
+            self.thread = threading.Thread(target=self._loop, args=(source, self.stopping, detect), daemon=True)
             self.thread.start()
 
     def stop(self):
@@ -82,10 +83,11 @@ class Eyes:
         self.thread, self.image, self.picture, self.detections = None, None, None, []
 
     def _open(self, source):
-        module = self._module()
         if source != "iphone":
             if source.isdigit():
-                capture = module.cv2.VideoCapture(int(source), module.cv2.CAP_DSHOW)
+                import cv2
+
+                capture = cv2.VideoCapture(int(source), cv2.CAP_DSHOW)
                 if not capture.isOpened():
                     raise RuntimeError(f"Cannot open camera {source}")
 
@@ -94,8 +96,10 @@ class Eyes:
                     return frame if ok else None
 
                 return read, capture.release
-            return module.open_source(source), lambda: None
+            return self._module().open_source(source), lambda: None
         if self.phone is None:
+            if str(ROOT) not in sys.path:
+                sys.path.insert(0, str(ROOT))
             from phone_camera import PhoneCamera
 
             self.phone = PhoneCamera()
@@ -103,10 +107,10 @@ class Eyes:
         self.phone.frame = None
         return self.phone.read, lambda: None
 
-    def _loop(self, source, stopping):
+    def _loop(self, source, stopping, detect):
         release = lambda: None
         try:
-            module = self._module()
+            module = self._module() if detect else None
             read, release = self._open(source)
             last = 0.0
             while not stopping.is_set():
@@ -116,6 +120,9 @@ class Eyes:
                         continue  # waiting for the phone to connect
                     raise RuntimeError("The source stopped sending images")
                 self.image = frame
+                if not detect:
+                    stopping.wait(1 / 20)
+                    continue
                 if time.monotonic() - last >= DETECT_EVERY:
                     self.detections = self.detect(frame)
                     last = time.monotonic()

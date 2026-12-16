@@ -16,7 +16,9 @@
     <button type="button" id="show-screen">Screen</button>
     <button type="button" id="stop" hidden>Stop</button>
   </header>
+  <div id="bar"><span id="worked"></span><span id="speed">– tok/s</span><span id="meter"></span></div>
   <main id="log"></main>
+  <ul id="queue" aria-label="Queued messages"></ul>
   <section id="screen" hidden>
     <div><select id="monitor" aria-label="Monitor"><option value="0">All monitors</option></select>
       <button type="button" id="again">Refresh</button><button type="button" id="close-screen">Close</button></div>
@@ -26,6 +28,7 @@
     <textarea id="input" rows="1" placeholder="Ask Argos…" aria-label="Message"></textarea>
     <button type="submit">Send</button>
   </form>
+  <script src="/markdown.js"></script>
   <script src="/phone.js"></script>
 </body>
 </html>

@@ -73,67 +73,6 @@ const safe = (fn) => async (...args) => {
   try { await fn(...args); } catch (error) { toast(error.message, true); $("#log-alert").hidden = false; }
 };
 
-// -- markdown ----------------------------------------------------------------
-// Built from nodes: model text is never parsed as HTML
-function inline(parent, text) {
-  for (const part of text.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*)/)) {
-    if (part.startsWith("`") && part.endsWith("`") && part.length > 2) parent.append(el("code", { text: part.slice(1, -1) }));
-    else if (part.startsWith("**") && part.endsWith("**") && part.length > 4) parent.append(el("strong", { text: part.slice(2, -2) }));
-    else parent.append(part);
-  }
-  return parent;
-}
-
-function codeBlock(language, code) {
-  const copy = el("button", { class: "link", type: "button" }, icon("copy"), "Copy");
-  copy.onclick = safe(async () => {
-    await navigator.clipboard.writeText(code);
-    copy.lastChild.textContent = "Copied";
-    setTimeout(() => (copy.lastChild.textContent = "Copy"), 1500);
-  });
-  return el("div", { class: "code" }, el("header", {}, el("span", { text: language || "text" }), copy), el("pre", { text: code }));
-}
-
-function prose(node, text) {
-  let list = null, paragraph = [];
-  const flush = () => {
-    if (paragraph.length) node.append(inline(el("p"), paragraph.join("\n")));
-    paragraph = [];
-    list = null;
-  };
-  for (const line of text.split("\n")) {
-    const item = line.match(/^\s*(?:([-*])|\d+[.)])\s+(.*)$/);
-    const heading = line.match(/^#{1,4}\s+(.*)$/);
-    const quote = line.match(/^>\s?(.*)$/);
-    if (item) {
-      const tag = item[1] ? "UL" : "OL";
-      if (!list || list.tagName !== tag) {
-        flush();
-        list = node.appendChild(el(tag.toLowerCase()));
-      }
-      list.append(inline(el("li"), item[2]));
-    } else if (heading || quote) {
-      flush();
-      node.append(inline(el(heading ? "h3" : "blockquote"), (heading || quote)[1]));
-    } else if (!line.trim()) flush();
-    else {
-      list = null;
-      paragraph.push(line);
-    }
-  }
-  flush();
-}
-
-function markdown(node, text) {
-  node.textContent = "";
-  const parts = text.split(/^\s*```([^\n]*)\n?/m);
-  // [text, language, code, "", text, …]: every block opens and closes with ```
-  for (let i = 0; i < parts.length; i += 4) {
-    prose(node, parts[i]);
-    if (i + 2 < parts.length) node.append(codeBlock(parts[i + 1].trim(), parts[i + 2].replace(/\n$/, "")));
-  }
-}
-
 // -- conversation ------------------------------------------------------------
 const log = $("#log");
 const scroller = $("#scroll");
@@ -311,7 +250,8 @@ function renderChat(messages) {
   toBottom();
 }
 
-let used = 0, seenRun = 0;
+// shownRun: the last run whose messages are on screen; only drawing them may move it
+let used = 0, shownRun = 0;
 // Chats saved before each result recorded whether it worked
 const failed = (text) => text.startsWith("Error:") || /\n\[(exit code (?!0\])|still running|cancelled by)/.test(text);
 
@@ -488,8 +428,8 @@ function renderSide() {
 
 async function refresh(chat = false) {
   state = await api("/api/state");
-  seenRun = state.run.id;
   if (chat) {
+    shownRun = state.run.id;
     renderChat(state.chat.messages);
     $("#meter").hidden = true;
     $("#speed").textContent = "– tok/s";
@@ -512,7 +452,7 @@ function busy(value) {
 }
 
 /** A run started somewhere else (the phone): show what there was before it and follow it. */
-async function watch() {
+async function followRun() {
   if (streaming) return;
   busy(true);
   try {
@@ -533,7 +473,7 @@ async function send(text, attached, documents) {
   if (!watching) add(userMessage(text + (names.length ? `\n[${names.join(", ")}]` : ""), Date.now() / 1000));
   startedAt = Date.now();
   toBottom();
-  let mini = null;
+  let mini = null, followed = 0;
   const waiting = add(el("div", { class: "typing", title: "Thinking" }, el("canvas", { class: "core-mini" })));
   mini = Core.add(waiting.firstChild, 90);
   let answer = null, answerText = "", thinking = null, frame = 0;
@@ -561,7 +501,12 @@ async function send(text, attached, documents) {
       headers: { "X-Argos-Token": token },
       body: watching ? undefined : JSON.stringify({ text, images: attached, files: documents }),
     });
-    if (!response.ok) throw new Error((await response.json()).error);
+    if (!response.ok) {
+      const { error } = await response.json();
+      // The phone got there first: keep the message and send it when its task ends
+      if (/already in progress/.test(error)) queued.unshift([text, attached, documents]);
+      throw new Error(error);
+    }
     const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
     let buffer = "";
     for (;;) {
@@ -614,6 +559,7 @@ async function send(text, attached, documents) {
           for (const node of document.querySelectorAll(".permission"))
             if (node.dataset.id === event.id) node.remove();
         } else if (event.type === "user") {
+          followed = event.run;
           if (watching) add(userMessage(event.text, event.time));
         }
         else if (event.type === "steered") {
@@ -655,6 +601,7 @@ async function send(text, attached, documents) {
     Core.remove(mini);
     busy(false);
     document.querySelectorAll(".permission").forEach((n) => n.remove());
+    if (followed) shownRun = followed;
     await refresh().catch((e) => toast(e.message, true));
     if (queued.length && !streaming) {
       const next = queued.shift();
@@ -674,11 +621,12 @@ function renderQueue() {
     el("button", { type: "button", class: "icon-button", title: "Remove from the queue", onclick: () => {
       queued.splice(i, 1);
       renderQueue();
+      if (message.id) api("/api/chat/unsteer", { id: message.id }).catch(() => {});
     } }, icon("x")))));
 }
 async function sendNow(message) {
   message.sending = true;
-  message.id = crypto.randomUUID();
+  message.id ||= crypto.randomUUID();
   renderQueue();
   const [text, images, files] = message;
   try {
@@ -709,6 +657,11 @@ $("#composer").addEventListener("submit", (event) => {
   if (!streaming) return send(...message);
   queued.push(message);
   renderQueue();
+  // The model takes it between two commands; if there are none left, it is sent after the task
+  const [words, pictures, attached] = message;
+  message.id = crypto.randomUUID();
+  api("/api/chat/steer", { id: message.id, text: words, images: pictures, files: attached, wait: true })
+    .catch(() => {});
 });
 input.addEventListener("keydown", (event) => {
   const sends = state?.app.enter_sends ? !event.shiftKey : event.ctrlKey;
@@ -1154,14 +1107,27 @@ const setPhone = (renew) => safe(async () => {
 });
 $("#phone").onchange = setPhone(false);
 $("#phone-renew").onclick = setPhone(true);
-// With phone access on, a task may start without this window asking for it
-setInterval(async () => {
-  if (streaming || !state?.phone.running) return;
+// The phone (or another window) may run a task this one did not ask for
+let syncing = false;
+async function sync() {
+  if (streaming || syncing || !state) return;
+  syncing = true;
   try {
-    if ((await api("/api/activity")).busy) await watch();
-    else if (seenRun !== (await api("/api/state")).run.id) await refresh(true);
-  } catch { /* the next tick tries again */ }
-}, 3000);
+    const { busy: working, run } = await api("/api/activity");
+    if (working && !streaming) followRun(); // not awaited: it lasts as long as the task
+    else if (run !== shownRun && !streaming) {
+      await refresh();
+      renderChat(state.chat.messages);
+      shownRun = run;
+    }
+  } catch { /* the next tick tries again */ } finally {
+    syncing = false;
+  }
+}
+setInterval(sync, 2000);
+// Browsers slow the timers of a hidden window: catch up as soon as it is looked at
+document.addEventListener("visibilitychange", () => !document.hidden && sync());
+window.addEventListener("focus", sync);
 $("#chat-title").ondblclick = (e) => renameChat(state.chat.id, e.currentTarget.textContent, e.currentTarget);
 $("#instructions-save").onclick = safe(async () => {
   await api("/api/instructions", { text: $("#instructions").value });
