@@ -463,8 +463,14 @@ def context_size(profile):
         return max(min(most, 32768), min(profile["context"], most))
 
     def llama_server():
-        query = f"?model={quote(name)}&autoload=false" if name else ""
-        return get(root + "/props" + query)["default_generation_settings"]["n_ctx"]
+        queries = [f"?model={quote(name)}&autoload=false"] if name else []
+        # Some servers do not know their own model names here and only answer the plain question
+        for query in [*queries, "?autoload=false"]:
+            try:
+                return get(root + "/props" + query)["default_generation_settings"]["n_ctx"]
+            except (requests.RequestException, ValueError, KeyError, TypeError):
+                if query == "?autoload=false":
+                    raise
 
     def lm_studio():
         loaded = [m for m in get(root + "/api/v0/models")["data"] if m.get("loaded_context_length")]

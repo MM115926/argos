@@ -229,7 +229,7 @@ class Agent:
         if found:
             self.config.set_context(profile["name"], found)
             profile = self.config.profile()
-        context = profile["context"]
+        context = configured = profile["context"]
         box = self.toolbox(context)
         if not box.workspace.is_dir():
             raise ToolError(f"The working folder does not exist: {box.workspace}")
@@ -275,6 +275,12 @@ class Agent:
         limit_steps, taken = int(self.config.data["app"]["step_limit"]), 0
         while not limit_steps or taken < limit_steps:
             taken += 1
+            # A task can last hours: a context changed in Settings applies to its next step
+            latest = self.config.profile(profile["name"])
+            if latest["name"] == profile["name"] and latest["context"] != configured and not profile.get("local"):
+                configured = context = latest["context"]
+                profile = {**profile, "context": context}
+                max_tokens = max(1024, min(16000, context // 4))
             for attempt in range(4):
                 budget = int((context - max_tokens - 512) / self.ratio) - overhead
                 history, dropped = fit(self.messages, max(budget, 500))

@@ -899,6 +899,36 @@ class Extras(Base):
         agent.run("again", [], events.append, lambda *a: "allow")
         self.assertIn("Paused after 2 steps", json.dumps(events))
 
+    def test_context_of_a_server_that_does_not_know_its_model_names(self):
+        def request(method, url, **kwargs):
+            if "/props" not in url or "model=" in url:
+                raise requests.HTTPError("model not found")
+            answer = {"default_generation_settings": {"n_ctx": 32768}}
+            return mock.Mock(json=lambda: answer, raise_for_status=lambda: None)
+
+        profile = {"type": "openai", "url": "http://localhost:8088/v1", "model": "qwen4-35b", "context": 16384}
+        with mock.patch("requests.request", side_effect=request):
+            self.assertEqual(providers.context_size(profile), 32768)
+
+    def test_a_context_changed_during_a_task_applies_to_the_next_step(self):
+        fake = FakeModel()
+        self.addCleanup(fake.close)
+        self.config.save_profile({"name": "fake", "type": "openai", "url": fake.url, "context": 16384,
+                                  "tools": "native"})
+        self.config.data["active"] = "fake"
+        fake.openai(calls=[("list_dir", {})])
+        fake.openai("Done")
+        shown = []
+
+        def emit(event):
+            if event["type"] == "usage":
+                shown.append(event["context"])
+            elif event["type"] == "tool_result":
+                self.config.set_context("fake", 32768)
+
+        Agent(self.config, self.skills).run("look", [], emit, lambda *a: "allow")
+        self.assertEqual(shown, [16384, 32768])
+
     def test_attached_document_reaches_the_model(self):
         app = App(self.config)
         data = base64.b64encode(b"the password is banana").decode()
