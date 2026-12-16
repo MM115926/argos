@@ -5,7 +5,7 @@ import re
 import shutil
 from pathlib import Path
 
-MARK = ".panoptes-sync.json"
+MARK = ".argos-sync.json"
 IGNORE = ("node_modules", ".git", "__pycache__", ".venv", MARK)
 MAX_FILE = 5 * 1024 * 1024
 NEEDS_OTHER_AGENT = re.compile(r"mcp__|\bsubagents?\b|\bAgent tool\b|\bWorkflow tool\b|\bTodoWrite\b|^allowed-tools:", re.M)

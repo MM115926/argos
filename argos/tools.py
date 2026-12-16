@@ -9,6 +9,8 @@ import time
 import uuid
 from pathlib import Path
 
+from . import screen
+
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "target", "dist", "build", ".godot"}
 
 
@@ -37,8 +39,11 @@ SPECS = [
           glob=_S, ignore_case=_B),
     _spec("run_command", "Run a Windows PowerShell command in the working folder.", ["command"],
           command=_S, timeout=_I),
-    _spec("look", "Look through the camera and return detected objects, read text and a description.", [],
-          question=_S),
+    _spec("look", "Take a picture with the camera (turning it on if needed) to see what is in front of it.",
+          [], question=_S),
+    _spec("screen", "Take a screenshot. monitor is a monitor number; omit it or use 0 for all monitors at "
+          "once. The result lists the monitors, so you can then pick one to see it in detail.", [],
+          monitor=_I, question=_S),
     _spec("skill", "Load a skill's instructions before doing a task it covers.", ["name"], name=_S),
 ]
 
@@ -104,7 +109,7 @@ class Backups:
 
 
 class Toolbox:
-    def __init__(self, workspace, home, skills, vision=None, limit=12000, cancel=None, disabled=()):
+    def __init__(self, workspace, home, skills, vision=None, limit=12000, cancel=None, disabled=(), sees=False):
         self.workspace = Path(workspace).resolve()
         self.home = Path(home).resolve()
         self.skills = skills
@@ -112,6 +117,7 @@ class Toolbox:
         self.limit = limit
         self.cancel = cancel
         self.disabled = set(disabled)
+        self.sees = sees
         self.backups = Backups(self.home / "backups")
 
     def resolve(self, path):
@@ -121,13 +127,16 @@ class Toolbox:
         path = path.resolve()
         # Not even in free mode: keys and permission settings live there
         if path.is_relative_to(self.home) and not path.is_relative_to(self.skills.folder.resolve()):
-            raise ToolError("The Panoptes settings folder is protected")
+            raise ToolError("The Argos settings folder is protected")
         return path
 
     def needs_permission(self, name, args):
-        """Writing and running always; reading only outside the working folder."""
-        if name in ASK:
+        """Writing, running and screenshots always; the camera only if it is off; reading only outside
+        the working folder."""
+        if name in ASK or name == "screen":
             return True
+        if name == "look":
+            return bool(self.vision) and not self.vision.running
         if name in ("read_file", "list_dir", "glob", "grep"):
             path = self.resolve(args.get("path"))
             inside = (self.workspace, self.skills.folder.resolve())
@@ -139,6 +148,12 @@ class Toolbox:
         """What the user sees before accepting."""
         if name == "run_command":
             return str(args.get("command", ""))
+        if name == "look":
+            return "The camera is off: it will be turned on, take one picture and be turned off."
+        if name == "screen":
+            number = args.get("monitor") or 0
+            target = f"monitor {number}" if number else "all monitors"
+            return f"Screenshot of {target}. Everything visible there is sent to the model."
         path = self.resolve(args.get("path"))
         if name in ("write_file", "edit_file"):
             old = read_text(path)[0] if path.is_file() else ""
@@ -309,7 +324,24 @@ class Toolbox:
     def _look(self, args):
         if not self.vision:
             raise ToolError("Vision is not available")
-        return self.vision.look(str(args.get("question") or ""))
+        return self.vision.look(str(args.get("question") or ""), self.sees, self.cancel)
+
+    def _screen(self, args):
+        if not self.sees and not self.vision:
+            raise ToolError("The model cannot see and local vision is disabled")
+        found = screen.monitors()
+        number = int(args.get("monitor") or 0)
+        if not 0 <= number <= len(found):
+            raise ToolError(f"There is no monitor {number}. Monitors:\n{screen.describe(found)}")
+        image = screen.grab(number, found)
+        shown = f"monitor {number}" if number else "all monitors"
+        text = f"Screenshot of {shown}. Monitors:\n{screen.describe(found)}"
+        if not self.sees:
+            import numpy
+
+            frame = numpy.asarray(image)[:, :, ::-1].copy()  # the local models expect BGR
+            text += "\n" + self.vision.analyze(frame, str(args.get("question") or ""), objects=False)
+        return text, [screen.encode(image)]
 
     def _skill(self, args):
         skill = self.skills.get(str(args["name"]).lstrip("/"))
@@ -317,6 +349,6 @@ class Toolbox:
             raise ToolError(f"There is no enabled skill called {args['name']}")
         folder = Path(skill["path"])
         extra = [p.relative_to(folder).as_posix() for p in folder.rglob("*")
-                 if p.is_file() and p.name not in ("SKILL.md", ".panoptes-sync.json")]
+                 if p.is_file() and p.name not in ("SKILL.md", ".argos-sync.json")]
         files = f"\nSkill files (read them with read_file): {', '.join(extra[:60])}" if extra else ""
         return f"Skill folder: {folder}{files}\n\n{skill['body']}"

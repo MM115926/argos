@@ -402,7 +402,7 @@ def inspect(profile):
         return response.json()
 
     try:
-        context = None
+        context, vision = None, False
         if profile["type"] == "ollama":
             models = [m["name"] for m in get(root + "/api/tags")["models"]]
         elif profile["type"] == "anthropic":
@@ -410,9 +410,11 @@ def inspect(profile):
         else:
             models = [m["id"] for m in get(_v1(base) + "/models")["data"]]
             try:
-                context = get(root + "/props")["default_generation_settings"]["n_ctx"]
-            except (requests.RequestException, ValueError, KeyError, TypeError):
+                props = get(root + "/props")
+                vision = bool(props.get("modalities", {}).get("vision"))
+                context = props["default_generation_settings"]["n_ctx"]
+            except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError):
                 pass  # only llama-server has /props
     except (requests.RequestException, ValueError, KeyError, TypeError) as error:
         raise ProviderError(f"No response: {error}") from None
-    return {"models": models, "context": context}
+    return {"models": models, "context": context, "vision": vision}

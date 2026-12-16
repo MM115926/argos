@@ -1,5 +1,5 @@
 "use strict";
-// The Panoptes core: a particle swarm that morphs between 3D shapes. Plain 2D canvas, no GPU shaders.
+// The Argos core: a particle swarm that morphs between 3D shapes. Plain 2D canvas, no GPU shaders.
 const Core = (() => {
   const TAU = Math.PI * 2;
   const COLORS = ["255,184,76", "255,92,138", "164,108,255", "72,214,255"];

@@ -9,8 +9,8 @@ from pathlib import Path
 from .config import ROOT
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
-NAME = "Panoptes"
-LAUNCHER = ROOT / "panoptes.pyw"
+NAME = "Argos"
+LAUNCHER = ROOT / "argos.pyw"
 ICON = Path(__file__).resolve().parent / "web" / "icon.ico"
 
 
@@ -49,15 +49,15 @@ def set_autostart(on, key=RUN_KEY):
 
 
 def create_shortcut(folder=None):
-    """Creates Panoptes.lnk on the desktop (or in folder) and returns its path."""
-    script = ("$d = $env:PANOPTES_FOLDER; if (-not $d) { $d = [Environment]::GetFolderPath('Desktop') };"
-              "$p = Join-Path $d 'Panoptes.lnk';"
+    """Creates Argos.lnk on the desktop (or in folder) and returns its path."""
+    script = ("$d = $env:ARGOS_FOLDER; if (-not $d) { $d = [Environment]::GetFolderPath('Desktop') };"
+              "$p = Join-Path $d 'Argos.lnk';"
               "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($p);"
-              "$s.TargetPath = $env:PANOPTES_PY; $s.Arguments = '\"' + $env:PANOPTES_LAUNCHER + '\"';"
-              "$s.WorkingDirectory = $env:PANOPTES_ROOT; $s.IconLocation = $env:PANOPTES_ICON; $s.Save();"
+              "$s.TargetPath = $env:ARGOS_PY; $s.Arguments = '\"' + $env:ARGOS_LAUNCHER + '\"';"
+              "$s.WorkingDirectory = $env:ARGOS_ROOT; $s.IconLocation = $env:ARGOS_ICON; $s.Save();"
               "[Console]::OutputEncoding = [Text.Encoding]::UTF8; $p")
-    env = {**os.environ, "PANOPTES_FOLDER": str(folder or ""), "PANOPTES_PY": pythonw(),
-           "PANOPTES_LAUNCHER": str(LAUNCHER), "PANOPTES_ROOT": str(ROOT), "PANOPTES_ICON": str(ICON)}
+    env = {**os.environ, "ARGOS_FOLDER": str(folder or ""), "ARGOS_PY": pythonw(),
+           "ARGOS_LAUNCHER": str(LAUNCHER), "ARGOS_ROOT": str(ROOT), "ARGOS_ICON": str(ICON)}
     done = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], env=env,
                           capture_output=True, timeout=60, stdin=subprocess.DEVNULL,
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -68,10 +68,10 @@ def create_shortcut(folder=None):
 
 
 def open_log_terminal(path):
-    script = ("$host.UI.RawUI.WindowTitle = 'Panoptes log'; [Console]::OutputEncoding = [Text.Encoding]::UTF8;"
-              "Get-Content -LiteralPath $env:PANOPTES_LOG -Tail 200 -Wait -Encoding utf8")
+    script = ("$host.UI.RawUI.WindowTitle = 'Argos log'; [Console]::OutputEncoding = [Text.Encoding]::UTF8;"
+              "Get-Content -LiteralPath $env:ARGOS_LOG -Tail 200 -Wait -Encoding utf8")
     subprocess.Popen(["powershell", "-NoProfile", "-NoExit", "-Command", script],
-                     env={**os.environ, "PANOPTES_LOG": str(path)},
+                     env={**os.environ, "ARGOS_LOG": str(path)},
                      creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
 
 

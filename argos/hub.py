@@ -1,0 +1,146 @@
+"""Search Hugging Face, download any model and use the GGUF ones."""
+import re
+import shutil
+from pathlib import Path, PurePosixPath
+from urllib.parse import quote
+
+import requests
+
+from . import local
+
+SITE = "https://huggingface.co"
+FORMATS = ("gguf", "safetensors", "mlx", "onnx", "pytorch")
+SORTS = ("downloads", "trendingScore", "likes", "lastModified")
+REPO = re.compile(r"[\w.-]+(/[\w.-]+)?")
+SHARD = re.compile(r"-(\d{5})-of-(\d{5})(?=\.\w+$)")
+SUFFIXES = {".gguf": "GGUF", ".safetensors": "safetensors", ".onnx": "ONNX", ".bin": "PyTorch",
+            ".pt": "PyTorch", ".pth": "PyTorch"}
+
+
+def _get(url, params=None):
+    response = requests.get(url, params=params, timeout=30)
+    if response.status_code in (401, 403):
+        raise ValueError("This model is private or gated: it needs a Hugging Face account")
+    response.raise_for_status()
+    return response
+
+
+def search(query, form="", sort="downloads"):
+    params = [("search", str(query)[:100]), ("limit", 40), ("direction", -1),
+              ("sort", sort if sort in SORTS else "downloads")]
+    params += [("expand[]", field) for field in
+               ("downloads", "likes", "tags", "pipeline_tag", "lastModified", "gated")]
+    if form in FORMATS:
+        params.append(("filter", form))
+    return [{"id": m["id"], "downloads": m.get("downloads", 0), "likes": m.get("likes", 0),
+             "task": m.get("pipeline_tag") or "", "updated": str(m.get("lastModified", ""))[:10],
+             "gated": bool(m.get("gated")), "formats": [f for f in FORMATS if f in m.get("tags", [])]}
+            for m in _get(SITE + "/api/models", params).json()]
+
+
+def _safe(repo, path=None):
+    """Repository and file names come from outside and end up as paths on this disk."""
+    if not REPO.fullmatch(repo) or ".." in repo:
+        raise ValueError("Invalid model name")
+    if path is None:
+        return
+    parts = PurePosixPath(path).parts
+    if not parts or path.startswith("/") or any(c in path for c in '\\:*?"<>|') or ".." in parts:
+        raise ValueError(f"Unsafe file name in the repository: {path}")
+
+
+def _group(files):
+    """Split files are one model: join their parts into one entry."""
+    groups = {}
+    for file in files:
+        groups.setdefault(SHARD.sub("", file["path"]), []).append(file)
+    result = []
+    for name, parts in groups.items():
+        parts.sort(key=lambda f: f["path"])
+        suffix = PurePosixPath(name).suffix.lower()
+        projector = suffix == ".gguf" and "mmproj" in name.lower()
+        result.append({"name": name, "size": sum(p["size"] for p in parts), "parts": parts,
+                       "format": SUFFIXES.get(suffix, ""), "projector": projector,
+                       "usable": suffix == ".gguf" and not projector and "imatrix" not in name.lower()})
+    return sorted(result, key=lambda e: (not e["usable"], e["size"] if e["usable"] else 0, e["name"]))
+
+
+class Hub:
+    def __init__(self, config):
+        self.config = config
+        self.folder = config.home / "models" / "hf"
+        self.download = None
+
+    def repo_folder(self, repo):
+        _safe(repo)
+        return self.folder / repo.replace("/", "--")
+
+    def listing(self, repo):
+        _safe(repo)
+        url = f"{SITE}/api/models/{quote(repo)}/tree/main?recursive=true"
+        files = []
+        while url and len(files) < 5000:
+            response = _get(url)
+            for item in response.json():
+                if item.get("type") == "file":
+                    _safe(repo, item["path"])
+                    lfs = item.get("lfs") or {}
+                    files.append({"path": item["path"], "size": lfs.get("size", item.get("size", 0)),
+                                  "sha": lfs.get("oid")})
+            url = response.links.get("next", {}).get("url", "")
+            url = url if url.startswith(SITE + "/") else None
+        return _group(files)
+
+    def files(self, repo):
+        """What the interface shows: every entry and whether it is already on this PC."""
+        folder = self.repo_folder(repo)
+        entries = self.listing(repo)
+        for entry in entries:
+            entry["downloaded"] = all((folder / p["path"]).is_file() for p in entry["parts"])
+            del entry["parts"]
+        return entries
+
+    def start(self, repo, name=""):
+        """Download one entry, or the whole repository when name is empty. A GGUF model brings
+        the smallest image projector of its repository, so it can see."""
+        if self.download and self.download.running:
+            raise ValueError("A download is already running")
+        entries = self.listing(repo)
+        chosen = [e for e in entries if not name or e["name"] == name]
+        if not chosen:
+            raise ValueError("That file is no longer in the repository")
+        if name and chosen[0]["usable"]:
+            chosen += sorted((e for e in entries if e["projector"]), key=lambda e: e["size"])[:1]
+        files = {p["path"]: (p["size"], p["sha"]) for e in chosen for p in e["parts"]}
+        folder = self.repo_folder(repo)
+        folder.mkdir(parents=True, exist_ok=True)
+        need = sum(size for path, (size, _) in files.items() if not (folder / path).is_file())
+        free = shutil.disk_usage(folder).free
+        if need > free:
+            raise ValueError(f"Not enough disk space: {need / 1e9:.1f} GB needed, {free / 1e9:.1f} GB free")
+        self.download = local.ModelDownload(folder, files, f"{SITE}/{quote(repo)}/resolve/main/")
+        self.download.label = f"{repo}: {name or 'all files'}"
+        self.download.start()
+
+    def status(self):
+        if not self.download:
+            return {"running": False, "error": "", "done": 0, "total": 0, "label": ""}
+        return {**self.download.status(), "label": self.download.label}
+
+    def cancel(self):
+        if self.download:
+            self.download.cancel.set()
+
+    def profile(self, repo, name):
+        """Model settings that make Argos serve a downloaded GGUF."""
+        folder = self.repo_folder(repo)
+        _safe(repo, name)
+        downloaded = sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*.gguf"))
+        model = next((p for p in downloaded if SHARD.sub("", p) == name), None)
+        if not model or "mmproj" in model.lower():
+            raise ValueError("Download a GGUF model first")
+        projectors = [p for p in downloaded if "mmproj" in p.lower()]
+        base = f"hf/{folder.name}/"
+        return {"name": f"{Path(name).stem} (this PC)", "type": "openai", "url": "http://localhost/v1",
+                "model": "", "context": 16384, "vision": bool(projectors),
+                "local": {"model": base + model, "projector": base + projectors[0] if projectors else ""}}

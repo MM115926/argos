@@ -58,7 +58,7 @@ function ask(title, text, action) {
 async function api(path, body) {
   const response = await fetch(path, {
     method: body === undefined ? "GET" : "POST",
-    headers: { "X-Panoptes-Token": token },
+    headers: { "X-Argos-Token": token },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const data = await response.json().catch(() => ({}));
@@ -153,13 +153,13 @@ function add(node) {
 const TOOLS = {
   read_file: ["Read file", "file"], write_file: ["Write file", "pen"], edit_file: ["Edit file", "pen"],
   list_dir: ["List folder", "folder"], glob: ["Find files", "search"], grep: ["Search code", "search"],
-  run_command: ["Run command", "term"], look: ["Look", "eye"], skill: ["Load skill", "book"],
+  run_command: ["Run command", "term"], look: ["Look", "eye"], screen: ["Screenshot", "image"], skill: ["Load skill", "book"],
 };
 const toolCards = {};
 
 function toolCard(id, name, args) {
   const [verb, symbol] = TOOLS[name] || [name, "bolt"];
-  const detail = args.command || args.path || args.pattern || args.name || args.question || "";
+  const detail = args.command || args.path || args.pattern || args.name || args.question || (args.monitor ? `monitor ${args.monitor}` : "");
   const out = el("pre");
   const card = el("details", { class: "tool" },
     el("summary", {}, icon(symbol), el("span", { class: "verb", text: verb }), el("span", { class: "target", text: detail }), el("span", { class: "state" })),
@@ -190,7 +190,7 @@ function permission(event) {
     await api("/api/permission", { id: event.id, decision });
     box.remove();
   });
-  const what = { run_command: "running this command", write_file: "writing this file", edit_file: "editing this file" }[event.tool]
+  const what = { run_command: "running this command", write_file: "writing this file", edit_file: "editing this file", look: "turning on the camera", screen: "taking a screenshot" }[event.tool]
     || "reading outside the working folder";
   const box = el("div", { class: "permission" },
     el("header", {}, icon("shield"), `Allow ${what}?`), view,
@@ -314,6 +314,7 @@ function renderSide() {
   badge.className = config.free_mode ? "badge free" : "badge";
   badge.replaceChildren(icon(config.free_mode ? "bolt" : "shield"), config.free_mode ? "Free mode" : "Asks first");
 
+  activity(state);
   renderChats();
   renderSkills();
   renderApp();
@@ -365,7 +366,7 @@ async function send(text, attached) {
   try {
     const response = await fetch("/api/chat", {
       method: "POST",
-      headers: { "X-Panoptes-Token": token },
+      headers: { "X-Argos-Token": token },
       body: JSON.stringify({ text, images: attached }),
     });
     if (!response.ok) throw new Error((await response.json()).error);
@@ -579,11 +580,123 @@ $("#test").onclick = async () => {
     const result = await api("/api/profile/inspect", { profile: formProfile(), old_name: editing });
     $("#models").replaceChildren(...result.models.map((m) => el("option", { value: m })));
     if (result.context) form.elements.context.value = result.context;
+    if (result.vision) form.elements.vision.checked = true;
     if (!form.elements.model.value && result.models.length === 1) form.elements.model.value = result.models[0];
     probeText(`Connected. ${result.models.length} model(s): ${result.models.slice(0, 8).join(", ")}`
       + (result.context ? `. Server context: ${result.context}` : ""), "ok");
   } catch (error) { probeText(error.message, "bad"); }
 };
+
+// -- memory and downloads ----------------------------------------------------
+const gb = (bytes) => bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB`
+  : bytes >= 1e6 ? `${Math.round(bytes / 1e6)} MB` : `${Math.ceil(bytes / 1e3)} KB`;
+const count = (n) => new Intl.NumberFormat("en", { notation: "compact" }).format(n);
+let downloading = false, repo = "", results = [];
+
+function activity({ loaded, download }) {
+  $("#unload").hidden = !loaded.length;
+  $("#unload").title = `Take out of memory: ${loaded.join(", ")}`;
+  const percent = download.total ? Math.floor((download.done / download.total) * 100) : 0;
+  $("#open-hub").textContent = download.running ? `Downloading ${percent}%` : "Hugging Face";
+  $("#hub-progress").hidden = !download.running;
+  $("#hub-label").textContent = `${download.label} · ${gb(download.done)} of ${gb(download.total)}`;
+  $("#hub-fill").style.width = percent + "%";
+  if (downloading && !download.running) {
+    hubError(download.error);
+    if (download.error && !$("#hub").open) toast(download.error, true);
+    if (repo) showFiles(repo);
+  }
+  downloading = download.running;
+}
+async function watch() {
+  try { activity(await api("/api/activity")); } catch { /* the server is gone */ }
+  setTimeout(watch, downloading ? 1000 : 3000);
+}
+$("#unload").onclick = safe(async () => {
+  await api("/api/unload", {});
+  activity(await api("/api/activity"));
+  if (state.vision) visionStatus(await api("/api/vision/status"));
+  toast("Models unloaded");
+});
+
+// A toast would stay behind the modal window
+function hubError(text) {
+  $("#hub-error").textContent = text;
+  $("#hub-error").hidden = !text;
+}
+function note(text) {
+  $("#hub-list").replaceChildren(el("li", { class: "empty-list", text }));
+}
+function showResults() {
+  repo = "";
+  hubError("");
+  $("#hub-head").hidden = true;
+  $("#hub-search").hidden = false;
+  if (!results.length) return note("No models found.");
+  $("#hub-list").replaceChildren(...results.map((m) => el("li", { class: "model", tabindex: "0",
+    onclick: () => showFiles(m.id), onkeydown: (e) => e.key === "Enter" && showFiles(m.id) },
+    el("div", {}, el("strong", { text: m.id }),
+      el("small", { text: [`↓ ${count(m.downloads)} downloads`, `♥ ${count(m.likes)}`, m.task, m.updated, m.gated ? "gated: needs an account" : ""].filter(Boolean).join("  ·  ") })),
+    ...m.formats.map((f) => el("span", { class: "tag", text: f })))));
+}
+// Only the latest search may draw: an older, slower reply must not replace it
+let searches = 0;
+const searchHub = safe(async () => {
+  const mine = ++searches;
+  note("Searching…");
+  try {
+    const found = (await api("/api/hub/search", { query: $("#hub-query").value, format: $("#hub-format").value, sort: $("#hub-sort").value })).models;
+    if (mine !== searches) return;
+    results = found;
+    showResults();
+  } catch (error) { if (mine === searches) note(error.message); }
+});
+const download = (name) => async () => {
+  hubError("");
+  try {
+    await api("/api/hub/download", { repo, name });
+    downloading = true;
+    activity(await api("/api/activity"));
+  } catch (error) { hubError(error.message); }
+};
+async function showFiles(id) {
+  repo = id;
+  $("#hub-search").hidden = true;
+  $("#hub-head").hidden = false;
+  $("#hub-repo").textContent = id;
+  $("#hub-all").hidden = true;
+  note("Reading the files…");
+  let files;
+  try { files = (await api("/api/hub/files", { repo: id })).files; }
+  catch (error) { return note(error.message); }
+  if (repo !== id) return;
+  $("#hub-all").hidden = false;
+  $("#hub-all").textContent = `Download all (${gb(files.reduce((sum, f) => sum + f.size, 0))})`;
+  $("#hub-all").onclick = download("");
+  $("#hub-list").replaceChildren(...files.map((file) => {
+    let action = el("button", { type: "button", text: "Download", onclick: download(file.name) });
+    if (file.downloaded && file.usable) action = el("button", { type: "button", class: "primary", text: "Use", onclick: safe(async () => {
+      try { await api("/api/hub/use", { repo: id, name: file.name }); }
+      catch (error) { return hubError(error.message); }
+      $("#hub").close();
+      await refresh();
+      toast("Model added. It loads with your next message");
+    }) });
+    else if (file.downloaded) action = el("span", { class: "muted", text: "Downloaded" });
+    return el("li", {}, el("div", {}, el("strong", { text: file.name }),
+      el("small", { text: [gb(file.size), file.projector ? "image projector" : ""].filter(Boolean).join("  ·  ") })),
+      ...(file.format ? [el("span", { class: "tag", text: file.format })] : []), action);
+  }));
+}
+$("#open-hub").onclick = () => {
+  $("#hub").showModal();
+  if (!results.length) searchHub();
+};
+$("#hub-close").onclick = () => $("#hub").close();
+$("#hub-back").onclick = showResults;
+$("#hub-search").onsubmit = (e) => { e.preventDefault(); searchHub(); };
+$("#hub-format").onchange = $("#hub-sort").onchange = searchHub;
+$("#hub-cancel").onclick = safe(() => api("/api/hub/cancel", {}));
 
 // -- vision ------------------------------------------------------------------
 let frameURL = null;
@@ -592,11 +705,28 @@ function visionStatus(status) {
   $("#cam").textContent = status.running ? "Turn off" : "Turn on";
   $("#vision-status").textContent = status.error || (status.phone_url ? `Open on the iPhone: ${status.phone_url}` : status.running ? "Opening the camera…" : "Camera off");
   $("#labels").replaceChildren(...Object.entries(status.labels).map(([k, n]) => el("span", { text: `${n} × ${k}` })));
-  if (!status.running) $("#live").hidden = true;
+  if (!status.running) {
+    $("#live").hidden = true;
+    if (document.fullscreenElement) document.exitFullscreen();
+  }
+  $("#full").hidden = !status.running;
+  modelStatus(status.model);
   if (!status.phone_url) $("#qr").hidden = true;
 }
+// Nothing to download when the main model sees by itself or another server describes
+function modelStatus(model) {
+  const needed = model.missing && !activeProfile().vision && !state.config.vision.describer_url;
+  const button = $("#download");
+  button.hidden = !needed;
+  button.disabled = model.running;
+  button.textContent = model.running
+    ? `Downloading… ${Math.floor((model.done / model.total) * 100)}%`
+    : `Download image model (${(model.total / 1e9).toFixed(1)} GB)`;
+  $("#download-error").textContent = model.error;
+  $("#download-error").hidden = !needed || !model.error;
+}
 async function blob(path) {
-  const response = await fetch(path, { headers: { "X-Panoptes-Token": token } });
+  const response = await fetch(path, { headers: { "X-Argos-Token": token } });
   return response.ok ? URL.createObjectURL(await response.blob()) : null;
 }
 async function poll() {
@@ -629,6 +759,16 @@ $("#cam").onclick = safe(async () => {
   else await api("/api/vision/start", { source: $("#source").value });
   visionStatus(await api("/api/vision/status"));
 });
+$("#download").onclick = safe(async () => {
+  await api("/api/vision/download", {});
+  visionStatus(await api("/api/vision/status"));
+});
+const fullScreen = safe(async () => {
+  if (document.fullscreenElement) await document.exitFullscreen();
+  else if (state.vision?.running) await $(".screen").requestFullscreen();
+});
+$("#full").onclick = fullScreen;
+$("#live").ondblclick = fullScreen;
 $("#look").onclick = safe(async () => {
   $("#report").textContent = "Looking… (the first time loads the models)";
   try { $("#report").textContent = (await api("/api/vision/look", {})).text; }
@@ -668,11 +808,11 @@ $("#open-folder").onclick = safe(() => api("/api/system/folder", {}));
 let closed = false;
 $("#quit").onclick = safe(async () => {
   $("#settings").close();
-  if (!(await ask("Quit Panoptes", "The agent, the camera and the image model will stop.", "Quit"))) return;
+  if (!(await ask("Quit Argos", "The agent, the camera and the image model will stop.", "Quit"))) return;
   closed = true;
   await api("/api/system/quit", {});
   window.close();
-  goodbye("Panoptes has quit. You can close this window.");
+  goodbye("Argos has quit. You can close this window.");
 });
 function goodbye(text) {
   document.body.replaceChildren(el("div", { class: "goodbye", text }));
@@ -728,7 +868,7 @@ async function presence() {
   let failures = 0;
   while (!closed && failures < 5) {
     try {
-      const response = await fetch("/api/presence", { headers: { "X-Panoptes-Token": token } });
+      const response = await fetch("/api/presence", { headers: { "X-Argos-Token": token } });
       if (!response.ok) break;
       const reader = response.body.getReader();
       while (!(await reader.read()).done) failures = 0;
@@ -736,7 +876,7 @@ async function presence() {
     failures++;
     await new Promise((r) => setTimeout(r, 1000));
   }
-  if (!closed) goodbye("Panoptes is not running. Open it again from its shortcut or panoptes.bat.");
+  if (!closed) goodbye("Argos is not running. Open it again from its shortcut or argos.bat.");
 }
 
 Core.add($("#core-hero"), 1300);
@@ -744,3 +884,4 @@ Core.add($("#core-small"), 110);
 safe(() => refresh(true))();
 presence();
 poll();
+watch();

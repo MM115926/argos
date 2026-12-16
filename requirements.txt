@@ -1,5 +1,6 @@
 # Core
 requests
+pillow
 numpy
 opencv-python
 

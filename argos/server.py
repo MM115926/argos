@@ -6,16 +6,19 @@ import secrets
 import threading
 import time
 import uuid
+
+import requests
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from . import __version__, applog, desktop, providers, vision as vision_module
+from . import __version__, applog, desktop, local, providers, vision as vision_module
 from .agent import Agent
+from .hub import Hub, search
 from .skills import Skills
 from .tools import Backups
 
-log = logging.getLogger("panoptes")
+log = logging.getLogger("argos")
 WEB = Path(__file__).resolve().parent / "web"
 STATIC = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
           "/style.css": ("style.css", "text/css"), "/core.js": ("core.js", "text/javascript")}
@@ -28,6 +31,9 @@ class App:
         self.config = config
         self.skills = Skills(config.home / "skills")
         self.vision = vision
+        self.llama = local.LlamaServer(config, "model.log")
+        self.hub = Hub(config)
+        self.ollama = set()  # (URL, model) that Argos made Ollama load
         self.token = secrets.token_urlsafe(24)
         self.chats = config.home / "chats"
         self.chats.mkdir(exist_ok=True)
@@ -80,7 +86,27 @@ class App:
 
     def new_chat(self):
         self.chat_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
-        self.agent = Agent(self.config, self.skills, self.vision)
+        self.agent = Agent(self.config, self.skills, self.vision, self.llama)
+
+    def loaded(self):
+        """What Argos can take out of memory."""
+        names = ["chat model"] if self.llama.loaded else []
+        names += [model for _, model in self.ollama]
+        return names + (self.vision.loaded() if self.vision else [])
+
+    def unload(self):
+        if self.busy.locked():
+            raise ValueError("Wait for the reply to finish or stop it")
+        self.llama.stop()
+        for url, model in list(self.ollama):
+            try:
+                requests.post(providers.near(url + "/api/generate"), json={"model": model, "keep_alive": 0},
+                              timeout=30).raise_for_status()
+            except requests.RequestException as error:
+                log.warning("Ollama did not unload %s: %s", model, error)
+            self.ollama.discard((url, model))
+        if self.vision:
+            self.vision.unload()
 
     def save_chat(self):
         if self.agent.messages:
@@ -120,6 +146,8 @@ class App:
             "skills": [{"name": s["name"], "description": s["description"], "partial": s["partial"],
                         "enabled": s["name"] not in disabled} for s in self.skills.list()],
             "detectors": self.detectors(),
+            "loaded": self.loaded(),
+            "download": self.hub.status(),
             "vision": self.vision.status() if self.vision else None,
             "busy": self.busy.locked(),
             "app": {**self.config.data["app"], "start_with_windows": desktop.autostart_enabled(),
@@ -134,12 +162,18 @@ class App:
     def action(self, path, body):
         config = self.config
         if path == "/api/profile":
+            body["profile"].pop("local", None)  # only a downloaded model sets it
             config.save_profile(body["profile"], body.get("old_name"))
         elif path == "/api/profile/delete":
             config.delete_profile(body["name"])
         elif path == "/api/profile/inspect":
             profile = body["profile"]
             saved = config.profile(body.get("old_name"))
+            if saved.get("local") and saved.get("url") == str(profile.get("url", "")).rstrip("/"):
+                # Not running until the first message: the files are what can be checked
+                if not (config.home / "models" / saved["local"]["model"]).is_file():
+                    raise ValueError("The model files are missing; download them again")
+                return {"models": [], "context": None, "vision": True}
             if not profile.get("key") and saved.get("url") == str(profile.get("url", "")).rstrip("/"):
                 profile["key"] = saved["key"]
             return providers.inspect(profile)
@@ -189,6 +223,22 @@ class App:
             self.need_vision().start(body.get("source", "0"))
         elif path == "/api/vision/stop":
             self.need_vision().stop()
+        elif path == "/api/unload":
+            self.unload()
+        elif path == "/api/hub/search":
+            return {"models": search(body.get("query", ""), body.get("format", ""), body.get("sort", ""))}
+        elif path == "/api/hub/files":
+            return {"files": self.hub.files(body["repo"])}
+        elif path == "/api/hub/download":
+            self.hub.start(body["repo"], body.get("name", ""))
+        elif path == "/api/hub/cancel":
+            self.hub.cancel()
+        elif path == "/api/hub/use":
+            profile = self.hub.profile(body["repo"], body["name"])
+            config.save_profile(profile)
+            self.settings({"active": profile["name"]})
+        elif path == "/api/vision/download":
+            self.need_vision().download.start()
         elif path == "/api/vision/look":
             return {"text": self.need_vision().look(body.get("question", ""))[0]}
         else:
@@ -207,6 +257,8 @@ class App:
             if body["active"] not in [p["name"] for p in data["profiles"]]:
                 raise ValueError("Unknown model")
             data["active"] = body["active"]
+            if not self.config.profile().get("local") and not self.busy.locked():
+                self.llama.stop()  # frees the GPU
         if "free_mode" in body:
             data["free_mode"] = body["free_mode"] is True
             self.agent.always.clear()
@@ -247,6 +299,9 @@ class App:
             try:
                 text = str(body.get("text", "")).strip()
                 text, images = self.attach(text, body.get("images") or [], events.put)
+                profile = self.config.profile()
+                if profile["type"] == "ollama":
+                    self.ollama.add((profile["url"].rstrip("/").removesuffix("/v1"), profile["model"]))
                 agent.run(text, images, events.put, ask)
             except Exception as error:  # failures must reach the screen, not only the log
                 log.exception("Chat failed")
@@ -309,7 +364,7 @@ def make_handler(app):
             return self.headers.get("Host") in (f"127.0.0.1:{port}", f"localhost:{port}")
 
         def authorized(self, query=None):
-            given = self.headers.get("X-Panoptes-Token") or (query or {}).get("token", [""])[0]
+            given = self.headers.get("X-Argos-Token") or (query or {}).get("token", [""])[0]
             return secrets.compare_digest(given.encode(), app.token.encode())
 
         def head(self, code, kind, length=None):
@@ -342,7 +397,7 @@ def make_handler(app):
             if not self.authorized(query):
                 return self.reply(403, {"error": "Forbidden"})
             if url.path == "/api/ping":
-                return self.reply(200, {"app": "panoptes"})
+                return self.reply(200, {"app": "argos"})
             if url.path == "/api/presence":
                 self.head(200, "application/x-ndjson")
 
@@ -352,12 +407,14 @@ def make_handler(app):
 
                 return app.presence(beat)
             if url.path == "/api/logs":
-                name = "describer.log" if query.get("source") == ["vision"] else "panoptes.log"
+                name = "describer.log" if query.get("source") == ["vision"] else "argos.log"
                 after = query.get("after", ["-1"])[0]
                 text, offset = applog.tail(app.config.home / name, int(after) if after.lstrip("-").isdigit() else -1)
                 return self.reply(200, {"text": text, "offset": offset})
             if url.path == "/api/state":
                 return self.reply(200, app.state())
+            if url.path == "/api/activity":
+                return self.reply(200, {"loaded": app.loaded(), "download": app.hub.status()})
             if url.path == "/api/vision/status" and app.vision:
                 return self.reply(200, app.vision.status())
             if url.path == "/api/vision/qr" and app.vision:

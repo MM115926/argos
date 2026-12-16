@@ -1,4 +1,5 @@
 """python -m unittest discover -s tests   (no GPU or models needed)"""
+import hashlib
 import http.client
 import json
 import os
@@ -11,11 +12,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from panoptes import applog, desktop, providers, skills
-from panoptes.agent import Agent, fit
-from panoptes.config import Config, seal, unseal
-from panoptes.server import App, create_server
-from panoptes.tools import ToolError, Toolbox
+from argos import applog, desktop, hub, local, providers, screen, skills, vision
+from argos.agent import Agent, fit
+from argos.config import Config, seal, unseal
+from argos.server import App, create_server
+from argos.tools import ToolError, Toolbox
 
 
 def sse(*events):
@@ -290,7 +291,7 @@ class Server(Base):
         return response.status, data
 
     def auth(self):
-        return {"X-Panoptes-Token": self.app.token}
+        return {"X-Argos-Token": self.app.token}
 
     def test_token_and_host_are_required(self):
         self.assertEqual(self.request("GET", "/api/state")[0], 403)
@@ -314,7 +315,7 @@ class Server(Base):
                 return "Detected objects: 1 cup"
 
         self.app.vision = Eyes()
-        with mock.patch("panoptes.vision.decode", return_value="frame"):
+        with mock.patch("argos.vision.decode", return_value="frame"):
             text, images = self.app.attach("what is it?", ["x"], lambda event: None)
         self.assertEqual(images, [])
         self.assertIn("1 cup", text)
@@ -367,7 +368,7 @@ class Server(Base):
         self.assertEqual(self.app.windows, 0)
 
     def test_log_is_served_incrementally(self):
-        path = self.config.home / "panoptes.log"
+        path = self.config.home / "argos.log"
         path.write_text("first\n", encoding="utf-8")
         first = json.loads(self.request("GET", "/api/logs", headers=self.auth())[1])
         with open(path, "a", encoding="utf-8") as file:
@@ -378,9 +379,111 @@ class Server(Base):
         self.assertEqual(applog.tail(self.config.home / "missing.log"), ("", 0))
 
 
+class Sight(Base):
+    def test_download_resumes_and_checks_the_hash(self):
+        data = b"0123456789" * 100
+        ranges = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                start = self.headers.get("Range")
+                ranges.append(start)
+                self.send_response(206 if start else 200)
+                body = data[int(start[6:-1]):] if start else data
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("localhost", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        folder = self.config.home / "models"
+        folder.mkdir()
+        (folder / "a.gguf.part").write_bytes(data[:300])
+        files = {"a.gguf": (len(data), hashlib.sha256(data).hexdigest()), "b.gguf": (len(data), "0" * 64)}
+        download = local.ModelDownload(folder, files, f"http://localhost:{server.server_port}/")
+        download.start()
+        download.thread.join(20)
+        status = download.status()
+        self.assertEqual((folder / "a.gguf").read_bytes(), data)
+        self.assertEqual(ranges, ["bytes=300-", None])
+        self.assertIn("damaged", status["error"])
+        self.assertFalse((folder / "b.gguf").exists() or (folder / "b.gguf.part").exists())
+        self.assertTrue(status["missing"])
+
+    def test_hub_groups_parts_and_rejects_unsafe_names(self):
+        def reply(paths):
+            items = [{"type": "file", "path": p, "size": 10} for p in paths]
+            return mock.Mock(json=lambda: items, links={})
+
+        names = ["m-00002-of-00002.gguf", "m-00001-of-00002.gguf", "mmproj-f16.gguf", "README.md"]
+        hubs = hub.Hub(self.config)
+        with mock.patch.object(hub, "_get", return_value=reply(names)):
+            entries = hubs.files("who/repo")
+        self.assertEqual([(e["name"], e["size"], e["usable"]) for e in entries][0], ("m.gguf", 20, True))
+        for bad in ("../x.gguf", "/x.gguf", "C:/x.gguf", "a\\b.gguf"):
+            with mock.patch.object(hub, "_get", return_value=reply([bad])), self.assertRaises(ValueError):
+                hubs.listing("who/repo")
+        with self.assertRaises(ValueError):
+            hubs.listing("../..")
+
+    def test_downloaded_model_is_served_and_unloaded(self):
+        app = App(self.config)
+        folder = app.hub.repo_folder("who/repo")
+        folder.mkdir(parents=True)
+        for name in ("m.gguf", "mmproj-f16.gguf"):
+            (folder / name).write_bytes(b"x")
+        app.action("/api/hub/use", {"repo": "who/repo", "name": "m.gguf"})
+        fake = FakeModel()
+        self.addCleanup(fake.close)
+        fake.openai("Hi")
+        app.llama.url = mock.Mock(return_value=fake.url + "/v1")
+        app.agent.run("hello", [], lambda event: None, None)
+        self.assertEqual(app.agent.messages[-1]["content"], "Hi")
+        self.assertEqual(app.llama.url.call_args[0][:2],
+                         ("hf/who--repo/m.gguf", "hf/who--repo/mmproj-f16.gguf"))
+        edited = {**self.config.profile(), "context": 8192, "local": None}
+        self.config.save_profile(edited, edited["name"])
+        self.assertTrue(self.config.profile()["local"])
+        app.llama.process = mock.Mock(poll=lambda: None)
+        self.assertEqual(app.loaded(), ["chat model"])
+        app.action("/api/unload", {})
+        self.assertEqual(app.loaded(), [])
+
+    def test_camera_turned_on_for_one_picture_is_turned_off(self):
+        eyes = vision.Vision(self.config)
+        calls = []
+
+        def start(source):
+            calls.append(source)
+            eyes.frame = mock.Mock()
+
+        eyes.start, eyes.stop = start, lambda: calls.append("stop")
+        with mock.patch("argos.vision.encode", return_value="jpeg"):
+            images = eyes.look(sees=True, cancel=mock.Mock(is_set=lambda: False))[1]
+        self.assertEqual((images, calls), (["jpeg"], ["0", "stop"]))
+
+    def test_screen_asks_and_lets_the_model_pick_a_monitor(self):
+        found = [(0, 0, 1920, 1080), (-1280, 0, 0, 720)]
+        box = Toolbox(self.work, self.config.home, self.skills, sees=True)
+        self.assertTrue(box.needs_permission("screen", {}))
+        with mock.patch.object(screen, "monitors", return_value=found), \
+                mock.patch.object(screen, "grab") as grab, mock.patch.object(screen, "encode", return_value="jpeg"):
+            text, images = box.run("screen", {"monitor": 2})
+            self.assertEqual(grab.call_args[0], (2, found))
+            with self.assertRaises(ToolError):
+                box.run("screen", {"monitor": 3})
+        self.assertIn("2: 1280x720 at (-1280, 0)", text)
+        self.assertEqual(images, ["jpeg"])
+
+
 @unittest.skipUnless(os.name == "nt", "Windows")
 class Desktop(Base):
-    KEY = r"Software\PanoptesTest"  # never the real Run key
+    KEY = r"Software\ArgosTest"  # never the real Run key
 
     def test_autostart_round_trip(self):
         import winreg

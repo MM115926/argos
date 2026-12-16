@@ -16,7 +16,7 @@ import numpy as np
 PORT = 8443
 MAX_FRAME = 8 * 1024 * 1024
 # Outside the project: the private key and the access code live here
-STATE = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "panoptes-phone"
+STATE = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "argos-phone"
 
 PAGE = (Path(__file__).resolve().parent / "phone_page.html").read_text(encoding="utf-8")
 

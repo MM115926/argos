@@ -9,7 +9,7 @@ import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-HOME = Path(os.environ.get("PANOPTES_HOME") or Path(os.environ.get("LOCALAPPDATA", Path.home())) / "panoptes")
+HOME = Path(os.environ.get("ARGOS_HOME") or Path(os.environ.get("LOCALAPPDATA", Path.home())) / "argos")
 
 DEFAULTS = {
     "profiles": [
@@ -25,7 +25,7 @@ DEFAULTS = {
          "model": "", "context": 128000, "vision": True},
     ],
     "active": "Local (llama-server)",
-    "workspace": str(Path.home() / "Panoptes"),
+    "workspace": str(Path.home() / "Argos"),
     "free_mode": False,
     "disabled_skills": [],
     "app": {
@@ -156,6 +156,10 @@ class Config:
                 # A stored key never travels to another server when the URL changes
                 "key_sealed": previous.get("key_sealed", "") if previous.get("url") == url else "",
             }
+            # Served by Argos itself until the user points it somewhere else
+            kept = previous.get("local") if previous.get("url") == url else None
+            if profile.get("local") or kept:
+                entry["local"] = profile.get("local") or kept
             if profile.get("key"):
                 entry["key_sealed"] = seal(profile["key"].strip())
             if index is None:

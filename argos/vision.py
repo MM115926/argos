@@ -1,9 +1,7 @@
-"""Panoptes' eyes: camera, local detectors, OCR and a small model that describes the image."""
-import atexit
+"""Argos' eyes: camera, local detectors, OCR and a small model that describes the image."""
 import base64
+import gc
 import logging
-import socket
-import subprocess
 import sys
 import threading
 import time
@@ -11,12 +9,17 @@ from collections import Counter
 
 import requests
 
-from . import providers
-from .config import ROOT, find_llama_server
+from . import local, providers
+from .config import ROOT
 
 MODEL = "Qwen3.5-2B-Q4_K_M.gguf"
 PROJECTOR = "mmproj-Qwen3.5-2B-BF16.gguf"
-log = logging.getLogger("panoptes")
+SOURCE = "https://huggingface.co/lmstudio-community/Qwen3.5-2B-GGUF/resolve/main/"
+FILES = {  # size and SHA-256 of what SOURCE publishes
+    MODEL: (1270808032, "0bfe35afc9f05b7fac3fa04925e051ac7939a42a8a17ea11afc99701bea826cc"),
+    PROJECTOR: (671372416, "31a8b681d34e70eaef158f7bacf1bc726a7a29babd185119ab3ebf402890dfbc"),
+}
+log = logging.getLogger("argos")
 DETECT_EVERY = 0.2  # the camera shares the GPU with the main model
 
 
@@ -41,50 +44,17 @@ class Describer:
 
     def __init__(self, config):
         self.config = config
-        self.process, self.url, self.gpu = None, None, None
+        self.server = local.LlamaServer(config, "describer.log")
         self.lock = threading.Lock()
-        atexit.register(self.stop)
 
     def _start(self):
         settings = self.config.data["vision"]
         if settings["describer_url"]:
             return settings["describer_url"].rstrip("/")
-        if self.process and self.process.poll() is None and self.gpu == settings["describer_gpu"]:
-            return self.url
-        self.stop()
-        folder = self.config.home / "models"
-        server = settings["llama_server"] or find_llama_server()
-        if not server:
-            raise RuntimeError("llama-server not found; set its path in the vision settings")
-        for name in (MODEL, PROJECTOR):
-            if not (folder / name).is_file():
-                raise RuntimeError(f"Missing {folder / name}")
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
-        layers = "99" if settings["describer_gpu"] else "0"
-        command = [server, "-m", str(folder / MODEL), "--mmproj", str(folder / PROJECTOR), "-ngl", layers,
-                   "-c", "4096", "-np", "1", "--host", "127.0.0.1", "--port", str(port), "--no-webui"]
+        arguments = ["-ngl", "99" if settings["describer_gpu"] else "0", "-c", "4096"]
         if not settings["describer_gpu"]:
-            command.append("--no-mmproj-offload")
-        log = self.config.home / "describer.log"
-        with open(log, "wb") as out:
-            self.process = subprocess.Popen(command, stdout=out, stderr=out,
-                                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        self.gpu = settings["describer_gpu"]
-        self.url = f"http://localhost:{port}/v1"
-        deadline = time.monotonic() + 120
-        while time.monotonic() < deadline:
-            if self.process.poll() is not None:
-                raise RuntimeError(f"The image model did not start; see {log}")
-            try:
-                if requests.get(providers.near(f"http://localhost:{port}/health"), timeout=2).ok:
-                    return self.url
-            except requests.RequestException:
-                pass
-            time.sleep(0.5)
-        self.stop()
-        raise RuntimeError("The image model takes too long to load")
+            arguments.append("--no-mmproj-offload")
+        return self.server.url(MODEL, PROJECTOR, arguments)
 
     def __call__(self, jpeg, question):
         with self.lock:
@@ -108,19 +78,14 @@ class Describer:
             return (response.json()["choices"][0]["message"].get("content") or "").strip()
 
     def stop(self):
-        if self.process and self.process.poll() is None:
-            self.process.terminate()
-            try:
-                self.process.wait(5)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-        self.process = None
+        self.server.stop()
 
 
 class Vision:
     def __init__(self, config):
         self.config = config
         self.describer = Describer(config)
+        self.download = local.ModelDownload(config.home / "models", FILES, SOURCE)
         self.models = {}
         self.reader = None
         self.infer = threading.Lock()  # the models cannot run two inferences at once
@@ -149,6 +114,23 @@ class Vision:
             if self.reader is None:
                 self.reader = _detector_module().TextReader()
             return [text for _, text, _ in self.reader(frame)]
+
+    def loaded(self):
+        names = ["detectors"] if self.models else []
+        names += ["OCR"] if self.reader else []
+        return names + (["image model"] if self.describer.server.loaded else [])
+
+    def unload(self):
+        """Frees the GPU. The camera stops too, or its detector would load again at once."""
+        self.stop()
+        self.describer.stop()
+        with self.infer:
+            self.models.clear()
+            self.reader = None
+        gc.collect()
+        torch = sys.modules.get("torch")
+        if torch and torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     # -- camera ----------------------------------------------------------
     @property
@@ -229,7 +211,7 @@ class Vision:
     def _draw(self, frame, detections):
         module = _detector_module()
         cv2 = module.cv2
-        k = min(960 / frame.shape[1], 1.0)
+        k = min(1920 / frame.shape[1], 1.0)  # sharp enough for full screen
         out = cv2.resize(frame, None, fx=k, fy=k) if k < 1 else frame.copy()
         for x1, y1, x2, y2, score, label in detections:
             color = module.color_for(label)
@@ -240,7 +222,8 @@ class Vision:
     def status(self):
         return {"running": self.running, "source": self.source, "error": self.error,
                 "phone_url": self.phone_url if self.running else "",
-                "labels": dict(Counter(d[5] for d in self.detections)) if self.running else {}}
+                "labels": dict(Counter(d[5] for d in self.detections)) if self.running else {},
+                "model": self.download.status()}
 
     def qr(self):
         if not self.phone_url:
@@ -249,22 +232,23 @@ class Vision:
         return module.cv2.imencode(".png", module.qr_image(self.phone_url))[1].tobytes()
 
     # -- analysis --------------------------------------------------------
-    def analyze(self, frame, question=""):
+    def analyze(self, frame, question="", objects=True):
         """Text report of an image, for models with or without vision."""
         settings = self.config.data["vision"]
         height, width = frame.shape[:2]
         lines = []
-        try:
-            found = self.detect(frame)
-            lines.append("Detected objects: " + ("; ".join(
-                f"{label} {position((x1, y1, x2, y2), width, height)} ({score:.2f})"
-                for x1, y1, x2, y2, score, label in found[:30]) or "none"))
-        except Exception as error:
-            lines.append(f"The detector failed: {error}")
+        if objects:
+            try:
+                found = self.detect(frame)
+                lines.append("Detected objects: " + ("; ".join(
+                    f"{label} {position((x1, y1, x2, y2), width, height)} ({score:.2f})"
+                    for x1, y1, x2, y2, score, label in found[:30]) or "none"))
+            except Exception as error:
+                lines.append(f"The detector failed: {error}")
         if settings["ocr"]:
             try:
                 texts = self.read(frame)
-                lines.append("Text read: " + (" | ".join(texts[:60]) or "none"))
+                lines.append("Text read: " + (" | ".join(texts[:60 if objects else 400]) or "none"))
             except Exception as error:
                 lines.append(f"OCR failed: {error}")
         if settings["describe"]:
@@ -275,12 +259,33 @@ class Vision:
                 lines.append(f"Could not describe: {error}")
         return "\n".join(lines)
 
-    def look(self, question=""):
-        frame = self.frame
+    def _wait_frame(self, cancel):
+        deadline = time.monotonic() + 60  # the first start loads the libraries
+        while self.frame is None and self.running and not cancel.is_set() and time.monotonic() < deadline:
+            cancel.wait(0.1)
+        if self.frame is not None:
+            cancel.wait(1)  # the first frames of a webcam are dark until exposure settles
+
+    def look(self, question="", sees=False, cancel=None):
+        """One picture. A camera that was off is turned on for it and off again afterwards.
+
+        sees: the main model reads the image itself, so the local models are not needed."""
+        started = not self.running
+        try:
+            if started:
+                self.start(self.source or "0")
+                self._wait_frame(cancel or threading.Event())
+            frame = None if self.frame is None else self.frame.copy()
+            phone = self.phone_url
+        finally:
+            if started:
+                self.stop()
         if frame is None:
-            reason = self.error or "The camera is off"
-            return f"{reason}. Ask the user to turn it on in the Vision panel.", []
-        frame = frame.copy()
+            reason = self.error or "The camera sent no image"
+            hint = f" The iPhone has to open {phone} with the camera on." if phone else ""
+            return f"{reason}.{hint} Ask the user to check the Vision panel.", []
+        if sees:
+            return "Camera image attached.", [encode(frame)]
         return self.analyze(frame, question), [encode(frame)]
 
 

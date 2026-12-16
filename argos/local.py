@@ -1,0 +1,151 @@
+"""Models that run on this PC: downloading their files and serving them with llama-server."""
+import atexit
+import hashlib
+import logging
+import socket
+import subprocess
+import threading
+import time
+from urllib.parse import quote
+
+import requests
+
+from . import providers
+from .config import find_llama_server
+
+log = logging.getLogger("argos")
+
+class ModelDownload:
+    """Fetches model files in the background; an interrupted download resumes."""
+
+    def __init__(self, folder, files, source):
+        self.folder, self.files, self.source = folder, files, source  # name: (size, SHA-256 or None)
+        self.thread, self.error = None, ""
+        self.cancel = threading.Event()
+        self.lock = threading.Lock()
+
+    @property
+    def running(self):
+        return bool(self.thread and self.thread.is_alive())
+
+    def missing(self):
+        return [name for name in self.files if not (self.folder / name).is_file()]
+
+    def start(self):
+        with self.lock:
+            if not self.running:
+                self.error = ""
+                self.cancel.clear()
+                self.thread = threading.Thread(target=self._run, daemon=True)
+                self.thread.start()
+
+    def _run(self):
+        try:
+            self.folder.mkdir(parents=True, exist_ok=True)
+            for name in self.missing():
+                if self.cancel.is_set():
+                    break
+                self._fetch(name)
+        except (OSError, RuntimeError, ValueError, requests.RequestException) as error:
+            self.error = f"Download failed: {error}"
+            log.warning(self.error)
+
+    def _fetch(self, name):
+        size, digest = self.files[name]
+        part = self.folder / (name + ".part")
+        part.parent.mkdir(parents=True, exist_ok=True)
+        have = part.stat().st_size if part.is_file() else 0
+        if have < size or not part.is_file():
+            headers = {"Range": f"bytes={have}-"} if have else {}
+            with requests.get(self.source + quote(name), headers=headers, stream=True, timeout=(10, 60)) as response:
+                response.raise_for_status()
+                with open(part, "ab" if response.status_code == 206 else "wb") as out:
+                    for chunk in response.iter_content(1 << 20):
+                        if self.cancel.is_set():
+                            return  # the part stays and the next attempt resumes it
+                        out.write(chunk)
+        if part.stat().st_size < size:
+            raise RuntimeError("the connection was cut; press Download again to resume")
+        check = hashlib.sha256()
+        with open(part, "rb") as file:
+            while chunk := file.read(1 << 20):
+                check.update(chunk)
+        if digest and check.hexdigest() != digest:
+            part.unlink()
+            raise RuntimeError(f"{name} arrived damaged; press Download again")
+        part.replace(self.folder / name)
+        log.info("Downloaded %s", name)
+
+    def status(self):
+        done = 0
+        for name, (size, _) in self.files.items():
+            for path in (self.folder / name, self.folder / (name + ".part")):
+                try:
+                    done += min(path.stat().st_size, size)
+                    break
+                except OSError:
+                    continue
+        return {"missing": bool(self.missing()), "running": self.running, "error": self.error,
+                "done": done, "total": sum(size for size, _ in self.files.values())}
+
+
+class LlamaServer:
+    """One llama-server process on a free port, started when first needed."""
+
+    def __init__(self, config, log_name):
+        self.config, self.log_name = config, log_name
+        self.process, self.command, self.address = None, None, ""
+        self.lock = threading.Lock()
+        atexit.register(self.stop)
+
+    @property
+    def loaded(self):
+        return bool(self.process and self.process.poll() is None)
+
+    def url(self, model, projector, arguments, cancel=None):
+        """Base URL of a server with this model; restarts it when the arguments change."""
+        folder = self.config.home / "models"
+        files = [model, projector] if projector else [model]
+        extra = ["--mmproj", str(folder / projector)] if projector else []
+        command = [str(folder / model), *extra, *arguments]
+        with self.lock:
+            if self.process and self.process.poll() is None and self.command == command:
+                return self.address
+            self.stop()
+            server = self.config.data["vision"]["llama_server"] or find_llama_server()
+            if not server:
+                raise RuntimeError("llama-server not found; set its path in the vision settings")
+            for name in files:
+                if not (folder / name).is_file():
+                    raise RuntimeError(f"Missing {folder / name}; download it first")
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = probe.getsockname()[1]
+            log_path = self.config.home / self.log_name
+            with open(log_path, "wb") as out:
+                self.process = subprocess.Popen(
+                    [server, "-m", *command, "-np", "1", "--host", "127.0.0.1", "--port", str(port), "--no-webui"],
+                    stdout=out, stderr=out, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            self.command, self.address = command, f"http://localhost:{port}/v1"
+            deadline = time.monotonic() + 300
+            while time.monotonic() < deadline and not (cancel and cancel.is_set()):
+                if self.process.poll() is not None:
+                    raise RuntimeError(f"The model did not start; see {log_path}")
+                try:
+                    if requests.get(providers.near(f"http://localhost:{port}/health"), timeout=2).ok:
+                        return self.address
+                except requests.RequestException:
+                    pass
+                time.sleep(0.5)
+            self.stop()
+            raise RuntimeError("Loading the model was stopped" if cancel and cancel.is_set()
+                               else "The model takes too long to load")
+
+    def stop(self):
+        if self.process and self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(5)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+        self.process = None

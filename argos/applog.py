@@ -9,7 +9,7 @@ CHUNK = 60_000
 
 
 def log_path(home):
-    return Path(home) / "panoptes.log"
+    return Path(home) / "argos.log"
 
 
 def setup(home):
@@ -20,7 +20,7 @@ def setup(home):
     sys.stdout = sys.stderr = stream  # pythonw has neither; libraries that print must not crash
     logging.basicConfig(stream=stream, level=logging.INFO, force=True,
                         format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
-    log = logging.getLogger("panoptes")
+    log = logging.getLogger("argos")
     sys.excepthook = lambda *info: log.error("Unhandled error", exc_info=info)
     threading.excepthook = lambda a: log.error("Error in thread", exc_info=(a.exc_type, a.exc_value, a.exc_traceback))
     return path
