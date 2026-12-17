@@ -126,25 +126,34 @@ fn text(ui: &mut Ui, value: &str, size: f32, color: Color32, strong: bool) {
 }
 
 pub fn show(ui: &mut Ui, blocks: &[Block], id: egui::Id) {
+    render(ui, blocks, id, 13.5, TEXT);
+}
+
+/// The same, smaller and dimmer: what the model thinks, not what it answers.
+pub fn show_dim(ui: &mut Ui, blocks: &[Block], id: egui::Id) {
+    render(ui, blocks, id, 12.0, DIM);
+}
+
+fn render(ui: &mut Ui, blocks: &[Block], id: egui::Id, size: f32, color: Color32) {
     ui.spacing_mut().item_spacing.y = 8.0;
     for (n, block) in blocks.iter().enumerate() {
         match block {
-            Block::Paragraph(value) => text(ui, value, 13.5, TEXT, false),
+            Block::Paragraph(value) => text(ui, value, size, color, false),
             Block::Item(marker, value) => {
                 ui.horizontal_top(|ui| {
                     ui.add_space(6.0);
                     ui.label(RichText::new(marker).color(SOFT));
-                    ui.vertical(|ui| text(ui, value, 13.5, TEXT, false));
+                    ui.vertical(|ui| text(ui, value, size, color, false));
                 });
             }
             Block::Heading(value) => {
                 ui.add_space(6.0);
-                text(ui, value, 15.0, TEXT, true);
+                text(ui, value, size + 1.5, color, true);
             }
             Block::Quote(value) => {
                 let shown = ui.horizontal_top(|ui| {
                     ui.add_space(14.0);
-                    ui.vertical(|ui| text(ui, value, 13.5, SOFT, false));
+                    ui.vertical(|ui| text(ui, value, size, if color == TEXT { SOFT } else { color }, false));
                 });
                 let r = shown.response.rect;
                 ui.painter().vline(r.left() + 2.0, r.y_range(), egui::Stroke::new(2.0, LINE_STRONG));

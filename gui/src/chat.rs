@@ -141,7 +141,7 @@ impl Tool {
 pub enum Item {
     User { value: String, when: String },
     Assistant { value: String, blocks: Option<Vec<Block>> },
-    Thinking { value: String, open: bool },
+    Thinking { value: String, open: bool, blocks: Option<Vec<Block>> },
     Tool(Box<Tool>),
     Permission { id: String, what: String, lines: Vec<(Line, String)>, seen: bool },
     Notice { value: String, error: bool },
@@ -351,7 +351,7 @@ impl App {
                         markdown::show(ui, blocks, egui::Id::new(("code", key)));
                         ui.add_space(18.0);
                     }
-                    Item::Thinking { value, open } => {
+                    Item::Thinking { value, open, blocks } => {
                         let arrow = if *open { "⏷" } else { "⏵" };
                         let title = egui::Label::new(dim(format!("{arrow} Reasoning"))).selectable(false)
                             .sense(Sense::click());
@@ -359,7 +359,8 @@ impl App {
                             *open = !*open;
                         }
                         if *open {
-                            ui.add(egui::Label::new(dim(value.as_str())).wrap());
+                            let blocks = blocks.get_or_insert_with(|| markdown::parse(value));
+                            markdown::show_dim(ui, blocks, egui::Id::new(("think", key)));
                         }
                         ui.add_space(10.0);
                     }

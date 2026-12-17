@@ -494,7 +494,7 @@ async function send(text, attached, documents, elapsed = 0) {
   let mini = null, followed = 0;
   const waiting = add(el("div", { class: "typing", title: "Thinking" }, el("canvas", { class: "core-mini" })));
   mini = Core.add(waiting.firstChild, 90);
-  let answer = null, answerText = "", thinking = null, frame = 0;
+  let answer = null, answerText = "", thinking = null, thinkingText = "", frame = 0, thinkingFrame = 0;
   const live = new Map(); // tool calls the model is still writing
   let liveFrame = 0;
   const drawLive = () => {
@@ -546,14 +546,19 @@ async function send(text, attached, documents, elapsed = 0) {
             thinking = el("div");
             add(el("details", { class: "thinking" }, el("summary", { text: "Reasoning" }), thinking));
           }
-          thinking.append(event.text);
+          thinkingText += event.text;
+          if (!thinkingFrame) thinkingFrame = requestAnimationFrame(() => {
+            thinkingFrame = 0;
+            if (thinking) markdown(thinking, thinkingText);
+          });
         } else if (event.type === "message_end") {
           // A tool call written as text is removed from the message here
           cancelAnimationFrame(frame);
           frame = 0;
           if (answer) event.content ? markdown(answer, event.content) : answer.remove();
+          if (thinking) markdown(thinking, thinkingText);
           answer = thinking = null;
-          answerText = "";
+          answerText = thinkingText = "";
         } else if (event.type === "call") {
           const { index, name, delta } = event.text;
           let item = live.get(index);
@@ -585,6 +590,7 @@ async function send(text, attached, documents, elapsed = 0) {
           for (const item of live.values()) item.card.classList.add("bad"); // cut off: it never runs
           live.clear();
           thinking = null;
+          thinkingText = "";
           const at = queued.findIndex((m) => m.id === event.id);
           if (at < 0) add(userMessage(event.text, Date.now() / 1000)); // sent from the phone
           else {

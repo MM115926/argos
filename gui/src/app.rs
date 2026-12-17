@@ -550,14 +550,15 @@ impl App {
                 let key = match self.thinking {
                     Some(key) => key,
                     None => {
-                        let key = self.add(Item::Thinking { value: String::new(), open: false });
+                        let key = self.add(Item::Thinking { value: String::new(), open: false, blocks: None });
                         self.thinking = Some(key);
                         key
                     }
                 };
                 if let Some(entry) = self.entry(key) {
-                    if let Item::Thinking { value, .. } = &mut entry.item {
+                    if let Item::Thinking { value, blocks, .. } = &mut entry.item {
                         value.push_str(text(&event["text"]));
+                        *blocks = None;
                         entry.height = 0.0;
                     }
                 }
