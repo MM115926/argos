@@ -481,15 +481,15 @@ async function followRun() {
     busy(false);
     return;
   }
-  return send(null, [], []);
+  return send(null, [], [], state.run.elapsed);
 }
 
-async function send(text, attached, documents) {
+async function send(text, attached, documents, elapsed = 0) {
   const watching = text === null;
   busy(true);
   const names = [...(attached.length ? [`${attached.length} image(s)`] : []), ...documents.map((f) => f.name)];
   if (!watching) add(userMessage(text + (names.length ? `\n[${names.join(", ")}]` : ""), Date.now() / 1000));
-  startedAt = Date.now();
+  startedAt = Date.now() - elapsed * 1000;  // a run that began before this window did
   toBottom();
   let mini = null, followed = 0;
   const waiting = add(el("div", { class: "typing", title: "Thinking" }, el("canvas", { class: "core-mini" })));

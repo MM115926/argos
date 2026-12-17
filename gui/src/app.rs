@@ -511,9 +511,12 @@ impl App {
         self.api.call("/api/state", None, |app, result| match result {
             Ok(state) => {
                 let base = state["run"]["base"].as_u64().unwrap_or(0) as usize;
+                let elapsed = state["run"]["elapsed"].as_f64().unwrap_or(0.0);
                 app.apply(state, true, Some(base));
                 app.watching = true;
                 app.begin_reply();
+                // The run began before this window did: count from the server's figure
+                app.started_at = Instant::now().checked_sub(Duration::from_secs_f64(elapsed));
                 app.api.stream("/api/watch", None);
             }
             Err(_) => app.streaming = false,

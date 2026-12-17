@@ -84,7 +84,6 @@ function result(entry, ok, text) {
 function show(event) {
   if (event.type === "user") {
     user(event.text, event.time);
-    startedAt = event.time;
   } else if (event.type === "text") {
     if (!answer) {
       answer = assistant("");
@@ -183,6 +182,8 @@ async function follow() {
         run = data.run;
       }
       const follows = atEnd();
+      // The PC says how long the run has lasted: the phone's clock may differ from the PC's
+      if (!data.done && data.elapsed) startedAt = Date.now() / 1000 - data.elapsed;
       data.events.forEach(show);
       after = data.after;
       showQueue(data.queue);

@@ -72,11 +72,13 @@ class Feed:
     def __init__(self):
         self.changed = threading.Condition()
         self.run, self.events, self.base, self.done = 0, [], 0, True
+        self.began, self.counted = 0.0, True  # counted: the time of the run is already in its stats
 
     def begin(self, base):
         """base: messages the chat had before this run."""
         with self.changed:
             self.run, self.events, self.base, self.done = self.run + 1, [], base, False
+            self.began, self.counted = time.monotonic(), False
             self.changed.notify_all()
             return self.run
 
@@ -86,7 +88,14 @@ class Feed:
                 self.done = True
             else:
                 self.events.append(event)
+                self.counted = self.counted or event.get("type") == "stats"
             self.changed.notify_all()
+
+    def elapsed(self):
+        """Seconds the run has lasted: every screen counts from here, not from its own clock or from
+        when it began to follow."""
+        with self.changed:
+            return 0.0 if self.done or self.counted else round(time.monotonic() - self.began, 1)
 
     def read(self, run, after, wait=0):
         """(run, new events, position to ask from next, finished). Another run starts from its beginning."""
@@ -294,7 +303,7 @@ def _handler(remote):
                 if url.path == "/api/events":
                     run, events, after, done = app.feed.read(number("run"), number("after"), wait=20)
                     return self.reply(200, {"run": run, "events": events, "after": after, "done": done,
-                                            "queue": list(app.queue)})
+                                            "queue": list(app.queue), "elapsed": app.feed.elapsed()})
                 if url.path == "/api/screen":
                     found = screen.monitors()
                     monitor = number("monitor")

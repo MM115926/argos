@@ -190,7 +190,7 @@ class App:
             "instructions": self.instructions(),
             "memory": {scope: memory.read(self.config.home, scope, self.chat_id) for scope in memory.SCOPES},
             "phone": self.remote.status(),
-            "run": {"id": self.feed.run, "base": self.feed.base},
+            "run": {"id": self.feed.run, "base": self.feed.base, "elapsed": self.feed.elapsed()},
             "chat": {"id": self.chat_id, "title": self.title, "messages": [
                 {k: v for k, v in m.items() if k != "images"} for m in self.agent.messages]},
             "chats": self.list_chats(),

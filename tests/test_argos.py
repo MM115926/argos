@@ -1113,6 +1113,15 @@ class Extras(Base):
             self.box.run("write_file", {"path": "b.js", "content": "start\n" + shown})
         self.assertFalse((self.work / "b.js").exists())
 
+    def test_old_results_go_before_the_files_the_model_wrote(self):
+        call = {"id": "c", "name": "write_file", "args": {"path": "a.js", "content": "const x = 1;\n" * 100}}
+        messages = [{"role": "user", "content": "go"}, {"role": "assistant", "content": "", "tool_calls": [call]},
+                    {"role": "tool", "id": "c", "name": "write_file", "content": "log " * 2000}]
+        messages += [{"role": "assistant", "content": "a" * 80, "tool_calls": []} for _ in range(5)]
+        history = fit(messages, 2000)[0]
+        self.assertEqual(history[1]["tool_calls"][0]["args"]["content"], call["args"]["content"])
+        self.assertIn("old output", history[2]["content"])
+
     def test_a_single_picture_loads_no_detector(self):
         class Camera:
             def __init__(self, *args):
@@ -1245,6 +1254,20 @@ class Memory(Base):
                 change(**bad)
         with self.assertRaises(ValueError):
             memory.path(home, "chat", "../global")
+
+
+class RunClock(unittest.TestCase):
+    def test_every_screen_counts_from_the_servers_figure(self):
+        feed = remote.Feed()
+        self.assertEqual(feed.elapsed(), 0)
+        feed.begin(0)
+        feed.began -= 12.5  # a run that began twelve and a half seconds ago
+        self.assertAlmostEqual(feed.elapsed(), 12.5, delta=0.3)
+        feed.put({"type": "stats", "took": 12.5})
+        self.assertEqual(feed.elapsed(), 0)  # the figure is in the stats now: counting it again would double it
+        feed.begin(0)
+        feed.put(None)
+        self.assertEqual(feed.elapsed(), 0)
 
 
 class MemoryInUse(Base):

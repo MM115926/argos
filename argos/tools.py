@@ -273,7 +273,8 @@ class Toolbox:
         if name in ("write_file", "edit_file", "run_command") and any(
                 isinstance(v, str) and LEFT_OUT.search(v) for v in args.values()):
             raise ToolError("Not done: the text contains Argos' note about shortened history, not real code. "
-                            "Read the file and send the full text.")
+                            "To change part of a file, use edit_file with the exact text to replace. To rewrite "
+                            "it, read it and send write_file the whole new text.")
         if name == "run_command" and KILLS_BROWSERS.search(str(args.get("command", ""))):
             raise ToolError("Not done: that closes every window of that browser, including the user's own. "
                             "Stop only the one you started: keep its PID (Start-Process -PassThru) and use "
