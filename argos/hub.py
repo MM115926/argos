@@ -19,6 +19,45 @@ SUFFIXES = {".gguf": "GGUF", ".safetensors": "safetensors", ".onnx": "ONNX", ".b
             ".pt": "PyTorch", ".pth": "PyTorch"}
 
 
+# Q4_K_M, IQ3_XS, Q8_0, BF16...: how much each weight was squeezed
+QUANT = re.compile(r"(?<![A-Za-z0-9])((?:IQ|Q)\d(?:_[A-Z0-9]+)*|BF16|F16|F32|MXFP4)(?![A-Za-z0-9])", re.I)
+
+
+def quant(name):
+    found = QUANT.search(name)
+    return found.group(1).upper() if found else ""
+
+
+def bits(label):
+    """Bits per weight the label stands for, to order from the smallest to the most exact."""
+    digits = re.search(r"\d+", label)
+    return 4 if label == "MXFP4" else int(digits.group()) if digits else 99
+
+
+def count(total):
+    """7615616512 -> 7.6B"""
+    if not isinstance(total, (int, float)) or total <= 0:
+        return ""
+    if total >= 1e9:
+        return f"{total / 1e9:.1f}".removesuffix(".0") + "B"
+    return f"{total / 1e6:.0f}M" if total >= 1e6 else str(int(total))
+
+
+# The size a repository name states: Qwen3-8B, SmolLM-135M (not the A3B of a mixture of experts)
+NAMED = re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)([BM])(?![A-Za-z0-9])", re.I)
+
+
+def _params(model, name=""):
+    """Hugging Face adds up the parameters of one file of the repository, and sometimes picks a small
+    one: when the name says a size and the total is far from it, the name wins."""
+    total = (model.get("gguf") or {}).get("total") or (model.get("safetensors") or {}).get("total")
+    found = NAMED.search(name.rsplit("/", 1)[-1])
+    stated = float(found.group(1)) * (1e9 if found.group(2).upper() == "B" else 1e6) if found else 0
+    if stated and not (isinstance(total, (int, float)) and 0.65 <= total / stated <= 1.35):
+        total = stated
+    return count(total)
+
+
 def _auth(token):
     return {"Authorization": f"Bearer {token}"} if token else {}
 
@@ -36,12 +75,13 @@ def search(query, form="", sort="downloads", token=""):
     params = [("search", str(query)[:100]), ("limit", 40), ("direction", -1),
               ("sort", sort if sort in SORTS else "downloads")]
     params += [("expand[]", field) for field in
-               ("downloads", "likes", "tags", "pipeline_tag", "lastModified", "gated")]
+               ("downloads", "likes", "tags", "pipeline_tag", "lastModified", "gated", "gguf", "safetensors")]
     if form in FORMATS:
         params.append(("filter", form))
     return [{"id": m["id"], "downloads": m.get("downloads", 0), "likes": m.get("likes", 0),
              "task": m.get("pipeline_tag") or "", "updated": str(m.get("lastModified", ""))[:10],
-             "gated": bool(m.get("gated")), "formats": [f for f in FORMATS if f in m.get("tags", [])]}
+             "gated": bool(m.get("gated")), "formats": [f for f in FORMATS if f in m.get("tags", [])],
+             "params": _params(m, m["id"])}
             for m in _get(SITE + "/api/models", params, token).json()]
 
 
@@ -68,8 +108,12 @@ def _group(files):
         projector = suffix == ".gguf" and "mmproj" in name.lower()
         result.append({"name": name, "size": sum(p["size"] for p in parts), "parts": parts,
                        "format": SUFFIXES.get(suffix, ""), "projector": projector,
+                       "quant": quant(name) if suffix == ".gguf" else "",
                        "usable": suffix == ".gguf" and not projector and "imatrix" not in name.lower()})
-    return sorted(result, key=lambda e: (not e["usable"], e["size"] if e["usable"] else 0, e["name"]))
+    # Models first, by bits per weight from the fewest to the most, and by size within the same bits
+    # (IQ2_XXS before IQ2_S); then the rest by name
+    return sorted(result, key=lambda e: (not e["usable"], bits(e["quant"]) if e["usable"] else 0,
+                                         e["size"] if e["usable"] else 0, e["name"]))
 
 
 class Hub:
@@ -102,6 +146,16 @@ class Hub:
             url = response.links.get("next", {}).get("url", "")
             url = url if url.startswith(SITE + "/") else None
         return _group(files)
+
+    def parameters(self, repo):
+        """How many parameters the model has, as 7.6B; empty when Hugging Face does not say."""
+        _safe(repo)
+        try:
+            info = _get(f"{SITE}/api/models/{quote(repo)}", [("expand[]", "gguf"), ("expand[]", "safetensors")],
+                        self.token()).json()
+        except (requests.RequestException, ValueError):
+            return ""
+        return _params(info, repo)
 
     def files(self, repo):
         """What the interface shows: every entry and whether it is already on this PC."""

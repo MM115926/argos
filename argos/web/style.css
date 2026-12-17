@@ -19,6 +19,8 @@ svg .fill { fill: currentColor; stroke: none; }
 .icon { width: 16px; height: 16px; }
 .muted { color: var(--dim); }
 .grow { flex: 1; }
+.chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; }
+.chips kbd { padding: 1px 7px; font-size: 11px; }
 kbd { font: 10.5px var(--mono); color: var(--dim); border: 1px solid var(--line-strong); border-radius: 5px; padding: 0 5px; }
 
 /* controls */

@@ -83,6 +83,8 @@ pub struct Hub {
     repo: String,
     results: Vec<Value>,
     files: Vec<Value>,
+    /// How many parameters the open repository's model has, as 7.6B
+    params: String,
     local: Vec<Value>,
     note: String,
     searches: u64,
@@ -409,6 +411,7 @@ impl App {
         self.hub.view = HubView::Files;
         self.hub.repo = repo.clone();
         self.hub.files.clear();
+        self.hub.params.clear();
         self.hub.note = "Reading the files…".into();
         self.api.call("/api/hub/files", Some(json!({"repo": repo})), move |app, result| {
             if app.hub.repo != repo || app.hub.view != HubView::Files {
@@ -417,6 +420,7 @@ impl App {
             match result {
                 Ok(data) => {
                     app.hub.files = list(&data["files"]).to_vec();
+                    app.hub.params = text(&data["params"]).to_owned();
                     app.hub.note.clear();
                 }
                 Err(error) => app.hub.note = error,
@@ -530,8 +534,11 @@ impl App {
                     if ghost(ui, "Back").clicked() {
                         todo = Some(Do::Back);
                     }
-                    let title = if self.hub.view == HubView::Mine { "On this PC" } else { &self.hub.repo };
+                    let title = if self.hub.view == HubView::Mine { "On this PC" } else { self.hub.repo.as_str() };
                     ui.label(bold(title, 13.5));
+                    if self.hub.view == HubView::Files && !self.hub.params.is_empty() {
+                        kbd(ui, &format!("{} parameters", self.hub.params));
+                    }
                     if self.hub.view == HubView::Files && !self.hub.files.is_empty() {
                         let total: f64 = self.hub.files.iter().filter_map(|f| f["size"].as_f64()).sum();
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -552,14 +559,20 @@ impl App {
                     ui.label(dim(self.hub.note.as_str()));
                     return;
                 }
-                let row = |ui: &mut Ui, title: &str, detail: String, side: &mut dyn FnMut(&mut Ui)| {
+                let row = |ui: &mut Ui, title: &str, detail: Vec<String>, side: &mut dyn FnMut(&mut Ui)| {
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             side(ui);
                             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                                 ui.spacing_mut().item_spacing.y = 0.0;
                                 ui.add(egui::Label::new(title).wrap());
-                                ui.add(egui::Label::new(dim(detail)).wrap());
+                                ui.add_space(3.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 3.0);
+                                    for piece in &detail {
+                                        kbd(ui, piece);
+                                    }
+                                });
                             });
                         });
                     });
@@ -572,13 +585,16 @@ impl App {
                         let id = text(&m["id"]);
                         let mut parts = vec![format!("↓ {} downloads", compact(m["downloads"].as_f64().unwrap_or(0.0))),
                                              format!("♥ {}", compact(m["likes"].as_f64().unwrap_or(0.0)))];
+                        if !text(&m["params"]).is_empty() {
+                            parts.insert(0, format!("{} parameters", text(&m["params"])));
+                        }
                         parts.extend([text(&m["task"]), text(&m["updated"])].iter().filter(|p| !p.is_empty())
                             .map(|p| p.to_string()));
                         if m["gated"] != Value::Null && m["gated"] != false {
                             parts.push("gated: needs an account".into());
                         }
                         let top = ui.cursor().top();
-                        row(ui, id, parts.join("  ·  "), &mut |ui| {
+                        row(ui, id, parts, &mut |ui| {
                             for format in list(&m["formats"]) {
                                 tag(ui, text(format));
                             }
@@ -592,9 +608,13 @@ impl App {
                     },
                     HubView::Files => for f in &self.hub.files {
                         let name = text(&f["name"]);
-                        let mut detail = gb(f["size"].as_f64().unwrap_or(0.0));
+                        let mut detail = Vec::new();
+                        if !text(&f["quant"]).is_empty() {
+                            detail.push(text(&f["quant"]).to_owned());
+                        }
+                        detail.push(gb(f["size"].as_f64().unwrap_or(0.0)));
                         if f["projector"] == true {
-                            detail += "  ·  image projector";
+                            detail.push("image projector".into());
                         }
                         row(ui, name, detail, &mut |ui| {
                             if f["downloaded"] == true && f["usable"] == true {
@@ -613,7 +633,7 @@ impl App {
                     },
                     HubView::Mine => for m in &self.hub.local {
                         let id = text(&m["id"]);
-                        row(ui, id, gb(m["size"].as_f64().unwrap_or(0.0)), &mut |ui| {
+                        row(ui, id, vec![gb(m["size"].as_f64().unwrap_or(0.0))], &mut |ui| {
                             if danger(ui, "Delete").clicked() {
                                 todo = Some(Do::Delete(id.to_owned()));
                             }

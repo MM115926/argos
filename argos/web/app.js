@@ -904,6 +904,8 @@ function hubError(text) {
 function note(text) {
   $("#hub-list").replaceChildren(el("li", { class: "empty-list", text }));
 }
+// Facts about a model, each in its own small box like a key name
+const chips = (parts) => el("div", { class: "chips" }, ...parts.filter(Boolean).map((text) => el("kbd", { text })));
 function showResults() {
   repo = "";
   hubError("");
@@ -913,7 +915,7 @@ function showResults() {
   $("#hub-list").replaceChildren(...results.map((m) => el("li", { class: "model", tabindex: "0",
     onclick: () => showFiles(m.id), onkeydown: (e) => e.key === "Enter" && showFiles(m.id) },
     el("div", {}, el("strong", { text: m.id }),
-      el("small", { text: [`↓ ${count(m.downloads)} downloads`, `♥ ${count(m.likes)}`, m.task, m.updated, m.gated ? "gated: needs an account" : ""].filter(Boolean).join("  ·  ") })),
+      chips([m.params && `${m.params} parameters`, `↓ ${count(m.downloads)} downloads`, `♥ ${count(m.likes)}`, m.task, m.updated, m.gated && "gated: needs an account"])),
     ...m.formats.map((f) => el("span", { class: "tag", text: f })))));
 }
 // Only the latest search may draw: an older, slower reply must not replace it
@@ -943,10 +945,11 @@ async function showFiles(id) {
   $("#hub-repo").textContent = id;
   $("#hub-all").hidden = true;
   note("Reading the files…");
-  let files;
-  try { files = (await api("/api/hub/files", { repo: id })).files; }
+  let files, params;
+  try { ({ files, params } = await api("/api/hub/files", { repo: id })); }
   catch (error) { return note(error.message); }
   if (repo !== id) return;
+  $("#hub-repo").replaceChildren(id, ...(params ? [" ", el("kbd", { text: `${params} parameters` })] : []));
   $("#hub-all").hidden = false;
   $("#hub-all").textContent = `Download all (${gb(files.reduce((sum, f) => sum + f.size, 0))})`;
   $("#hub-all").onclick = download("");
@@ -961,7 +964,7 @@ async function showFiles(id) {
     }) });
     else if (file.downloaded) action = el("span", { class: "muted", text: "Downloaded" });
     return el("li", {}, el("div", {}, el("strong", { text: file.name }),
-      el("small", { text: [gb(file.size), file.projector ? "image projector" : ""].filter(Boolean).join("  ·  ") })),
+      chips([file.quant, gb(file.size), file.projector && "image projector"])),
       ...(file.format ? [el("span", { class: "tag", text: file.format })] : []), action);
   }));
 }
@@ -979,7 +982,7 @@ const showMine = safe(async () => {
   const { models } = await api("/api/hub/local", {});
   if (!models.length) return note("Nothing downloaded yet.");
   $("#hub-list").replaceChildren(...models.map((m) => el("li", {},
-    el("div", {}, el("strong", { text: m.id }), el("small", { text: gb(m.size) })),
+    el("div", {}, el("strong", { text: m.id }), chips([gb(m.size)])),
     el("button", { type: "button", text: "Open", onclick: () => showFiles(m.id) }),
     el("button", { type: "button", class: "ghost danger", text: "Delete", onclick: async () => {
       if (!(await ask("Delete download", `All downloaded files of “${m.id}” will be deleted for good.`, "Delete"))) return;

@@ -316,7 +316,7 @@ class App:
             return {"models": search(body.get("query", ""), body.get("format", ""), body.get("sort", ""),
                                      self.hub.token())}
         elif path == "/api/hub/files":
-            return {"files": self.hub.files(body["repo"])}
+            return {"files": self.hub.files(body["repo"]), "params": self.hub.parameters(body["repo"])}
         elif path == "/api/hub/download":
             self.hub.start(body["repo"], body.get("name", ""))
         elif path == "/api/hub/local":

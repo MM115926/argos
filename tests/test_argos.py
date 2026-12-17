@@ -446,6 +446,29 @@ class Sight(Base):
         with self.assertRaises(ValueError):
             hubs.listing("../..")
 
+    def test_hub_orders_files_by_quantization_and_counts_parameters(self):
+        names = ["m-Q8_0.gguf", "m-IQ4_XS.gguf", "m-Q4_K_M.gguf", "m-Q2_K.gguf", "m-f16.gguf", "m-Q4_0.gguf",
+                 "mmproj-F16.gguf", "README.md"]
+        items = [{"type": "file", "path": p, "size": 10} for p in names]
+        hubs = hub.Hub(self.config)
+        with mock.patch.object(hub, "_get", return_value=mock.Mock(json=lambda: items, links={})):
+            entries = hubs.files("who/repo")
+        self.assertEqual([e["quant"] for e in entries if e["usable"]],
+                         ["Q2_K", "IQ4_XS", "Q4_0", "Q4_K_M", "Q8_0", "F16"])
+        self.assertEqual(hub.quant("Qwen3-8B-UD-Q5_K_XL.gguf"), "Q5_K_XL")
+        self.assertEqual(hub.quant("Qwen3-8B.gguf"), "")
+        self.assertEqual([hub.count(n) for n in (7615616512, 70553706496, 135e6, 0, None)],
+                         ["7.6B", "70.6B", "135M", "", ""])
+        with mock.patch.object(hub, "_get", return_value=mock.Mock(json=lambda: {"gguf": {"total": 8190735360}})):
+            self.assertEqual(hubs.parameters("who/repo"), "8.2B")
+            self.assertEqual(hubs.parameters("who/Qwen3-8B-GGUF"), "8.2B")  # near what the name says
+            self.assertEqual(hubs.parameters("who/Big-35B-A3B-GGUF"), "35B")  # far from it
+        self.assertEqual(hub._params({"gguf": {"total": 27_000_000}}, "x/Big-35B-A3B"), "35B")
+        self.assertEqual(hub._params({}, "x/SmolLM-135M"), "135M")
+        self.assertEqual(hub._params({"gguf": {"total": 7615616512}}, "Qwen/Qwen2.5-7B-Instruct"), "7.6B")
+        with mock.patch.object(hub, "_get", side_effect=requests.ConnectionError()):
+            self.assertEqual(hubs.parameters("who/repo"), "")
+
     def test_downloaded_model_is_served_and_unloaded(self):
         app = App(self.config)
         folder = app.hub.repo_folder("who/repo")
