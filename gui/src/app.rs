@@ -307,6 +307,9 @@ impl App {
             if !error.is_empty() && !self.hub.open {
                 self.say(error.clone(), true);
             }
+            if error.is_empty() {
+                self.refresh(); // a model that arrived is now in the list
+            }
             self.hub.error = error;
             self.reload_files();
         }

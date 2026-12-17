@@ -1,6 +1,6 @@
 [package]
 name = "argos-gui"
-version = "0.10.4"
+version = "0.10.5"
 edition = "2021"
 description = "Native window for Argos: the same interface without a browser engine"
 

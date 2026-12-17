@@ -423,12 +423,88 @@ class Sight(Base):
         self.assertIn("damaged", status["error"])
         self.assertFalse((folder / "b.gguf").exists() or (folder / "b.gguf.part").exists())
         self.assertTrue(status["missing"])
+        self.assertEqual(sum(status["history"]), 700 + len(data))  # what crossed the network: the resumed rest of a, all of b
+        self.assertEqual([(f["name"], f["state"], f["done"]) for f in status["files"]],
+                         [("a.gguf", "done", len(data)), ("b.gguf", "waiting", 0)])
         # Weights come from several sites: one address per file, subfolders included
         address = {"ocr/c.bin": f"http://localhost:{server.server_port}/elsewhere"}
         other = local.ModelDownload(folder, {"ocr/c.bin": (len(data), None)}, address)
         other.start()
         other.thread.join(20)
         self.assertEqual((folder / "ocr" / "c.bin").read_bytes(), data)
+
+    def test_download_reports_speed_eta_and_file_state_while_running(self):
+        piece = b"x" * (1 << 18)
+
+        class Slow(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", str(4 * len(piece)))
+                self.end_headers()
+                try:
+                    for _ in range(4):
+                        self.wfile.write(piece)
+                        self.wfile.flush()
+                        time.sleep(0.7)
+                except OSError:
+                    pass
+
+        server = ThreadingHTTPServer(("localhost", 0), Slow)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        folder = self.config.home / "slow"
+        download = local.ModelDownload(folder, {"m.gguf": (4 * len(piece), None)}, f"http://localhost:{server.server_port}/")
+        download.start()
+        self.addCleanup(download.cancel.set)
+        status = {}
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and not status.get("speed"):
+            time.sleep(0.2)
+            status = download.status()
+        self.assertGreater(status["speed"], 0)
+        self.assertIsNotNone(status["eta"])
+        self.assertEqual([f["state"] for f in status["files"]], ["downloading"])
+        download.thread.join(20)
+        status = download.status()
+        self.assertEqual((status["speed"], status["eta"], status["running"]), (0.0, None, False))
+        self.assertGreater(status["average"], 0)
+        self.assertGreaterEqual(status["peak"], 1 << 18)
+        self.assertEqual(status["files"][0]["state"], "done")
+
+    def test_a_downloaded_gguf_joins_the_model_list_by_itself(self):
+        hubs = hub.Hub(self.config)
+        folder = hubs.repo_folder("who/repo")
+        folder.mkdir(parents=True)
+        (folder / "m-Q4_K_M.gguf").write_bytes(b"x")
+        (folder / "mmproj-f16.gguf").write_bytes(b"x")
+        job = local.ModelDownload(folder, {}, "http://localhost:1/")
+        job.repo, job.name = "who/repo", "m-Q4_K_M.gguf"
+        hubs._offer(job)
+        added = [p for p in self.config.data["profiles"] if p.get("local")]
+        self.assertEqual([p["name"] for p in added], ["m-Q4_K_M (this PC)"])
+        self.assertTrue(added[0]["vision"])
+        self.assertNotEqual(self.config.data["active"], "m-Q4_K_M (this PC)")  # it is offered, not forced on
+        hubs._offer(job)  # twice must not duplicate or reset it
+        self.assertEqual(len([p for p in self.config.data["profiles"] if p.get("local")]), 1)
+        whole = local.ModelDownload(folder, {}, "http://localhost:1/")
+        whole.repo, whole.name = "who/repo", ""
+        before = len(self.config.data["profiles"])
+        hubs._offer(whole)
+        self.assertEqual(len(self.config.data["profiles"]), before)
+
+    def test_hub_status_lists_the_queue_and_what_ended(self):
+        hubs = hub.Hub(self.config)
+        idle = hubs.status()
+        self.assertEqual((idle["running"], idle["jobs"], idle["recent"], idle["files"]), (False, [], [], []))
+        folder = self.config.home / "queued"
+        job = local.ModelDownload(folder, {"a.gguf": (10, None)}, "http://localhost:1/")
+        job.label = "who/repo: a.gguf"
+        hubs.queue.append(job)
+        self.assertEqual(hubs.status()["jobs"], [{"label": "who/repo: a.gguf", "total": 10, "state": "waiting"}])
 
     def test_hub_groups_parts_and_rejects_unsafe_names(self):
         def reply(paths):

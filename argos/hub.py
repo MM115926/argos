@@ -163,6 +163,7 @@ class Hub:
         self.folder = config.home / "models" / "hf"
         self.download = None
         self.queue, self.worker = [], None
+        self.recent = []  # the last downloads that ended, newest first
         self.lock = threading.Lock()
 
     def token(self):
@@ -236,6 +237,7 @@ class Hub:
             raise ValueError(f"Not enough disk space: {need / 1e9:.1f} GB needed, {free / 1e9:.1f} GB free")
         job = local.ModelDownload(folder, files, f"{SITE}/{quote(repo)}/resolve/main/", _auth(self.token()))
         job.label = f"{repo}: {name or 'all files'}"
+        job.repo, job.name = repo, name
         with self.lock:
             if any(j.label == job.label for j in self.queue):
                 return
@@ -253,16 +255,44 @@ class Hub:
                     return
                 self.download = self.queue[0]
                 self.download.start()
-            self.download.thread.join()
+            job = self.download
+            job.thread.join()
+            result = job.status()
             with self.lock:
-                if self.queue and self.queue[0] is self.download:
+                if self.queue and self.queue[0] is job:
                     self.queue.pop(0)
+                self.recent.insert(0, {
+                    "label": job.label, "total": result["total"], "seconds": result["elapsed"],
+                    "average": result["average"],
+                    "outcome": "failed" if result["error"] else "stopped" if result["missing"] else "finished",
+                    "error": result["error"]})
+                del self.recent[8:]
+            if not result["missing"] and not result["error"]:
+                self._offer(job)
+
+    def _offer(self, job):
+        """A GGUF model that has just arrived shows up in the model list, ready to pick. A whole
+        repository adds nothing: it may hold a dozen quantizations of the same model."""
+        if not job.name:
+            return
+        try:
+            profile = self.profile(job.repo, job.name)
+            if all(p["name"] != profile["name"] for p in self.config.data["profiles"]):
+                self.config.save_profile(profile)
+        except ValueError:
+            pass  # not a model llama-server can run, or the user has deleted it already
 
     def status(self):
+        with self.lock:
+            jobs = [{"label": j.label, "total": sum(size for size, _ in j.files.values()),
+                     "state": "downloading" if j is self.download else "waiting"} for j in self.queue]
+            recent = list(self.recent)
         if not self.download:
-            return {"running": False, "error": "", "done": 0, "total": 0, "label": "", "queued": 0}
+            return {"running": False, "error": "", "done": 0, "total": 0, "label": "", "queued": 0,
+                    "speed": 0, "average": 0, "peak": 0, "eta": None, "elapsed": 0, "history": [], "files": [],
+                    "jobs": jobs, "recent": recent}
         worker = self.worker
-        return {**self.download.status(), "label": self.download.label,
+        return {**self.download.status(), "label": self.download.label, "jobs": jobs, "recent": recent,
                 "running": bool(worker and worker.is_alive()), "queued": max(len(self.queue) - 1, 0)}
 
     def cancel(self):

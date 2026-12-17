@@ -3,7 +3,7 @@
 use eframe::egui::{self, Color32, Margin, RichText, Sense, TextureHandle, Ui};
 use serde_json::{json, Value};
 
-use crate::app::{list, text, texture, App};
+use crate::app::{duration, list, text, texture, App};
 use crate::theme::*;
 
 pub struct Confirm {
@@ -71,6 +71,7 @@ enum HubView {
     Files,
     Readme,
     Mine,
+    Downloads,
 }
 
 #[derive(Default)]
@@ -115,6 +116,29 @@ const SORTS: [(&str, &str); 4] = [("downloads", "Most downloaded"), ("trendingSc
                                   ("likes", "Most liked"), ("lastModified", "Recently updated")];
 const SIZES: [(&str, &str); 6] = [("", "Any size"), ("s3", "Up to 3B"), ("s8", "3B – 8B"), ("s14", "8B – 14B"),
                                   ("s35", "14B – 35B"), ("big", "Over 35B")];
+
+fn rate(bytes: f64) -> String {
+    if bytes >= 1e6 { format!("{:.1} MB/s", bytes / 1e6) } else { format!("{:.0} KB/s", bytes / 1e3) }
+}
+
+/// Speed over the last seconds, one bar per second under the line
+fn speed_graph(ui: &mut Ui, history: &[Value]) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 70.0), Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect(rect, 6.0, RAISED, egui::Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+    let mut values = vec![0.0; 90usize.saturating_sub(history.len())];
+    values.extend(history.iter().map(|v| v.as_f64().unwrap_or(0.0)));
+    let top = values.iter().cloned().fold(1.0, f64::max);
+    let step = rect.width() / (values.len().max(2) - 1) as f32;
+    let point = |i: usize, v: f64| egui::pos2(rect.left() + i as f32 * step, rect.bottom() - 2.0 - (v / top) as f32 * (rect.height() - 6.0));
+    for (i, v) in values.iter().enumerate() {
+        painter.line_segment([egui::pos2(point(i, *v).x, rect.bottom() - 1.0), point(i, *v)],
+                             egui::Stroke::new(step.max(1.0), soft_fill(ACCENT)));
+    }
+    painter.add(egui::Shape::line(values.iter().enumerate().map(|(i, v)| point(i, *v)).collect(),
+                                  egui::Stroke::new(1.5, ACCENT)));
+}
 
 fn gb(bytes: f64) -> String {
     if bytes >= 1e9 {
@@ -525,6 +549,7 @@ impl App {
         enum Do {
             Search,
             Mine,
+            Downloads,
             Back,
             ToFiles,
             Readme,
@@ -535,13 +560,13 @@ impl App {
             Cancel,
         }
         let mut todo = None;
-        let escaped = modal(ctx, "hub", 716.0, |ui| {
+        let escaped = modal(ctx, "hub", 800.0, |ui| {
             ui.set_height(height);
             close |= head(ui, "Models on Hugging Face");
             if self.hub.view == HubView::Results {
                 ui.horizontal(|ui| {
                     let query = ui.add(egui::TextEdit::singleline(&mut self.hub.query).hint_text("Search models…").margin(FIELD)
-                        .desired_width(ui.available_width() - 520.0));
+                        .desired_width(ui.available_width() - 610.0));
                     if query.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         todo = Some(Do::Search);
                     }
@@ -565,13 +590,20 @@ impl App {
                     if ghost(ui, "On this PC").clicked() {
                         todo = Some(Do::Mine);
                     }
+                    if ghost(ui, "Downloads").clicked() {
+                        todo = Some(Do::Downloads);
+                    }
                 });
             } else {
                 ui.horizontal(|ui| {
                     if ghost(ui, "Back").clicked() {
                         todo = Some(if self.hub.view == HubView::Readme { Do::ToFiles } else { Do::Back });
                     }
-                    let title = if self.hub.view == HubView::Mine { "On this PC" } else { self.hub.repo.as_str() };
+                    let title = match self.hub.view {
+                        HubView::Mine => "On this PC",
+                        HubView::Downloads => "Downloads",
+                        _ => self.hub.repo.as_str(),
+                    };
                     ui.label(bold(title, 13.5));
                     if matches!(self.hub.view, HubView::Files | HubView::Readme) {
                         if !self.hub.params.is_empty() {
@@ -597,7 +629,7 @@ impl App {
             if !self.hub.error.is_empty() {
                 ui.add(egui::Label::new(RichText::new(&self.hub.error).size(12.0).color(BAD)).wrap());
             }
-            let running = self.download["running"] == true;
+            let running = self.download["running"] == true && self.hub.view != HubView::Downloads;
             let room = ui.available_height() - if running { 40.0 } else { 0.0 };
             egui::ScrollArea::vertical().id_salt("hub-list").max_height(room).auto_shrink([false, false]).show(ui, |ui| {
                 if !self.hub.note.is_empty() {
@@ -684,6 +716,99 @@ impl App {
                             crate::markdown::show(ui, blocks, egui::Id::new("readme"));
                         }
                     }
+                    HubView::Downloads => {
+                        let d = &self.download;
+                        let number = |key: &str| d[key].as_f64().unwrap_or(0.0);
+                        let active = d["running"] == true;
+                        ui.label(bold(if active { rate(number("speed")) } else { "Nothing downloading".into() }, 26.0));
+                        if active {
+                            let (done, total) = (number("done"), number("total"));
+                            let fraction = if total > 0.0 { (done / total) as f32 } else { 0.0 };
+                            ui.add(egui::Label::new(dim(text(&d["label"]))).wrap());
+                            ui.add_space(4.0);
+                            ui.add(egui::ProgressBar::new(fraction).desired_height(6.0).fill(ACCENT));
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(5.0, 3.0);
+                                let mut pieces = vec![format!("{}%", (fraction * 100.0).floor()),
+                                                      format!("{} of {}", gb(done), gb(total))];
+                                if !d["eta"].is_null() {
+                                    pieces.push(format!("{} left", duration(number("eta"))));
+                                }
+                                pieces.push(format!("{} elapsed", duration(number("elapsed"))));
+                                if number("average") > 0.0 {
+                                    pieces.push(format!("average {}", rate(number("average"))));
+                                }
+                                if number("peak") > 0.0 {
+                                    pieces.push(format!("peak {}", rate(number("peak"))));
+                                }
+                                if d["queued"].as_u64().unwrap_or(0) > 0 {
+                                    pieces.push(format!("{} waiting", d["queued"]));
+                                }
+                                for piece in &pieces {
+                                    kbd(ui, piece);
+                                }
+                            });
+                            ui.add_space(8.0);
+                            speed_graph(ui, list(&d["history"]));
+                            ui.label(dim("Speed over the last 90 seconds"));
+                            ui.add_space(8.0);
+                            if ghost(ui, "Stop").clicked() {
+                                todo = Some(Do::Cancel);
+                            }
+                            ui.add_space(8.0);
+                            caption(ui, "Files");
+                            for f in list(&d["files"]) {
+                                let (done, size) = (f["done"].as_f64().unwrap_or(0.0), f["size"].as_f64().unwrap_or(0.0));
+                                let state = match text(&f["state"]) {
+                                    "downloading" => "Downloading", "checking" => "Checking", "done" => "Done",
+                                    "partial" => "Partial", _ => "Waiting",
+                                };
+                                ui.add_space(4.0);
+                                ui.add(egui::Label::new(text(&f["name"])).wrap());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 3.0);
+                                    kbd(ui, state);
+                                    kbd(ui, &format!("{} of {}", gb(done), gb(size)));
+                                });
+                                ui.add(egui::ProgressBar::new(if size > 0.0 { (done / size) as f32 } else { 0.0 })
+                                    .desired_height(5.0).fill(ACCENT));
+                                ui.add_space(4.0);
+                            }
+                        }
+                        let waiting: Vec<&Value> = list(&d["jobs"]).iter().filter(|j| text(&j["state"]) == "waiting").collect();
+                        if !waiting.is_empty() {
+                            ui.add_space(10.0);
+                            caption(ui, "Waiting");
+                            for job in waiting {
+                                ui.add_space(4.0);
+                                ui.add(egui::Label::new(text(&job["label"])).wrap());
+                                ui.horizontal_wrapped(|ui| kbd(ui, &gb(job["total"].as_f64().unwrap_or(0.0))));
+                            }
+                        }
+                        if !list(&d["recent"]).is_empty() {
+                            ui.add_space(10.0);
+                            caption(ui, "Finished");
+                            for r in list(&d["recent"]) {
+                                ui.add_space(4.0);
+                                ui.add(egui::Label::new(text(&r["label"])).wrap());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 3.0);
+                                    kbd(ui, match text(&r["outcome"]) { "finished" => "Finished", "failed" => "Failed", _ => "Stopped" });
+                                    kbd(ui, &gb(r["total"].as_f64().unwrap_or(0.0)));
+                                    if r["seconds"].as_f64().unwrap_or(0.0) > 0.0 {
+                                        kbd(ui, &duration(r["seconds"].as_f64().unwrap_or(0.0)));
+                                    }
+                                    if r["average"].as_f64().unwrap_or(0.0) > 0.0 {
+                                        kbd(ui, &format!("average {}", rate(r["average"].as_f64().unwrap_or(0.0))));
+                                    }
+                                });
+                                if !text(&r["error"]).is_empty() {
+                                    ui.add(egui::Label::new(RichText::new(text(&r["error"])).size(11.5).color(BAD)).wrap());
+                                }
+                            }
+                        }
+                    }
                     HubView::Mine => for m in &self.hub.local {
                         let id = text(&m["id"]);
                         row(ui, id, vec![gb(m["size"].as_f64().unwrap_or(0.0))], &mut |ui| {
@@ -702,6 +827,12 @@ impl App {
                 let (done, total) = (d["done"].as_f64().unwrap_or(0.0), d["total"].as_f64().unwrap_or(0.0));
                 let waiting = d["queued"].as_u64().unwrap_or(0);
                 let mut line = format!("{} · {} of {}", text(&d["label"]), gb(done), gb(total));
+                if d["speed"].as_f64().unwrap_or(0.0) > 0.0 {
+                    line += &format!(" · {}", rate(d["speed"].as_f64().unwrap_or(0.0)));
+                }
+                if let Some(eta) = d["eta"].as_f64() {
+                    line += &format!(" · {} left", duration(eta));
+                }
                 if waiting > 0 {
                     line += &format!(" · {waiting} waiting");
                 }
@@ -712,7 +843,11 @@ impl App {
                         }
                         ui.add(egui::ProgressBar::new(if total > 0.0 { (done / total) as f32 } else { 0.0 })
                             .desired_width(180.0).desired_height(6.0).fill(ACCENT));
-                        ui.add(egui::Label::new(RichText::new(line).size(12.0)).truncate());
+                        let label = ui.add(egui::Label::new(RichText::new(line).size(12.0)).truncate().sense(Sense::click()))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if label.clicked() {
+                            todo = Some(Do::Downloads);
+                        }
                     });
                 });
             }
@@ -723,6 +858,12 @@ impl App {
         match todo {
             Some(Do::Search) => self.search_hub(),
             Some(Do::Mine) => self.show_mine(),
+            Some(Do::Downloads) => {
+                self.hub.searches += 1;
+                self.hub.view = HubView::Downloads;
+                self.hub.error.clear();
+                self.hub.note.clear();
+            }
             Some(Do::Back) => {
                 self.hub.view = HubView::Results;
                 self.hub.repo.clear();

@@ -268,7 +268,11 @@ impl App {
             ui.spacing_mut().item_spacing.y = 5.0;
             caption(ui, "Model");
             let profile = self.active_profile();
-            let names: Vec<String> = list(&self.config()["profiles"]).iter().map(|p| text(&p["name"]).to_owned()).collect();
+            // Models downloaded from Hugging Face go together under their own heading
+            let (downloaded, own): (Vec<&serde_json::Value>, Vec<&serde_json::Value>) =
+                list(&self.config()["profiles"]).iter().partition(|p| !p["local"].is_null());
+            let names: Vec<String> = own.iter().map(|p| text(&p["name"]).to_owned()).collect();
+            let from_hub: Vec<String> = downloaded.iter().map(|p| text(&p["name"]).to_owned()).collect();
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let (dot, response) = ui.allocate_exact_size(egui::vec2(16.0, 30.0), Sense::hover());
@@ -277,14 +281,28 @@ impl App {
                 response.on_hover_text(&self.dot.1);
                 let width = ui.available_width() - 64.0;
                 let mut chosen = None;
-                egui::ComboBox::from_id_salt("profile").width(width).truncate()
-                    .selected_text(text(&profile["name"])).show_ui(ui, |ui| {
-                        for name in &names {
-                            if ui.selectable_label(name == text(&profile["name"]), name).clicked() {
-                                chosen = Some(name.clone());
+                // A long name must not push the buttons beside the box out of the panel: it fills the
+                // width it is given, so that is all it may take
+                ui.scope(|ui| {
+                    ui.set_max_width(width);
+                    egui::ComboBox::from_id_salt("profile").width(width).truncate()
+                        .selected_text(text(&profile["name"])).show_ui(ui, |ui| {
+                            for name in &names {
+                                if ui.selectable_label(name == text(&profile["name"]), name).clicked() {
+                                    chosen = Some(name.clone());
+                                }
                             }
-                        }
-                    });
+                            if !from_hub.is_empty() {
+                                ui.separator();
+                                caption(ui, "Hugging Face");
+                                for name in &from_hub {
+                                    if ui.selectable_label(name == text(&profile["name"]), name).clicked() {
+                                        chosen = Some(name.clone());
+                                    }
+                                }
+                            }
+                        });
+                });
                 if let Some(name) = chosen {
                     self.settings_change(json!({"active": name}));
                 }
@@ -323,7 +341,7 @@ impl App {
             }
             ui.horizontal(|ui| {
                 let unload = !self.loaded.is_empty();
-                let width = if unload { (ui.available_width() - 6.0) / 2.0 } else { ui.available_width() };
+                let width = if unload { (ui.available_width() - ui.spacing().item_spacing.x) / 2.0 } else { ui.available_width() };
                 let label = if self.download["running"] == true {
                     let (done, total) = (self.download["done"].as_f64().unwrap_or(0.0),
                                          self.download["total"].as_f64().unwrap_or(0.0));

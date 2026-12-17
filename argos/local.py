@@ -1,5 +1,6 @@
 """Models that run on this PC: downloading their files and serving them with llama-server."""
 import atexit
+import collections
 import hashlib
 import logging
 import socket
@@ -15,6 +16,9 @@ from .config import find_llama_server
 
 log = logging.getLogger("argos")
 
+SPEED_WINDOW = 5.0  # seconds the current speed is averaged over
+
+
 class ModelDownload:
     """Fetches model files in the background; an interrupted download resumes."""
 
@@ -25,10 +29,39 @@ class ModelDownload:
         self.thread, self.error = None, ""
         self.cancel = threading.Event()
         self.lock = threading.Lock()
+        self.meter = threading.Lock()  # the download thread writes these, the status poll reads them
+        self._reset()
+
+    def _reset(self):
+        self.recent = collections.deque()  # (time, bytes) inside the speed window
+        self.history = []  # bytes fetched in each second of this run, oldest first
+        self.fetched, self.peak = 0, 0.0
+        self.began = self.ended = 0.0
+        self.current, self.stage = "", ""
 
     @property
     def running(self):
         return bool(self.thread and self.thread.is_alive())
+
+    def _count(self, size):
+        now = time.monotonic()
+        with self.meter:
+            self.fetched += size
+            self.recent.append((now, size))
+            while self.recent and now - self.recent[0][0] > SPEED_WINDOW:
+                self.recent.popleft()
+            second = int(now - self.began)
+            self.history += [0] * (second + 1 - len(self.history))
+            self.history[second] += size
+            self.peak = max(self.peak, self.history[second])
+
+    def _speed(self):
+        now = time.monotonic()
+        with self.meter:
+            if not self.running or not self.began:
+                return 0.0
+            moved = sum(size for when, size in self.recent if now - when <= SPEED_WINDOW)
+            return moved / max(min(SPEED_WINDOW, now - self.began), 1.0)
 
     def missing(self):
         return [name for name in self.files if not (self.folder / name).is_file()]
@@ -38,6 +71,8 @@ class ModelDownload:
             if not self.running:
                 self.error = ""
                 self.cancel.clear()
+                self._reset()
+                self.began = time.monotonic()
                 self.thread = threading.Thread(target=self._run, daemon=True)
                 self.thread.start()
 
@@ -51,9 +86,12 @@ class ModelDownload:
         except (OSError, RuntimeError, ValueError, requests.RequestException) as error:
             self.error = f"Download failed: {error}"
             log.warning(self.error)
+        finally:
+            self.ended, self.current, self.stage = time.monotonic(), "", ""
 
     def _fetch(self, name):
         size, digest = self.files[name]
+        self.current, self.stage = name, "downloading"
         part = self.folder / (name + ".part")
         part.parent.mkdir(parents=True, exist_ok=True)
         have = part.stat().st_size if part.is_file() else 0
@@ -63,12 +101,14 @@ class ModelDownload:
             with requests.get(url, headers=headers, stream=True, timeout=(10, 60)) as response:
                 response.raise_for_status()
                 with open(part, "ab" if response.status_code == 206 else "wb") as out:
-                    for chunk in response.iter_content(1 << 20):
+                    for chunk in response.iter_content(1 << 18):
                         if self.cancel.is_set():
                             return  # the part stays and the next attempt resumes it
                         out.write(chunk)
+                        self._count(len(chunk))
         if part.stat().st_size < size:
             raise RuntimeError("the connection was cut; press Download again to resume")
+        self.stage = "checking"
         check = hashlib.sha256()
         with open(part, "rb") as file:
             while chunk := file.read(1 << 20):
@@ -80,16 +120,30 @@ class ModelDownload:
         log.info("Downloaded %s", name)
 
     def status(self):
-        done = 0
+        done, files = 0, []
         for name, (size, _) in self.files.items():
-            for path in (self.folder / name, self.folder / (name + ".part")):
+            have, state = 0, "waiting"
+            for path, kind in ((self.folder / name, "done"), (self.folder / (name + ".part"), "partial")):
                 try:
-                    done += min(path.stat().st_size, size)
+                    have, state = min(path.stat().st_size, size), kind
                     break
                 except OSError:
                     continue
+            if self.running and name == self.current:
+                state = self.stage or state
+            done += have
+            files.append({"name": name, "size": size, "done": have, "state": state})
+        total = sum(size for size, _ in self.files.values())
+        speed = self._speed()
+        with self.meter:
+            end = time.monotonic() if self.running else self.ended
+            elapsed = max(end - self.began, 0.0) if self.began else 0.0
+            average = self.fetched / elapsed if elapsed >= 1 else 0.0
+            history, peak = self.history[-90:], self.peak
         return {"missing": bool(self.missing()), "running": self.running, "error": self.error,
-                "done": done, "total": sum(size for size, _ in self.files.values())}
+                "done": done, "total": total, "speed": speed, "average": average, "peak": peak,
+                "eta": round((total - done) / speed) if speed > 0 else None, "elapsed": round(elapsed),
+                "history": history, "files": files}
 
 
 class LlamaServer:

@@ -409,7 +409,11 @@ function renderSkills() {
 
 function renderSide() {
   const { config } = state;
-  $("#profile").replaceChildren(...config.profiles.map((p) => el("option", { value: p.name, text: p.name })));
+  // Models downloaded from Hugging Face go together under their own heading
+  const option = (p) => el("option", { value: p.name, text: p.name });
+  const downloaded = config.profiles.filter((p) => p.local);
+  $("#profile").replaceChildren(...config.profiles.filter((p) => !p.local).map(option),
+    ...(downloaded.length ? [el("optgroup", { label: "Hugging Face" }, ...downloaded.map(option))] : []));
   $("#profile").value = config.active;
   if (document.activeElement !== $("#workspace")) $("#workspace").value = config.workspace;
   $("#workspace").title = config.workspace;
@@ -868,17 +872,24 @@ const gb = (bytes) => bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB`
   : bytes >= 1e6 ? `${Math.round(bytes / 1e6)} MB` : `${Math.ceil(bytes / 1e3)} KB`;
 const count = (n) => new Intl.NumberFormat("en", { notation: "compact" }).format(n);
 let downloading = false, repo = "", results = [];
+let downloadsOpen = false, lastDownload = null;
+const rate = (bytes) => bytes >= 1e6 ? `${(bytes / 1e6).toFixed(1)} MB/s` : `${Math.round(bytes / 1e3)} KB/s`;
 
 function activity({ loaded, download }) {
+  lastDownload = download;
+  if (downloadsOpen) paintDownloads(download);
+  $("#hub-downloads").textContent = download.running ? `Downloads · ${rate(download.speed)}` : "Downloads";
   $("#unload").hidden = !loaded.length;
   $("#unload").title = `Take out of memory: ${loaded.join(", ")}`;
   const percent = download.total ? Math.floor((download.done / download.total) * 100) : 0;
   $("#open-hub").textContent = download.running ? `Downloading ${percent}%` : "Hugging Face";
-  $("#hub-progress").hidden = !download.running;
+  $("#hub-progress").hidden = !download.running || downloadsOpen;  // the page already shows all of it
   $("#hub-label").textContent = `${download.label} · ${gb(download.done)} of ${gb(download.total)}`
+    + (download.speed ? ` · ${rate(download.speed)}` : "") + (download.eta != null ? ` · ${duration(download.eta)} left` : "")
     + (download.queued ? ` · ${download.queued} waiting` : "");
   $("#hub-fill").style.width = percent + "%";
   if (downloading && !download.running) {
+    if (!download.error) refresh();  // a model that arrived is now in the list
     hubError(download.error);
     if (download.error && !$("#hub").open) toast(download.error, true);
     if (repo) showFiles(repo);
@@ -906,8 +917,15 @@ function note(text) {
 }
 // Facts about a model, each in its own small box like a key name
 const chips = (parts) => el("div", { class: "facts" }, ...parts.filter(Boolean).map((text) => el("kbd", { text })));
+// The downloads page replaces the list while it is open; every other page of the window closes it
+function leaveDownloads() {
+  downloadsOpen = false;
+  $("#hub-dl").hidden = true;
+  $("#hub-list").hidden = false;
+}
 function showResults() {
   repo = "";
+  leaveDownloads();
   hubError("");
   $("#hub-head").hidden = true;
   $("#hub-search").hidden = false;
@@ -940,6 +958,7 @@ const download = (name) => async () => {
 };
 async function showFiles(id) {
   repo = id;
+  leaveDownloads();
   $("#hub-search").hidden = true;
   $("#hub-head").hidden = false;
   $("#hub-repo").textContent = id;
@@ -996,6 +1015,7 @@ $("#open-hub").onclick = () => {
 };
 const showMine = safe(async () => {
   repo = "";
+  leaveDownloads();
   searches++;
   hubError("");
   $("#hub-head").hidden = false;
@@ -1014,6 +1034,71 @@ const showMine = safe(async () => {
       showMine();
     } }))));
 });
+// Speed over the last seconds, one point per second
+function graph(history) {
+  const ns = "http://www.w3.org/2000/svg", top = Math.max(...history, 1);
+  const values = Array(Math.max(90 - history.length, 0)).fill(0).concat(history);
+  const points = values.map((v, i) => `${i},${(29 - (v / top) * 27).toFixed(1)}`).join(" ");
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 89 30");
+  svg.setAttribute("preserveAspectRatio", "none");
+  svg.setAttribute("class", "graph");
+  for (const [tag, attrs] of [["polygon", { points: `0,30 ${points} 89,30`, class: "area" }], ["polyline", { points, class: "line" }]]) {
+    const node = document.createElementNS(ns, tag);
+    for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+    svg.append(node);
+  }
+  return svg;
+}
+// A style attribute would be refused by the page's security policy; the property is not
+function bar(fraction) {
+  const fill = el("div");
+  fill.style.width = `${Math.min(Math.max(fraction, 0), 1) * 100}%`;
+  return el("div", { class: "track" }, fill);
+}
+const fileStates = { downloading: "Downloading", checking: "Checking", done: "Done", partial: "Partial", waiting: "Waiting" };
+const outcomes = { finished: "Finished", stopped: "Stopped", failed: "Failed" };
+function paintDownloads(d) {
+  const percent = d.total ? d.done / d.total : 0;
+  const section = (title, rows) => rows.length ? el("section", {}, el("h3", { text: title }), ...rows) : null;
+  const top = el("div", { class: "dl-top" }, ...[
+    el("div", { class: "dl-speed", text: d.running ? rate(d.speed) : "Nothing downloading" }),
+    d.running && el("div", { class: "dl-label", text: d.label }),
+    d.running && bar(percent),
+    d.running && chips([`${Math.floor(percent * 100)}%`, `${gb(d.done)} of ${gb(d.total)}`,
+      d.eta != null && `${duration(d.eta)} left`, `${duration(d.elapsed)} elapsed`,
+      d.average > 0 && `average ${rate(d.average)}`, d.peak > 0 && `peak ${rate(d.peak)}`,
+      d.queued > 0 && `${d.queued} waiting`]),
+    d.running && d.history.length > 1 && el("div", { class: "dl-graph" }, graph(d.history), el("small", { text: "Speed over the last 90 seconds" })),
+    d.running && el("button", { type: "button", class: "ghost", text: "Stop", onclick: safe(() => api("/api/hub/cancel", {})) }),
+  ].filter(Boolean));
+  const files = d.running ? d.files.map((f) => el("div", { class: "dl-row" },
+    el("div", {}, el("span", { text: f.name }), chips([fileStates[f.state] || f.state, `${gb(f.done)} of ${gb(f.size)}`])),
+    bar(f.size ? f.done / f.size : 0))) : [];
+  const waiting = d.jobs.filter((j) => j.state === "waiting").map((j) => el("div", { class: "dl-row" },
+    el("div", {}, el("span", { text: j.label }), chips([gb(j.total)]))));
+  const recent = d.recent.map((r) => el("div", { class: "dl-row" },
+    el("div", {}, el("span", { text: r.label }),
+      chips([outcomes[r.outcome] || r.outcome, gb(r.total), r.seconds && duration(r.seconds), r.average > 0 && `average ${rate(r.average)}`])),
+    ...(r.error ? [el("small", { class: "bad", text: r.error })] : [])));
+  $("#hub-dl").replaceChildren(...[top, section("Files", files), section("Waiting", waiting), section("Finished", recent)].filter(Boolean));
+}
+const showDownloads = safe(async () => {
+  repo = "";
+  searches++;
+  hubError("");
+  $("#hub-search").hidden = true;
+  $("#hub-head").hidden = false;
+  $("#hub-all").hidden = true;
+  $("#hub-readme").hidden = true;
+  $("#hub-repo").textContent = "Downloads";
+  $("#hub-list").hidden = true;
+  $("#hub-dl").hidden = false;
+  downloadsOpen = true;
+  paintDownloads(lastDownload || (await api("/api/activity")).download);
+});
+$("#hub-downloads").onclick = showDownloads;
+$("#hub-label").onclick = showDownloads;
 $("#hub-mine").onclick = showMine;
 $("#hub-close").onclick = () => $("#hub").close();
 $("#hub-back").onclick = showResults;

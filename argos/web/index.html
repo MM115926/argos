@@ -236,6 +236,7 @@
     </select>
     <button class="primary">Search</button>
     <button type="button" id="hub-mine" class="ghost">On this PC</button>
+    <button type="button" id="hub-downloads" class="ghost">Downloads</button>
   </form>
   <div id="hub-head" hidden>
     <button type="button" id="hub-back" class="ghost">Back</button><strong id="hub-repo"></strong>
@@ -244,8 +245,9 @@
   </div>
   <p id="hub-error" hidden></p>
   <ul id="hub-list"></ul>
+  <div id="hub-dl" hidden></div>
   <div id="hub-progress" hidden>
-    <span id="hub-label"></span><div class="track"><div id="hub-fill"></div></div>
+    <span id="hub-label" title="Show the details of the download"></span><div class="track"><div id="hub-fill"></div></div>
     <button type="button" id="hub-cancel" class="ghost">Stop</button>
   </div>
 </dialog>
