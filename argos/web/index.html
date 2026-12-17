@@ -230,11 +230,16 @@
       <option value="downloads">Most downloaded</option><option value="trendingScore">Trending</option>
       <option value="likes">Most liked</option><option value="lastModified">Recently updated</option>
     </select>
+    <select id="hub-size" aria-label="Model size">
+      <option value="">Any size</option><option value="s3">Up to 3B</option><option value="s8">3B – 8B</option>
+      <option value="s14">8B – 14B</option><option value="s35">14B – 35B</option><option value="big">Over 35B</option>
+    </select>
     <button class="primary">Search</button>
     <button type="button" id="hub-mine" class="ghost">On this PC</button>
   </form>
   <div id="hub-head" hidden>
     <button type="button" id="hub-back" class="ghost">Back</button><strong id="hub-repo"></strong>
+    <button type="button" id="hub-readme" class="ghost">README</button>
     <button type="button" id="hub-all" class="ghost"></button>
   </div>
   <p id="hub-error" hidden></p>

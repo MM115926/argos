@@ -19,8 +19,15 @@ svg .fill { fill: currentColor; stroke: none; }
 .icon { width: 16px; height: 16px; }
 .muted { color: var(--dim); }
 .grow { flex: 1; }
-.chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; }
-.chips kbd { padding: 1px 7px; font-size: 11px; }
+#hub-list li.readme-page { display: block; }
+.readme { line-height: 1.6; font-size: 13px; overflow-wrap: anywhere; }
+.readme p, .readme ul, .readme ol, .readme blockquote { margin: 0 0 10px; }
+.readme p { white-space: pre-wrap; }
+.readme ul, .readme ol { padding-left: 20px; list-style: revert; }
+.readme h3 { margin: 16px 0 8px; font-size: 15px; font-weight: 600; }
+.readme blockquote { padding-left: 12px; border-left: 2px solid var(--line-strong); color: var(--soft); }
+.facts { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; }
+.facts kbd { padding: 1px 7px; font-size: 11px; }
 kbd { font: 10.5px var(--mono); color: var(--dim); border: 1px solid var(--line-strong); border-radius: 5px; padding: 0 5px; }
 
 /* controls */

@@ -905,7 +905,7 @@ function note(text) {
   $("#hub-list").replaceChildren(el("li", { class: "empty-list", text }));
 }
 // Facts about a model, each in its own small box like a key name
-const chips = (parts) => el("div", { class: "chips" }, ...parts.filter(Boolean).map((text) => el("kbd", { text })));
+const chips = (parts) => el("div", { class: "facts" }, ...parts.filter(Boolean).map((text) => el("kbd", { text })));
 function showResults() {
   repo = "";
   hubError("");
@@ -915,7 +915,7 @@ function showResults() {
   $("#hub-list").replaceChildren(...results.map((m) => el("li", { class: "model", tabindex: "0",
     onclick: () => showFiles(m.id), onkeydown: (e) => e.key === "Enter" && showFiles(m.id) },
     el("div", {}, el("strong", { text: m.id }),
-      chips([m.params && `${m.params} parameters`, `↓ ${count(m.downloads)} downloads`, `♥ ${count(m.likes)}`, m.task, m.updated, m.gated && "gated: needs an account"])),
+      chips([m.params && `${m.params} parameters`, m.active && `${m.active} active`, `↓ ${count(m.downloads)} downloads`, `♥ ${count(m.likes)}`, m.task, m.updated, m.gated && "gated: needs an account"])),
     ...m.formats.map((f) => el("span", { class: "tag", text: f })))));
 }
 // Only the latest search may draw: an older, slower reply must not replace it
@@ -924,7 +924,7 @@ const searchHub = safe(async () => {
   const mine = ++searches;
   note("Searching…");
   try {
-    const found = (await api("/api/hub/search", { query: $("#hub-query").value, format: $("#hub-format").value, sort: $("#hub-sort").value })).models;
+    const found = (await api("/api/hub/search", { query: $("#hub-query").value, format: $("#hub-format").value, sort: $("#hub-sort").value, size: $("#hub-size").value })).models;
     if (mine !== searches) return;
     results = found;
     showResults();
@@ -944,16 +944,18 @@ async function showFiles(id) {
   $("#hub-head").hidden = false;
   $("#hub-repo").textContent = id;
   $("#hub-all").hidden = true;
+  $("#hub-readme").hidden = true;
   note("Reading the files…");
-  let files, params;
-  try { ({ files, params } = await api("/api/hub/files", { repo: id })); }
+  let files, params, active;
+  try { ({ files, params, active } = await api("/api/hub/files", { repo: id })); }
   catch (error) { return note(error.message); }
   if (repo !== id) return;
-  $("#hub-repo").replaceChildren(id, ...(params ? [" ", el("kbd", { text: `${params} parameters` })] : []));
+  $("#hub-repo").replaceChildren(id, ...[params && `${params} parameters`, active && `${active} active`]
+    .filter(Boolean).flatMap((text) => [" ", el("kbd", { text })]));
   $("#hub-all").hidden = false;
   $("#hub-all").textContent = `Download all (${gb(files.reduce((sum, f) => sum + f.size, 0))})`;
   $("#hub-all").onclick = download("");
-  $("#hub-list").replaceChildren(...files.map((file) => {
+  const rows = files.map((file) => {
     let action = el("button", { type: "button", text: "Download", onclick: download(file.name) });
     if (file.downloaded && file.usable) action = el("button", { type: "button", class: "primary", text: "Use", onclick: safe(async () => {
       try { await api("/api/hub/use", { repo: id, name: file.name }); }
@@ -966,7 +968,27 @@ async function showFiles(id) {
     return el("li", {}, el("div", {}, el("strong", { text: file.name }),
       chips([file.quant, gb(file.size), file.projector && "image projector"])),
       ...(file.format ? [el("span", { class: "tag", text: file.format })] : []), action);
-  }));
+  });
+  $("#hub-list").replaceChildren(...rows);
+  const readme = $("#hub-readme");
+  readme.hidden = false;
+  readme.textContent = "README";
+  readme.onclick = safe(async () => {
+    if (readme.textContent === "Files") {
+      readme.textContent = "README";
+      return $("#hub-list").replaceChildren(...rows);
+    }
+    readme.textContent = "Files";
+    note("Reading the README…");
+    let text;
+    try { text = (await api("/api/hub/readme", { repo: id })).text; }
+    catch (error) { return note(error.message); }
+    if (repo !== id || readme.textContent !== "Files") return;
+    const page = el("div", { class: "readme" });
+    markdown(page, text);
+    $("#hub-list").replaceChildren(text ? el("li", { class: "readme-page" }, page)
+      : el("li", { class: "empty-list", text: "This repository has no README." }));
+  });
 }
 $("#open-hub").onclick = () => {
   $("#hub").showModal();
@@ -978,6 +1000,7 @@ const showMine = safe(async () => {
   hubError("");
   $("#hub-head").hidden = false;
   $("#hub-all").hidden = true;
+  $("#hub-readme").hidden = true;
   $("#hub-repo").textContent = "On this PC";
   const { models } = await api("/api/hub/local", {});
   if (!models.length) return note("Nothing downloaded yet.");
@@ -995,7 +1018,7 @@ $("#hub-mine").onclick = showMine;
 $("#hub-close").onclick = () => $("#hub").close();
 $("#hub-back").onclick = showResults;
 $("#hub-search").onsubmit = (e) => { e.preventDefault(); searchHub(); };
-$("#hub-format").onchange = $("#hub-sort").onchange = searchHub;
+$("#hub-format").onchange = $("#hub-sort").onchange = $("#hub-size").onchange = searchHub;
 $("#hub-cancel").onclick = safe(() => api("/api/hub/cancel", {}));
 
 // -- vision ------------------------------------------------------------------

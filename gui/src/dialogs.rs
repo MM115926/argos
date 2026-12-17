@@ -69,6 +69,7 @@ enum HubView {
     #[default]
     Results,
     Files,
+    Readme,
     Mine,
 }
 
@@ -79,12 +80,16 @@ pub struct Hub {
     query: String,
     format: Option<&'static str>,
     sort: Option<&'static str>,
+    size: Option<&'static str>,
     view: HubView,
     repo: String,
     results: Vec<Value>,
     files: Vec<Value>,
     /// How many parameters the open repository's model has, as 7.6B
     params: String,
+    active: String,
+    /// The model card of the open repository, already parsed
+    readme: Option<Vec<crate::markdown::Block>>,
     local: Vec<Value>,
     note: String,
     searches: u64,
@@ -108,6 +113,8 @@ const FORMATS: [(&str, &str); 6] = [("gguf", "GGUF"), ("", "All formats"), ("saf
                                     ("mlx", "MLX"), ("onnx", "ONNX"), ("pytorch", "PyTorch")];
 const SORTS: [(&str, &str); 4] = [("downloads", "Most downloaded"), ("trendingScore", "Trending"),
                                   ("likes", "Most liked"), ("lastModified", "Recently updated")];
+const SIZES: [(&str, &str); 6] = [("", "Any size"), ("s3", "Up to 3B"), ("s8", "3B – 8B"), ("s14", "8B – 14B"),
+                                  ("s35", "14B – 35B"), ("big", "Over 35B")];
 
 fn gb(bytes: f64) -> String {
     if bytes >= 1e9 {
@@ -387,7 +394,7 @@ impl App {
         self.hub.error.clear();
         self.hub.note = "Searching…".into();
         let body = json!({"query": self.hub.query, "format": self.hub.format.unwrap_or("gguf"),
-                          "sort": self.hub.sort.unwrap_or("downloads")});
+                          "sort": self.hub.sort.unwrap_or("downloads"), "size": self.hub.size.unwrap_or("")});
         // Only the latest search may draw: an older, slower reply must not replace it
         self.api.call("/api/hub/search", Some(body), move |app, result| {
             if app.hub.searches != mine {
@@ -412,6 +419,8 @@ impl App {
         self.hub.repo = repo.clone();
         self.hub.files.clear();
         self.hub.params.clear();
+        self.hub.active.clear();
+        self.hub.readme = None;
         self.hub.note = "Reading the files…".into();
         self.api.call("/api/hub/files", Some(json!({"repo": repo})), move |app, result| {
             if app.hub.repo != repo || app.hub.view != HubView::Files {
@@ -421,7 +430,32 @@ impl App {
                 Ok(data) => {
                     app.hub.files = list(&data["files"]).to_vec();
                     app.hub.params = text(&data["params"]).to_owned();
+                    app.hub.active = text(&data["active"]).to_owned();
                     app.hub.note.clear();
+                }
+                Err(error) => app.hub.note = error,
+            }
+        });
+    }
+
+    fn show_readme(&mut self) {
+        let repo = self.hub.repo.clone();
+        self.hub.view = HubView::Readme;
+        self.hub.readme = None;
+        self.hub.note = "Reading the README…".into();
+        self.api.call("/api/hub/readme", Some(json!({"repo": repo})), move |app, result| {
+            if app.hub.repo != repo || app.hub.view != HubView::Readme {
+                return;
+            }
+            match result {
+                Ok(data) => {
+                    let value = text(&data["text"]);
+                    if value.is_empty() {
+                        app.hub.note = "This repository has no README.".into();
+                    } else {
+                        app.hub.readme = Some(crate::markdown::parse(value));
+                        app.hub.note.clear();
+                    }
                 }
                 Err(error) => app.hub.note = error,
             }
@@ -492,6 +526,8 @@ impl App {
             Search,
             Mine,
             Back,
+            ToFiles,
+            Readme,
             Files(String),
             Download(String),
             Use(String),
@@ -505,12 +541,13 @@ impl App {
             if self.hub.view == HubView::Results {
                 ui.horizontal(|ui| {
                     let query = ui.add(egui::TextEdit::singleline(&mut self.hub.query).hint_text("Search models…").margin(FIELD)
-                        .desired_width(ui.available_width() - 390.0));
+                        .desired_width(ui.available_width() - 520.0));
                     if query.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         todo = Some(Do::Search);
                     }
                     for (salt, chosen, options) in [("format", &mut self.hub.format, &FORMATS[..]),
-                                                    ("sort", &mut self.hub.sort, &SORTS[..])] {
+                                                    ("sort", &mut self.hub.sort, &SORTS[..]),
+                                                    ("size", &mut self.hub.size, &SIZES[..])] {
                         let current = chosen.unwrap_or(options[0].0);
                         let shown = options.iter().find(|o| o.0 == current).map_or("", |o| o.1);
                         egui::ComboBox::from_id_salt(salt).selected_text(shown).show_ui(ui, |ui| {
@@ -532,18 +569,26 @@ impl App {
             } else {
                 ui.horizontal(|ui| {
                     if ghost(ui, "Back").clicked() {
-                        todo = Some(Do::Back);
+                        todo = Some(if self.hub.view == HubView::Readme { Do::ToFiles } else { Do::Back });
                     }
                     let title = if self.hub.view == HubView::Mine { "On this PC" } else { self.hub.repo.as_str() };
                     ui.label(bold(title, 13.5));
-                    if self.hub.view == HubView::Files && !self.hub.params.is_empty() {
-                        kbd(ui, &format!("{} parameters", self.hub.params));
+                    if matches!(self.hub.view, HubView::Files | HubView::Readme) {
+                        if !self.hub.params.is_empty() {
+                            kbd(ui, &format!("{} parameters", self.hub.params));
+                        }
+                        if !self.hub.active.is_empty() {
+                            kbd(ui, &format!("{} active", self.hub.active));
+                        }
                     }
                     if self.hub.view == HubView::Files && !self.hub.files.is_empty() {
                         let total: f64 = self.hub.files.iter().filter_map(|f| f["size"].as_f64()).sum();
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ghost(ui, &format!("Download all ({})", gb(total))).clicked() {
                                 todo = Some(Do::Download(String::new()));
+                            }
+                            if ghost(ui, "README").clicked() {
+                                todo = Some(Do::Readme);
                             }
                         });
                     }
@@ -585,6 +630,9 @@ impl App {
                         let id = text(&m["id"]);
                         let mut parts = vec![format!("↓ {} downloads", compact(m["downloads"].as_f64().unwrap_or(0.0))),
                                              format!("♥ {}", compact(m["likes"].as_f64().unwrap_or(0.0)))];
+                        if !text(&m["active"]).is_empty() {
+                            parts.insert(0, format!("{} active", text(&m["active"])));
+                        }
                         if !text(&m["params"]).is_empty() {
                             parts.insert(0, format!("{} parameters", text(&m["params"])));
                         }
@@ -631,6 +679,11 @@ impl App {
                             }
                         });
                     },
+                    HubView::Readme => {
+                        if let Some(blocks) = &self.hub.readme {
+                            crate::markdown::show(ui, blocks, egui::Id::new("readme"));
+                        }
+                    }
                     HubView::Mine => for m in &self.hub.local {
                         let id = text(&m["id"]);
                         row(ui, id, vec![gb(m["size"].as_f64().unwrap_or(0.0))], &mut |ui| {
@@ -676,6 +729,11 @@ impl App {
                 self.hub.error.clear();
                 self.hub.note = if self.hub.results.is_empty() { "No models found.".into() } else { String::new() };
             }
+            Some(Do::ToFiles) => {
+                self.hub.view = HubView::Files;
+                self.hub.note.clear();
+            }
+            Some(Do::Readme) => self.show_readme(),
             Some(Do::Files(id)) => self.show_files(id),
             Some(Do::Download(name)) => self.download_file(name),
             Some(Do::Use(name)) => self.use_file(name),

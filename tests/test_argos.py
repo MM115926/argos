@@ -469,6 +469,38 @@ class Sight(Base):
         with mock.patch.object(hub, "_get", side_effect=requests.ConnectionError()):
             self.assertEqual(hubs.parameters("who/repo"), "")
 
+    def test_hub_filters_by_size_shows_active_parameters_and_the_model_card(self):
+        sent = {}
+        listed = [{"id": "a/Big-70B-A3B-GGUF", "gguf": {"total": 70e9}}, {"id": "a/Mid-7B-GGUF", "gguf": {"total": 7.6e9}},
+                  {"id": "a/Tiny-GGUF", "gguf": {"total": 1.5e9}}, {"id": "a/Unknown-GGUF"}]
+
+        def reply(url, params=None, token=""):
+            sent.update(params=params, url=url)
+            return mock.Mock(json=lambda: listed, content=b"---\nlicense: mit\n---\n# Title\n\n<div align=center>\n"
+                             b"![logo](a.png)\n</div>\nSee [the paper](http://x.example) and `code`.\n\n"
+                             b"<ul style=\"margin: 0;\"><li>item</li></ul>\n```\n<b>kept</b> [a](b)\n```\n", links={})
+
+        with mock.patch.object(hub, "_get", side_effect=reply):
+            self.assertEqual([m["id"] for m in hub.search("x", size="s8")], ["a/Mid-7B-GGUF"])
+            self.assertEqual([m["id"] for m in hub.search("x", size="s3")], ["a/Tiny-GGUF"])
+            self.assertEqual([m["id"] for m in hub.search("x", size="big")], ["a/Big-70B-A3B-GGUF"])
+            self.assertIn(("limit", 100), sent["params"])  # candidates are filtered here, so ask for more
+            self.assertEqual(len(hub.search("x", size="nonsense")), 4)
+            self.assertIn(("limit", 40), sent["params"])
+            card = hub.Hub(self.config).readme("who/repo")
+        self.assertEqual(card.split("\n")[0], "# Title")
+        self.assertNotIn("license", card)
+        self.assertNotIn("<div", card)
+        self.assertIn("item", card)
+        self.assertNotIn("<li", card)
+        self.assertIn("See the paper and `code`.", card)
+        self.assertIn("<b>kept</b> [a](b)", card)  # a code block is left as it is
+        missing = requests.HTTPError(response=mock.Mock(status_code=404))
+        with mock.patch.object(hub, "_get", side_effect=missing):
+            self.assertEqual(hub.Hub(self.config).readme("who/repo"), "")
+        self.assertEqual([hub.active(n) for n in ("Qwen4-35B-A3B-GGUF", "x/gemma-4-26B-A4B-it", "Qwen3-8B", "Llama-3.1-A")],
+                         ["3B", "4B", "", ""])
+
     def test_downloaded_model_is_served_and_unloaded(self):
         app = App(self.config)
         folder = app.hub.repo_folder("who/repo")

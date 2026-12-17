@@ -17,6 +17,7 @@ from . import __version__, applog, desktop, documents, local, mcp, memory, provi
 from .agent import Agent
 from .config import seal
 from .hub import Hub, search
+from .hub import active as hub_active
 from .skills import Skills
 from .tools import Backups, kill_tree
 
@@ -314,9 +315,12 @@ class App:
             self.unload()
         elif path == "/api/hub/search":
             return {"models": search(body.get("query", ""), body.get("format", ""), body.get("sort", ""),
-                                     self.hub.token())}
+                                     self.hub.token(), body.get("size", ""))}
+        elif path == "/api/hub/readme":
+            return {"text": self.hub.readme(body["repo"])}
         elif path == "/api/hub/files":
-            return {"files": self.hub.files(body["repo"]), "params": self.hub.parameters(body["repo"])}
+            return {"files": self.hub.files(body["repo"]), "params": self.hub.parameters(body["repo"]),
+                    "active": hub_active(body["repo"])}
         elif path == "/api/hub/download":
             self.hub.start(body["repo"], body.get("name", ""))
         elif path == "/api/hub/local":
