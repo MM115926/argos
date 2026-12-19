@@ -13,11 +13,13 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from .remote import Feed, Remote
-from . import __version__, applog, desktop, documents, local, mcp, memory, providers, sandbox, vision as vision_module
+from . import __version__, applog, desktop, documents, local, mcp, memory, overlay, providers, sandbox, vision as vision_module
+from . import voice as voice_module
 from .agent import Agent
 from .config import seal
 from .hub import Hub, search
 from .hub import active as hub_active
+from .reminders import Reminders
 from .skills import Skills
 from .tools import Backups, kill_tree
 
@@ -53,7 +55,16 @@ class App:
         self.queue = []  # messages from the phone not yet given to the model
         self.waiting = {}  # the same for this computer's window, which keeps its own list
         self.remote = Remote(self)
+        self.overlay = overlay.Overlay()
+        self.notices = []  # reminders that came due, for the windows
+        self.reminders = Reminders(config.home, self.remind)
         self.new_chat()
+        self.voice = voice_module.Voice(self)
+
+    def remind(self, text):
+        self.notices = [*self.notices[-19:], {"id": uuid.uuid4().hex[:8], "text": text, "time": time.time()}]
+        desktop.beep()
+        self.voice.announce(text)
 
     # -- windows -------------------------------------------------------------
     def presence(self, send):
@@ -101,11 +112,13 @@ class App:
         self.agent = Agent(self.config, self.skills, self.vision, self.llama, self.mcp, self.processes)
         self.agent.chat_id = self.chat_id
         self.agent.gap = self.take_queued
+        self.agent.reminders, self.agent.overlay = self.reminders, self.overlay
 
     def loaded(self):
         """What Argos can take out of memory."""
         names = ["chat model"] if self.llama.loaded else []
         names += [model for _, model in self.ollama]
+        names += ["voice"] if self.voice.worker else []
         return names + (self.vision.loaded() if self.vision else [])
 
     def unload(self):
@@ -121,6 +134,7 @@ class App:
             self.ollama.discard((url, model))
         if self.vision:
             self.vision.unload()
+        self.voice.stop()
 
     def stop_processes(self):
         for process, _, _ in self.processes.values():
@@ -132,6 +146,9 @@ class App:
 
     def close(self):
         """Nothing the agent started may outlive the app."""
+        self.voice.close()
+        self.overlay.close()
+        self.reminders.close()
         self.remote.stop()
         self.stop_processes()
         self.mcp.stop()
@@ -201,6 +218,7 @@ class App:
             "loaded": self.loaded(),
             "download": self.hub.status(),
             "vision": self.vision.status() if self.vision else None,
+            "voice": self.voice.status(),
             "busy": self.busy.locked(),
             "app": {**self.config.data["app"], "start_with_windows": desktop.autostart_enabled(),
                     "version": __version__, "data_folder": str(self.config.home)},
@@ -307,6 +325,10 @@ class App:
             disabled = set(config.data["disabled_skills"])
             config.data["disabled_skills"] = sorted(disabled - names if body["enabled"] else disabled | names)
             config.save()
+        elif path.startswith("/api/voice"):
+            return self.voice_action(path, body)
+        elif path == "/api/reminders/remove":
+            self.reminders.remove(str(body["id"]))
         elif path == "/api/vision/start":
             self.need_vision().start(body.get("source", "0"))
         elif path == "/api/vision/stop":
@@ -348,6 +370,32 @@ class App:
         else:
             raise LookupError
         return {}
+
+    def voice_action(self, path, body):
+        voice = self.voice
+        if path == "/api/voice":
+            voice.save(body)
+        elif path == "/api/voice/talk":
+            voice.talk(body.get("on") is True)
+        elif path == "/api/voice/listen":
+            voice.listen()
+        elif path == "/api/voice/hush":
+            voice.hush()
+        elif path == "/api/voice/dictate":
+            voice.dictate(body.get("on") is True)
+        elif path == "/api/voice/test":
+            voice.test()
+        elif path == "/api/voice/enroll":
+            voice.enroll(body.get("on") is True)
+        elif path == "/api/voice/forget":
+            voice.forget()
+        elif path == "/api/voice/download":
+            voice.download.start()
+        elif path == "/api/voice/cancel":
+            voice.download.cancel.set()
+        else:
+            raise LookupError
+        return voice.status()
 
     def settings(self, body):
         data = self.config.data
@@ -405,7 +453,7 @@ class App:
         agent.cancel.clear()
         run, events = self.feed.begin(len(agent.messages)), self.feed
         events.put({"type": "user", "run": run, "text": str(body.get("text", "")).strip()[:4000],
-                    "time": time.time()})
+                    "time": time.time(), **({"voice": True} if body.get("voice") else {})})
 
         def ask(call_id, tool, preview):
             waiting = [threading.Event(), "deny"]
@@ -453,16 +501,16 @@ class App:
             message = self.queue.pop(0)
             self.agent.steering.append((message["id"], message["text"], []))
 
-    def enqueue(self, text):
-        """A message from the phone: now if nothing is running, else after it."""
-        self.queue.append({"id": f"phone-{uuid.uuid4().hex}", "text": text})
+    def enqueue(self, text, voice=False):
+        """A message from the phone or the microphone: now if nothing is running, else after it."""
+        self.queue.append({"id": f"phone-{uuid.uuid4().hex}", "text": text, "voice": voice})
         self.next_queued()
 
     def next_queued(self):
         if not self.queue or self.busy.locked():
             return
         try:
-            self.start({"text": self.queue[0]["text"]})
+            self.start({k: self.queue[0][k] for k in ("text", "voice") if self.queue[0].get(k)})
         except ValueError:
             return  # someone else started first: it stays queued
         self.queue.pop(0)
@@ -618,8 +666,22 @@ def make_handler(app):
                 return app.stream(app.feed.run, forward)
             if url.path == "/api/state":
                 return self.reply(200, app.state())
+            if url.path == "/api/voice/watch":
+                self.close_connection = True
+                self.head(200, "application/x-ndjson")
+
+                def show(now):
+                    self.wfile.write(json.dumps(now, ensure_ascii=False).encode() + b"\n")
+                    self.wfile.flush()
+
+                try:
+                    return app.voice.watch(show)
+                except OSError:
+                    return  # the window was closed
+            if url.path == "/api/voice":
+                return self.reply(200, app.voice.status())
             if url.path == "/api/activity":
-                return self.reply(200, {"loaded": app.loaded(), "download": app.hub.status(),
+                return self.reply(200, {"notices": app.notices, "voice": app.voice.turn(), "loaded": app.loaded(), "download": app.hub.status(),
                                         "busy": app.busy.locked(), "run": app.feed.run})
             if url.path == "/api/vision/status" and app.vision:
                 return self.reply(200, app.vision.status())

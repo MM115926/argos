@@ -88,6 +88,12 @@ pub struct Swarm {
     energy: f32,
     swell: f32,
     burst: f32,
+    /// The voice: how loud it is now, the same smoothed, how much of the swarm wears its colour, and which
+    loud: f32,
+    sound: f32,
+    talking: bool,
+    tint: f32,
+    hue: usize,
     bolts: Vec<Bolt>,
     random: Random,
     last: f64,
@@ -108,12 +114,27 @@ impl Swarm {
             .collect();
         let goal: Vec<[f32; 3]> = (0..count).map(|i| shape(0, i, count)).collect();
         Swarm { particles, from: goal.clone(), goal, shape: 0, since: 0.0, angle: 0.0, phase: 0.0, mix: 1.0, born: 0.0,
-                clock: 0.0, energy: 0.0, swell: 0.0, burst: 0.0, bolts: Vec::new(), random, last: 0.0,
+                clock: 0.0, energy: 0.0, swell: 0.0, burst: 0.0,
+                loud: 0.0, sound: 0.0, talking: false, tint: 0.0, hue: 3, bolts: Vec::new(), random, last: 0.0,
                 settled: false, sprites: None }
     }
 
     pub fn burst(&mut self) {
         self.swell = 1.0;
+    }
+
+    /// Whose turn it is to talk and how loud it sounds (0 to 1).
+    pub fn voice(&mut self, turn: &str, level: f32) {
+        let hue = match turn {
+            "listening" => Some(3),
+            "thinking" => Some(2),
+            "speaking" => Some(0),
+            "asking" => Some(1),
+            _ => None,
+        };
+        self.talking = hue.is_some();
+        self.hue = hue.unwrap_or(self.hue);
+        self.loud = if self.talking { level } else { 0.0 };
     }
 
     fn target(&self, i: usize) -> [f32; 3] {
@@ -138,6 +159,8 @@ impl Swarm {
     fn step(&mut self, dt: f32, busy: bool) {
         self.clock += dt;
         self.energy += (if busy { 1.0 } else { 0.0 } - self.energy) * 0.025;
+        self.sound += (self.loud - self.sound) * if self.loud > self.sound { 0.5 } else { 0.16 };
+        self.tint += (if self.talking { 0.85 } else { 0.0 } - self.tint) * 0.08;
         self.swell *= (-dt * 3.0).exp();
         self.burst += (self.swell - self.burst) * 0.12;
         self.since += dt;
@@ -252,11 +275,12 @@ impl Swarm {
         let (cos, sin) = (self.angle.cos(), self.angle.sin());
         let tilt = 0.45 + (self.clock * 0.4).sin() * 0.35;
         let (ct, st) = (tilt.cos(), tilt.sin());
-        let beat = 1.0 + self.phase.sin() * (0.02 + self.energy * 0.04) + self.burst * 0.16;
+        let beat = 1.0 + self.phase.sin() * (0.02 + self.energy * 0.04) + self.burst * 0.16 + self.sound * 0.22;
 
         // glowing heart: additive (alpha 0 in premultiplied colours)
-        let reach = radius * (0.75 + self.energy * 0.35) * beat;
-        let rings = [(0.0, [255.0, 214.0, 150.0], 0.34 + self.energy * 0.25),
+        let reach = radius * (0.75 + self.energy * 0.35 + self.sound * 0.5) * beat;
+        let core = if self.tint > 0.5 { COLORS[self.hue].map(f32::from) } else { [255.0, 214.0, 150.0] };
+        let rings = [(0.0, core, (0.34 + self.energy * 0.25 + self.sound * 0.4).min(0.9)),
                      (0.35, [255.0, 92.0, 138.0], 0.10),
                      (1.0, [72.0, 214.0, 255.0], 0.0)];
         let mut mesh = Mesh::default();
@@ -289,7 +313,9 @@ impl Swarm {
             let y = p.at[1] * ct - z0 * st;
             let z = p.at[1] * st + z0 * ct;
             let depth = 2.6 / (2.6 + z);
-            let mut at = center + vec2(x, y) * (radius * depth * beat);
+            // Each word runs through the swarm as a wave, from the centre out
+            let wave = 1.0 + self.sound * 0.4 * (x.hypot(y) * 7.0 - self.clock * 13.0 + p.phase * 0.4).sin();
+            let mut at = center + vec2(x, y) * (radius * depth * beat * wave);
             if let (Some(pointer), true) = (pointer, big) {
                 let away = at - pointer;
                 let d = away.length().max(1.0);
@@ -297,11 +323,12 @@ impl Swarm {
                 at += away / d * push;
             }
             dots.push(at);
-            let s = (if big { size * 0.028 } else { size * 0.13 }) * depth * depth;
+            let s = (if big { size * 0.028 } else { size * 0.13 }) * depth * depth * (1.0 + self.sound * 0.6);
             let alpha = (0.25 + depth * depth * 0.55).min(1.0) * self.born * fade(at);
             let v = (alpha * 255.0) as u8;
             let tint = Color32::from_rgba_premultiplied(v, v, v, 0);
-            meshes[p.color].add_rect_with_uv(Rect::from_center_size(at, vec2(s, s)),
+            let color = if p.phase / TAU < self.tint { self.hue } else { p.color };
+            meshes[color].add_rect_with_uv(Rect::from_center_size(at, vec2(s, s)),
                                              Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
         }
         for mesh in meshes {

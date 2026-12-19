@@ -15,6 +15,7 @@ use crate::chat::{Entry, Item, Tool};
 use crate::dialogs::{Confirm, Hub, ProfileForm, SettingsDialog};
 use crate::panels::{Logs, Vision};
 use crate::swarm::Swarm;
+use crate::voice::Voice;
 
 pub fn text(value: &Value) -> &str {
     value.as_str().unwrap_or("")
@@ -150,6 +151,7 @@ pub struct App {
     pub hero: Swarm,
     pub small: Swarm,
     pub mini: Swarm,
+    pub voice: Voice,
 
     next_activity: Instant,
     asking_activity: bool,
@@ -171,9 +173,11 @@ impl App {
             toast: None, confirm: None, profile: None, hub: Hub::default(), settings: SettingsDialog::default(),
             logs: Logs::default(), vision: Vision::default(), shot: None,
             hero: Swarm::new(1300), small: Swarm::new(110), mini: Swarm::new(90),
+            voice: Voice::default(),
             next_activity: Instant::now(), asking_activity: false, focused: true,
         };
         app.api.presence();
+        app.api.follow_voice();
         app.refresh_then(true, |_| {});
         app
     }
@@ -285,6 +289,8 @@ impl App {
             }
         }
         self.settings.step_limit = self.option("step_limit").to_string();
+        let voice = self.state["voice"].take();
+        self.voice_status(voice);
         self.phone_picture();
         if !self.state["vision"].is_null() {
             let status = self.state["vision"].clone();
@@ -718,6 +724,7 @@ impl App {
             app.asking_activity = false;
             let Ok(data) = result else { return };
             app.activity(&data["loaded"], &data["download"]);
+            app.voice_notices(&data["notices"]);
             if app.streaming {
                 return;
             }

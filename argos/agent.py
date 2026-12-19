@@ -153,7 +153,7 @@ def recall(messages, query="", message=0, offset=0, limit=8000):
     return "\n\n".join(found)[:limit] or "Nothing matches: try fewer or different words"
 
 
-def system_prompt(workspace, context, skills, tools, custom=""):
+def system_prompt(workspace, context, skills, tools, custom="", spoken=False):
     workspace = Path(workspace)
     text = (
         "You are Argos, a coding agent working on the user's PC (Windows, PowerShell). "
@@ -169,6 +169,9 @@ def system_prompt(workspace, context, skills, tools, custom=""):
     )
     if "look" in tools:
         text += "Use the look tool when you need to see what is in front of the camera.\n"
+    if spoken:
+        text += "The user may be speaking: guess what was meant when a word looks misheard. Your replies may be " \
+                "read aloud, so begin them with one or two short plain sentences and leave the details for after.\n"
     if "screen" in tools:
         text += "Use the screen tool when you need to see the user's monitors.\n"
     for name in ("ARGOS.md", "AGENTS.md", "CLAUDE.md"):
@@ -267,6 +270,7 @@ class Agent:
         self.always = set()
         self.cancel = threading.Event()
         self.steering = deque()
+        self.reminders = self.overlay = None  # for the remind and point tools
         self.gap = lambda: None  # called between commands, to take in what is queued
         self.detach, self.announce = threading.Event(), set()
 
@@ -289,6 +293,8 @@ class Agent:
                        sees=bool(self.config.profile().get("vision")),
                        sandboxed=bool(data.get("sandbox")), processes=self.processes)
         box.detach, box.announce = self.detach, self.announce
+        box.reminders, box.overlay = self.reminders, self.overlay
+        box.rings = data["voice"]["overlay"]
         return box
 
     def run(self, text, images, emit, ask):
@@ -336,7 +342,8 @@ class Agent:
             if any(s["name"] == name for s in active):
                 text = f"{box.run('skill', {'name': name})[0]}\n\n# Request\n{rest or 'Follow the skill.'}"
 
-        available = {"look": self.vision, "screen": self.vision or box.sees, "skill": active}
+        available = {"look": self.vision, "screen": self.vision or box.sees, "skill": active, "remind": self.reminders,
+                     "point": self.overlay and (self.vision or box.sees)}
         available["computer"] = box.sees or bool(self.vision)  # without sight, the text on the screen gives the places
         available["task"] = available["memory"] = not self.helper
         if box.sandboxed:
@@ -348,7 +355,8 @@ class Agent:
                 emit({"type": "notice", "text": error})
         own = self.config.home / "instructions.md"
         system = system_prompt(box.workspace, context, active, {s["name"] for s in specs},
-                               own.read_text(encoding="utf-8", errors="replace") if own.is_file() else "")
+                               own.read_text(encoding="utf-8", errors="replace") if own.is_file() else "",
+                               self.config.data["voice"]["enabled"])
         if not self.helper:
             system += memory.prompt(self.config.home, self.chat_id)
         if box.sandboxed:

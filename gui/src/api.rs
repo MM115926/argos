@@ -106,6 +106,26 @@ impl Api {
         });
     }
 
+    /// What the voice hears and says, as it happens; it starts again when the server cuts it.
+    pub fn follow_voice(&self) {
+        let api = self.clone();
+        std::thread::spawn(move || loop {
+            match api.open("/api/voice/watch", None) {
+                Ok(response) => {
+                    for line in BufReader::new(response.into_reader()).lines() {
+                        let Ok(line) = line else { break };
+                        if let Ok(now) = serde_json::from_str::<Value>(&line) {
+                            api.post(move |app| app.voice_live(now));
+                        }
+                    }
+                }
+                Err(error) if error == "Forbidden" => return,
+                Err(_) => {}
+            }
+            std::thread::sleep(Duration::from_millis(1500));
+        });
+    }
+
     /// Tells the server a window is open; it closes itself when the last one goes away.
     pub fn presence(&self) {
         let api = self.clone();

@@ -11,6 +11,7 @@ mod panels;
 mod side;
 mod swarm;
 mod theme;
+mod voice;
 
 use eframe::egui;
 

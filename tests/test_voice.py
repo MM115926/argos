@@ -1,0 +1,483 @@
+"""Voice without a microphone, speakers or models: the sound process is replaced."""
+import io
+import json
+import tarfile
+import time
+import unittest
+from unittest import mock
+
+import numpy as np
+
+from argos import echo, ears, instant, overlay, speech, voice
+from argos.phrases import Phrases
+from argos.server import App
+from argos.sound import BLOCK, RATE
+from argos.tools import ToolError, Toolbox
+from tests.test_argos import Base, FakeModel
+
+
+def until(condition, seconds=5):
+    end = time.monotonic() + seconds
+    while not condition():
+        if time.monotonic() > end:
+            raise AssertionError("it never happened")
+        time.sleep(0.01)
+
+
+class FakeWorker:
+    def __init__(self, folder, home, on_event):
+        self.on_event, self.orders = on_event, []
+
+    def start(self):
+        pass
+
+    def call(self, method, *args):
+        self.orders.append((method, *args))
+        if method == "load":
+            self.on_event("ready", 0.1)
+        if method == "listen":
+            self.on_event("microphone", args[0])
+
+    def close(self):
+        pass
+
+    def said(self):
+        return [order[2] for order in self.orders if order[0] == "say"]
+
+
+class Talking(Base):
+    def setUp(self):
+        super().setUp()
+        self.model = FakeModel()
+        self.addCleanup(self.model.close)
+        self.config.data["profiles"] = [{"name": "Test", "type": "openai", "url": self.model.url + "/v1",
+                                         "model": "m", "context": 32000}]
+        self.config.data["active"] = "Test"
+        self.config.data["voice"].update(shortcut="", overlay=False)
+        for patch in (mock.patch("argos.ears.Worker", FakeWorker), mock.patch("argos.speech.installed", return_value=True),
+                      mock.patch.object(speech.Download, "missing", return_value=[]),
+                      mock.patch.object(instant.Apps, "list", return_value=[("Notepad", "note"), ("Visual Studio Code", "code")]),
+                      mock.patch("argos.sound.devices", return_value=["One", "Two"]), mock.patch("argos.desktop.beep")):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.app = App(self.config)
+        self.addCleanup(self.app.close)
+        self.voice = self.app.voice
+        self.voice.save({"enabled": True})
+        self.worker = self.voice.worker
+        self.spoken = self.worker.said
+
+    def hear(self, text, held=False, same=None):
+        self.voice._event("speech", True)
+        self.voice._event("heard", text, 0.0, same, held)
+        self.voice._event("speech", False)
+
+    def finish_speaking(self):
+        for number, text in list(self.voice.speaking.items()):
+            self.voice._event("saying", number, text)
+            self.voice._event("said", number)
+
+    def test_only_what_is_said_to_it_counts(self):
+        with mock.patch.object(self.app, "enqueue") as asked:
+            self.hear("We should delete the old project tomorrow.")
+            self.hear("What time is it?")
+            asked.assert_not_called()
+            self.assertEqual(self.spoken(), [])
+            self.hear("Argos, fix the tests.")
+            asked.assert_called_once_with("fix the tests.", voice=True)
+            self.hear("Explain this.", held=True)  # with the button there is no need for its name
+            self.assertEqual(asked.call_count, 2)
+            self.hear("Argos.")
+            self.assertEqual(self.voice.turn(), "listening")
+            self.hear("Now list the files.")
+            self.assertEqual(asked.call_args.args, ("Now list the files.",))
+
+    def test_the_reply_is_read_aloud_without_code(self):
+        self.model.openai("It **works**. See [the docs](http://x.test/a).\n```python\nprint(1)\n```\nBye for now.")
+        self.hear("Argos, check it")
+        until(lambda: "Bye for now." in self.spoken())
+        until(lambda: not self.app.busy.locked())
+        said = " ".join(self.spoken())
+        self.assertIn("It works. See the docs.", said)
+        self.assertNotIn("print", said)
+        self.assertIn(self.voice.phrases.reply("finished"), said)
+        self.finish_speaking()
+        self.assertEqual(self.voice.turn(), "listening")  # the user can answer at once
+
+    def test_typed_requests_are_answered_in_silence(self):
+        self.model.openai("Quiet answer.")
+        self.app.enqueue("hello")
+        until(lambda: self.model.requests and not self.app.busy.locked())
+        time.sleep(0.3)
+        self.assertEqual(self.spoken(), [])
+
+    def test_a_permission_needs_a_whole_spoken_yes(self):
+        self.model.openai(calls=[("write_file", {"path": "a.txt", "content": "x"})])
+        self.model.openai("Written.")
+        self.hear("Argos, write it")
+        until(lambda: self.voice.permission)
+        self.assertEqual(self.voice.turn(), "asking")
+        self.hear("Yes, I told him that yesterday.")
+        self.hear("Maybe.")
+        self.hear("Yes.")  # it is still asking: this is its own voice
+        self.assertFalse((self.work / "a.txt").exists())
+        self.assertTrue(self.voice.permission)
+        self.finish_speaking()
+        self.hear("Yes.")
+        until(lambda: (self.work / "a.txt").exists())
+        until(lambda: not self.app.busy.locked())
+
+    def test_a_permission_can_be_refused_and_silence_is_not_a_yes(self):
+        self.model.openai(calls=[("write_file", {"path": "a.txt", "content": "x"})])
+        self.model.openai("Fine.")
+        self.hear("Argos, write it")
+        until(lambda: self.voice.permission)
+        self.finish_speaking()
+        self.hear("No.")
+        until(lambda: not self.app.busy.locked())
+        self.assertFalse((self.work / "a.txt").exists())
+        self.finish_speaking()
+        self.voice._confirm("Delete. Are you sure?", mock.Mock())
+        self.voice.question[1] = 0
+        until(lambda: self.voice.question is None)
+
+    def test_stop_works_over_its_own_voice(self):
+        self.voice.say("There are three folders and everything works.")
+        number, text = next(iter(self.voice.speaking.items()))
+        self.voice._event("saying", number, text)
+        self.hear("There are three folders")  # its own echo
+        self.assertTrue(self.voice.speaking)
+        with mock.patch.object(self.app, "stop") as stop, mock.patch.object(self.app, "busy") as busy:
+            busy.locked.return_value = True
+            self.voice._event("speech", True)
+            self.voice._event("partial", "There are three folders stop")
+            stop.assert_called_once()
+        self.assertIn(("hush",), self.worker.orders)
+
+    def test_its_own_words_are_taken_off_the_start(self):
+        self.voice.spoken.append([time.monotonic(), {"i", "could", "not", "do", "that"}])
+        with mock.patch.object(self.app, "enqueue") as asked:
+            self.hear("I could not do that. Argos, try again with more memory.")
+            asked.assert_called_once_with("try again with more memory.", voice=True)
+
+    def test_stop_followed_by_more_words_while_it_works(self):
+        with mock.patch.object(self.app, "stop") as stop, mock.patch.object(self.app, "busy") as busy:
+            busy.locked.return_value = True
+            self.hear("Stop, don't do that!")
+            stop.assert_called_once()
+
+    def test_commands_start_before_the_sentence_ends(self):
+        done = []
+        with mock.patch.object(instant.Instant, "_open", lambda s, v, say: done.append(v["name"])), \
+                mock.patch.object(instant.Instant, "_type", lambda s, v, say: done.append(v["text"])):
+            self.voice._event("speech", True)
+            self.voice._event("partial", "Argos, open notepad and")
+            self.voice._event("partial", "Argos, open notepad and type")
+            self.assertEqual(done, [])
+            self.voice._event("partial", "Argos, open notepad and type hello")
+            until(lambda: done == ["notepad"])
+            self.voice._event("heard", "Argos, open notepad and type hello world.", 0.0, None, False)
+            until(lambda: len(done) == 2)
+            self.assertEqual(done, ["notepad", "hello world"])  # not opened twice
+
+    def test_orders_run_in_the_order_they_were_said(self):
+        done = []
+
+        def slow(values, say):
+            time.sleep(0.2)
+            done.append("open")
+
+        self.voice.instant._open, self.voice.instant._type = slow, lambda values, say: done.append("type")
+        self.hear("Argos, open notepad.")
+        self.hear("Argos, type hello.")
+        until(lambda: done == ["open", "type"])
+
+    def test_risky_commands_never_start_early(self):
+        with mock.patch.object(self.voice.instant, "run") as run:
+            self.voice._event("speech", True)
+            for _ in range(3):
+                self.voice._event("partial", "Argos, press shift+delete and then go on")
+            time.sleep(0.1)
+            run.assert_not_called()
+
+    def test_another_voice_is_ignored_when_it_knows_the_users(self):
+        (self.config.home / "voice-print.json").write_text("[1.0]", encoding="utf-8")
+        self.voice.save({"only_me": True})
+        with mock.patch.object(self.app, "enqueue") as asked:
+            self.hear("Argos, send it", same=0.3)
+            asked.assert_not_called()
+            self.hear("Argos, send it", same=0.9)
+            asked.assert_called_once()
+        self.voice.forget()
+        with self.assertRaisesRegex(ValueError, "Teach it"):
+            self.voice.save({"only_me": True})
+
+    def test_reminders_are_set_by_voice_and_said_when_due(self):
+        self.hear("Argos, remind me in 5 minutes to call Ana.")
+        until(lambda: self.app.reminders.list())
+        self.assertEqual(self.app.reminders.list()[0]["text"], "call Ana")
+        self.app.reminders.add(1, "stretch")
+        until(lambda: any("stretch" in s for s in self.spoken()))
+        self.assertEqual(self.app.notices[-1]["text"], "stretch")
+        self.assertEqual(len(json.loads((self.config.home / "reminders.json").read_text(encoding="utf-8"))), 1)
+
+    def test_the_microphone_is_closed_when_nobody_needs_it(self):
+        self.voice.save({"wake": False})
+        until(lambda: not self.voice.microphone)
+        self.voice.talk(True)
+        self.assertTrue(self.voice.microphone)
+        self.assertIn(("hold", True), self.worker.orders)
+        self.voice.talk(False)
+        self.hear("What time is it?", held=True)
+        until(lambda: not self.voice.microphone)
+        until(lambda: self.spoken())
+
+    def test_dictation_types_everything_until_told_to_stop(self):
+        with mock.patch("argos.control.keyboard") as keyboard:
+            self.voice.dictate(True)
+            self.hear("Dear Ana, I will be late.")
+            until(lambda: keyboard.called)
+            keyboard.assert_called_once_with("type", "Dear Ana, I will be late. ")
+            self.hear("Stop.")
+            self.assertFalse(self.voice.dictating)
+
+    def test_settings_are_checked(self):
+        self.voice.save({"voice": 99, "speed": 9, "speak": "shout", "language": "ES-es!", "shortcut": "ctrl+alt+j"})
+        saved = self.config.data["voice"]
+        self.assertEqual((saved["voice"], saved["speed"], saved["speak"], saved["language"], saved["shortcut"]),
+                         (9, 1.8, "voice", "ese", "ctrl+alt+j"))
+        with self.assertRaises(ValueError):
+            self.voice.save({"shortcut": "j"})
+        self.assertEqual(self.app.state()["voice"]["turn"], "waiting")
+        with self.assertRaises(LookupError):
+            self.app.action("/api/voice/nothing", {})
+
+
+class Sentences(Base):
+    def setUp(self):
+        super().setUp()
+        self.events, self.texts = [], iter(())
+        self.sound = np.ones(BLOCK, np.float32) * 0.1
+        self.listener = ears.Listener(lambda block: block.max() > 0, lambda samples: self.text,
+                                      Phrases(self.config.home), lambda *e: self.events.append(e), wait=True)
+
+    def feed(self, voice, seconds):
+        for _ in range(round(seconds * RATE / BLOCK)):
+            self.listener.feed(self.sound * voice)
+            if any(e[0] == "heard" for e in self.events):
+                return
+
+    def silence_needed(self, text):
+        self.text, self.events[:] = text, []
+        self.feed(1, 1)
+        for count in range(100):
+            self.listener.feed(self.sound * 0)
+            if any(e[0] == "heard" for e in self.events):
+                return count * BLOCK / RATE
+        self.fail("the sentence never ended")
+
+    def test_a_command_ends_sooner_than_an_unfinished_sentence(self):
+        self.assertLess(self.silence_needed("Next tab."), 0.4)
+        self.assertLess(self.silence_needed("Explain the project."), 0.8)
+        self.assertGreater(self.silence_needed("Explain the"), 1.1)
+
+    def test_the_sound_from_before_the_voice_was_noticed_is_kept(self):
+        self.text = "Next tab."
+        self.feed(0, 1)
+        self.feed(1, 0.5)
+        self.feed(0, 1)
+        heard = next(e for e in self.events if e[0] == "heard")
+        self.assertGreater(len(heard[3]) / RATE, 0.9)
+
+    def test_holding_the_button_ignores_pauses(self):
+        self.text = "First. Second."
+        self.listener.hold(True)
+        self.feed(1, 0.5)
+        self.feed(0, 3)
+        self.feed(1, 0.5)
+        self.assertFalse([e for e in self.events if e[0] == "heard"])
+        self.listener.hold(False)
+        self.assertEqual([e[1] for e in self.events if e[0] == "heard"], ["First. Second."])
+
+    def test_numbers_are_read_several_times(self):
+        ear = ears.Ears(self.config.home, self.config.home, lambda *e: None)
+        with mock.patch.object(ear, "decode_all", return_value=["in 20 minutes", "in 20 minutes", "in 2 minutes",
+                                                                "in 20 minutes"]) as again:
+            self.assertEqual(ear.certain(np.zeros(RATE, np.float32), "in 2 minutes"), "in 20 minutes")
+            self.assertEqual(ear.certain(np.zeros(RATE, np.float32), "no figures"), "no figures")
+            again.assert_called_once()
+
+
+class Sounds(unittest.TestCase):
+    def test_its_own_voice_is_taken_out_and_the_users_stays(self):
+        rng = np.random.default_rng(0)
+        count = RATE * 8
+        shape = np.convolve(rng.normal(size=count), np.ones(6) / 6, "same")
+        played = (shape * (0.1 + 0.1 * np.sin(np.arange(count) / 2500))).astype(np.float32)
+        delay = RATE // 12
+        heard = np.concatenate([np.zeros(delay), played])[:count].astype(np.float32) * 0.7
+        user = np.zeros(count, np.float32)
+        user[RATE * 6:RATE * 7] = 0.2 * np.sin(np.arange(RATE) * 0.3)
+        now = [50.0]
+        cancel, out = echo.Echo(lambda: now[0]), []
+        for start in range(0, count - BLOCK, BLOCK):
+            cancel.play(played[start:start + BLOCK], 50 + start / RATE)
+            now[0] = 50 + (start + BLOCK) / RATE
+            out.append(cancel.clean((heard + user)[start:start + BLOCK])[0])
+        out = np.concatenate(out)
+
+        def power(x):
+            return float(np.mean(x ** 2))
+
+        alone, both = slice(RATE * 4, RATE * 6), slice(RATE * 6, RATE * 7)
+        self.assertLess(power(out[alone]), power(heard[alone]) / 30)
+        self.assertLess(power(out[both] - user[both]), power(user[both]) / 5)
+
+    def test_nothing_is_changed_while_it_is_silent(self):
+        block = np.random.default_rng(1).normal(size=BLOCK).astype(np.float32)
+        out, loud = echo.Echo().clean(block)
+        np.testing.assert_array_equal(out, block)
+        self.assertEqual(loud, 0.0)
+
+    def test_replies_are_cut_where_a_person_would_breathe(self):
+        reader, out = voice.Reader(), []
+        for piece in ("The file server.py has ver", "sion 3.5 now. And it", " works!\n- **One** thing\n| a | b |\n", "End"):
+            out += reader.add(piece)
+        out += reader.add("", end=True)
+        self.assertEqual(out, ["The file server.py has version 3.5 now.", "And it works!", "One thing", "End"])
+        self.assertTrue(reader.skipped)
+        self.assertEqual(voice.plain("# See https://example.com/a/b?c=1 \U0001F600 `x`"), "See example.com x")
+
+
+class Commands(Base):
+    def setUp(self):
+        super().setUp()
+        self.asked = []
+        self.instant = instant.Instant(Phrases(self.config.home), lambda text, do: self.asked.append((text, do)) or text,
+                                       mock.Mock(), mock.Mock())
+        self.instant.apps.found = [("Notepad", "n"), ("Visual Studio Code", "c"), ("Visual Studio 2026", "v"), ("Word", "w")]
+
+    def test_apps_are_found_by_part_of_their_name(self):
+        find = self.instant.apps.find
+        self.assertEqual(find("word")[1], "w")
+        self.assertEqual(find("studio code")[1], "c")
+        self.assertEqual(find("Notpad")[1], "n")
+        self.assertIsNone(find("the project and fix it"))
+        with self.assertRaises(instant.NotHere):
+            self.instant.run("open", {"name": "the project and fix it"})
+
+    def test_nothing_is_typed_if_the_app_does_not_come_to_the_front(self):
+        with mock.patch("argos.instant.subprocess.Popen"), mock.patch("argos.windows.listing", return_value=[]), \
+                mock.patch("argos.windows.arrives", return_value=False) as arrives, \
+                mock.patch("argos.control.keyboard") as keyboard:
+            self.assertIn("has not come to the front", self.instant.run("open", {"name": "word"}))
+            self.instant.run("type", {"text": "private"})
+            self.instant.run("save", {})
+            keyboard.assert_not_called()
+            arrives.return_value, self.instant.lost = True, float("-inf")
+            self.assertEqual(self.instant.run("open", {"name": "word"}), "Opening Word.")
+            self.instant.run("type", {"text": "hello"})
+            keyboard.assert_called_once()
+
+    def test_a_risky_button_is_asked_about_and_two_alike_are_not_guessed(self):
+        items = [{"name": n, "type": "Button", "x": 1, "y": 2} for n in ("Delete", "Save", "Open", "Open")]
+        with mock.patch("argos.instant._control", side_effect=lambda name: [i for i in items if i["name"] == name]), \
+                mock.patch("argos.control.perform") as click:
+            self.assertIn("Are you sure", self.instant.run("click", {"name": "Delete"}))
+            click.assert_not_called()
+            self.asked[0][1]()
+            click.assert_called_once()
+            self.instant.run("click", {"name": "Save"})
+            self.assertEqual(click.call_count, 2)
+            self.assertIn("2", self.instant.run("click", {"name": "Open"}))
+            self.assertEqual(click.call_count, 2)
+
+    def test_keys_that_close_or_delete_are_asked_about(self):
+        with mock.patch("argos.control.keyboard") as keyboard:
+            self.instant.run("press", {"name": "alt f4"})
+            keyboard.assert_not_called()
+            self.instant.run("press", {"name": "Control S"})
+            keyboard.assert_called_once_with("key", "ctrl+s")
+
+    def test_its_own_window_is_left_alone(self):
+        with mock.patch("argos.control.keyboard", side_effect=ValueError("own")):
+            self.assertEqual(self.instant.run("type", {"text": "yes"}), self.instant.phrases.reply("own_window"))
+
+
+class SpeechModels(Base):
+    def test_an_archive_is_unpacked_whole_and_never_outside(self):
+        with mock.patch("argos.speech.folder", return_value=self.config.home / "speech"):
+            download = speech.Download(self.config.home)
+        download.folder.mkdir()
+        name = "supertonic3.tar.bz2"
+
+        def pack(path):
+            with tarfile.open(download.folder / name, "w:bz2") as out:
+                info = tarfile.TarInfo(path)
+                info.size = 2
+                out.addfile(info, io.BytesIO(b"ok"))
+
+        pack("long-name/voice.bin")
+        download._fetch(name)
+        self.assertEqual((download.folder / "supertonic3" / "voice.bin").read_bytes(), b"ok")
+        self.assertFalse((download.folder / name).exists())
+        self.assertNotIn(name, download.missing())
+        self.assertEqual(download.status()["done"], speech.FILES[name][0])
+        pack("../../outside.txt")
+        with self.assertRaises(tarfile.TarError):
+            download._unpack(download.folder / name)
+        self.assertFalse((self.config.home.parent / "outside.txt").exists())
+
+
+class Guide(Base):
+    def setUp(self):
+        super().setUp()
+        self.toolbox = Toolbox(self.work, self.config.home, self.skills, sees=True)
+        self.toolbox.overlay = overlay.Overlay()
+        self.sent = []
+        self.toolbox.overlay._send = lambda *order: self.sent.append(order) or True
+
+    def test_it_points_without_touching(self):
+        with mock.patch("argos.screen.monitors", return_value=[(0, 0, 3840, 2160)]), \
+                mock.patch("argos.control.perform") as touched:
+            self.toolbox.run("point", {"monitor": 1, "x": 100, "y": 50, "width": 40, "height": 10, "text": "Here"})
+            touched.assert_not_called()
+        self.assertEqual(self.sent, [("mark", 200, 100, 80, 20, "Here", 1)])
+        item = {"name": "Save", "type": "Button", "x": 5, "y": 5, "box": (1, 2, 30, 10)}
+        with mock.patch("argos.uia.foreground"), mock.patch("argos.uia.controls", return_value=[item]):
+            self.toolbox.run("point", {"name": "save"})
+        self.assertEqual(self.sent[-1], ("mark", 1, 2, 30, 10, "Save", 2))
+        self.assertFalse(self.toolbox.needs_permission("point", {}))
+        with self.assertRaises(ToolError):
+            self.toolbox.run("point", {"text": "nowhere"})
+
+    def test_the_ring_before_a_click_can_be_turned_off(self):
+        self.toolbox._aim(5, 6)
+        self.toolbox.rings = False
+        self.toolbox._aim(7, 8)
+        self.assertEqual(self.sent, [("target", 5, 6)])
+
+    def test_drawings_have_the_size_of_what_they_surround(self):
+        fonts = {"text": overlay._font(15)}
+        for turn in overlay.COLORS:
+            self.assertEqual(overlay.companion(turn, 0.5, "hello", 1.0, 1, fonts).size, (overlay.WIDTH, overlay.HEIGHT))
+        image, dx, dy = overlay.mark(200, 40, "Press", 1, 1, fonts, above=True)
+        self.assertEqual(image.getpixel((dx + 100, dy + 20))[3], 0)  # what it frames stays visible
+
+    def test_reminders_from_the_model(self):
+        from argos.reminders import Reminders
+
+        due = []
+        self.toolbox.reminders = Reminders(self.config.home, due.append)
+        self.addCleanup(self.toolbox.reminders.close)
+        self.assertIn("set for", self.toolbox.run("remind", {"minutes": 30, "text": "stretch"})[0])
+        listed = self.toolbox.run("remind", {"action": "list"})[0]
+        self.toolbox.run("remind", {"action": "remove", "id": listed.split(":")[0]})
+        self.assertIn("no reminders", self.toolbox.run("remind", {"action": "list"})[0])
+        with self.assertRaises(ToolError):
+            self.toolbox.run("remind", {"minutes": -4, "text": "x"})
+        self.assertEqual(due, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

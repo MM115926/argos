@@ -462,6 +462,7 @@ async function refresh(chat = false) {
     const field = $(`#memory-${scope}`);
     if (document.activeElement !== field) field.value = state.memory[scope];
   }
+  renderVoice(state.voice);
   await renderPhone(state.phone);
 }
 
@@ -1250,7 +1251,8 @@ async function sync() {
   if (streaming || syncing || !state) return;
   syncing = true;
   try {
-    const { busy: working, run } = await api("/api/activity");
+    const { busy: working, run, notices } = await api("/api/activity");
+    reminded(notices);
     if (working && !streaming) followRun(); // not awaited: it lasts as long as the task
     else if (run !== shownRun && !streaming) {
       await refresh();
@@ -1366,9 +1368,125 @@ async function presence() {
   if (!closed) goodbye("Argos is not running. Open it again from its shortcut or argos.bat.");
 }
 
+// -- voice ---------------------------------------------------------------------
+const TURNS = { listening: "Listening", thinking: "Working", speaking: "Argos", asking: "Yes or no?" };
+const LANGUAGES = ["", "en", "es", "fr", "de", "it", "pt", "nl", "pl", "ru", "uk", "cs", "sk", "ro", "hu", "bg", "hr", "sl",
+  "da", "sv", "fi", "et", "lv", "lt", "el", "tr", "ar", "hi", "id", "vi", "ko", "ja"];
+let voiceNow = { turn: "off" };
+const voiceCall = (path, body = {}) => safe(async () => {
+  try { renderVoice(await api("/api/voice" + path, body)); } catch (error) { await refresh(); throw error; }
+})();
+function options(select, pairs) {
+  select.replaceChildren(...pairs.map(([value, text]) => el("option", { value, text })));
+}
+function renderVoice(voice) {
+  const { settings, models } = voice, on = voice.turn !== "off", names = new Intl.DisplayNames(["en"], { type: "language" });
+  $("#voice-on").checked = on;
+  $("#voice-options").hidden = !on;
+  $("#voice-about").textContent = voice.installed ? "Everything is recognized and spoken on this PC, without the GPU"
+    : "Missing package. Run: uv pip install sherpa-onnx";
+  $("#voice-get").hidden = !models.missing;
+  $("#voice-progress").textContent = models.running
+    ? `${Math.round(models.done / 1e6)} of ${Math.round(models.total / 1e6)} MB`
+    : models.error || `${Math.round(models.total / 1e6)} MB, only once`;
+  $("#voice-download").textContent = models.running ? "Stop" : "Download";
+  const system = [["", "The one in Windows"]], pick = (list) => [...system, ...list.filter(Boolean).map((n) => [n, n])];
+  options($("[data-voice=microphone]"), pick(voice.microphones));
+  options($("[data-voice=speaker]"), pick(voice.speakers));
+  options($("[data-voice=voice]"), Array.from({ length: voice.voices }, (_, i) => [i, `Voice ${i + 1}`]));
+  options($("[data-voice=language]"), LANGUAGES.map((c) => [c, c ? names.of(c) : "The one in Windows"]));
+  for (const field of document.querySelectorAll("[data-voice]")) {
+    if (field.type === "checkbox") field.checked = settings[field.dataset.voice];
+    else if (document.activeElement !== field || field.tagName === "SELECT") field.value = settings[field.dataset.voice];
+  }
+  $("#voice-shortcut").textContent = voice.shortcut_error || "Tap it to be heard once, hold it to talk";
+  $("#voice-forget").hidden = !voice.known;
+  $("#reminders").hidden = !voice.reminders.length;
+  $("#reminder-list").replaceChildren(...voice.reminders.map((item) => el("li", {},
+    el("span", { text: `${new Date(item.at * 1000).toLocaleString([], { dateStyle: "short", timeStyle: "short" })}  ${item.text || "Timer"}` }),
+    el("button", { type: "button", class: "icon-button", title: "Remove", onclick: safe(async () => {
+      await api("/api/reminders/remove", { id: item.id });
+      await refresh();
+    }) }, icon("x")))));
+  voiceLive(voice);
+}
+function voiceLive(now) {
+  const before = voiceNow;
+  voiceNow = now;
+  Core.voice(now.turn, now.level);
+  $("#mic").classList.toggle("on", now.turn === "listening");
+  $("#mic").classList.toggle("off", now.turn === "off" || now.turn === "loading");
+  const words = now.turn === "speaking" || now.turn === "asking" ? now.said : now.turn === "listening" ? now.partial : now.last;
+  $("#voice-bar").hidden = !(now.turn in TURNS) || (now.turn === "thinking" && !now.last) && !now.error;
+  $("#voice-turn").textContent = now.dictating ? "Dictating" : TURNS[now.turn] || "";
+  $("#voice-text").textContent = now.error || words || "";
+  $("#voice-hush").hidden = now.turn !== "speaking";
+  $("#voice-dictate").textContent = now.dictating ? "Stop" : "Start";
+  $("#voice-enrolling").textContent = now.enrolling ? `Listening: ${now.enrolling[0]} of ${now.enrolling[1]}`
+    : "Say four normal sentences, one after another";
+  $("#voice-enroll").textContent = now.enrolling ? "Cancel" : "Teach";
+  if (now.error && now.error !== before.error) toast(now.error, true);
+  if (before.enrolling && !now.enrolling) refresh().catch(() => {});
+}
+for (const field of document.querySelectorAll("[data-voice]")) {
+  field.onchange = () => voiceCall("", { [field.dataset.voice]: field.type === "checkbox" ? field.checked : field.value });
+}
+$("#voice-on").onchange = (e) => voiceCall("", { enabled: e.target.checked });
+$("#voice-test").onclick = () => voiceCall("/test");
+$("#voice-hush").onclick = () => voiceCall("/hush");
+$("#voice-enroll").onclick = () => voiceCall("/enroll", { on: !voiceNow.enrolling });
+$("#voice-forget").onclick = () => voiceCall("/forget");
+$("#voice-dictate").onclick = () => voiceCall("/dictate", { on: !voiceNow.dictating });
+$("#voice-download").onclick = async () => {
+  const stop = $("#voice-download").textContent === "Stop";
+  await voiceCall(stop ? "/cancel" : "/download");
+  const follow = async () => {
+    const voice = await api("/api/voice").catch(() => null);
+    if (voice) renderVoice(voice);
+    if (voice?.models.running) setTimeout(follow, 1000);
+  };
+  if (!stop) follow();
+};
+// A click is heard once; held down, until it is released
+let micDown = 0;
+$("#mic").addEventListener("pointerdown", (e) => {
+  if (voiceNow.turn === "off") return toast("Turn on the voice in Settings", true);
+  e.currentTarget.setPointerCapture(e.pointerId);
+  micDown = setTimeout(() => { micDown = -1; voiceCall("/talk", { on: true }); }, 300);
+});
+$("#mic").addEventListener("pointerup", () => {
+  if (!micDown) return;
+  if (micDown === -1) voiceCall("/talk", { on: false });
+  else { clearTimeout(micDown); voiceCall("/listen"); }
+  micDown = 0;
+});
+$("#mic").addEventListener("click", (e) => e.detail === 0 && voiceNow.turn !== "off" && voiceCall("/listen")); // keyboard
+async function followVoice() {
+  while (!closed) {
+    try {
+      const response = await fetch("/api/voice/watch", { headers: { "X-Argos-Token": token } });
+      const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+      for (let rest = "", part; !(part = await reader.read()).done;) {
+        const lines = (rest + part.value).split("\n");
+        rest = lines.pop();
+        const last = lines.filter(Boolean).pop(); // only the latest matters
+        if (last) voiceLive(JSON.parse(last));
+      }
+    } catch { /* retried below */ }
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+}
+let noticed = null;
+function reminded(notices) {
+  for (const item of notices.filter((n) => noticed && !noticed.has(n.id))) toast(item.text ? `Reminder: ${item.text}` : "Time's up");
+  noticed = new Set(notices.map((n) => n.id));
+}
+
 Core.add($("#core-hero"), 1300);
+Core.add($("#core-voice"), 90);
 Core.add($("#core-small"), 110);
 safe(() => refresh(true))();
 presence();
+followVoice();
 poll();
 watch();

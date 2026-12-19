@@ -208,6 +208,17 @@ pre:empty { display: none; }
 
 /* composer */
 .dock { flex: none; padding: 4px 24px 18px; }
+#voice-bar { display: flex; align-items: center; gap: 10px; width: 100%; max-width: 780px; margin: 0 auto 6px; padding: 2px 12px 2px 4px; min-height: 44px; border: 1px solid var(--line); border-radius: 22px; background: var(--side); font-size: 13px; }
+#voice-bar[hidden] { display: none; }
+.core-voice { width: 44px; height: 44px; flex: none; }
+#voice-text { flex: 1; min-width: 0; color: var(--soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#voice-bar button { min-height: 28px; }
+#voice-options select, #voice-options input:not([type=checkbox]) { width: 190px; }
+#mic.on { color: var(--on-accent); background: var(--accent); }
+#mic.off { opacity: .45; }
+#reminder-list { list-style: none; margin: 0; padding: 0; }
+#reminder-list li { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--soft); }
+#reminder-list li span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 #composer { border: 1px solid var(--line-strong); border-radius: 16px; background: var(--surface); padding: 6px; transition: border-color .15s, box-shadow .15s; }
 #composer:focus-within { border-color: var(--accent); box-shadow: 0 0 0 4px var(--accent-soft); }
 #input { display: block; border: 0; background: none; box-shadow: none; resize: none; padding: 8px 10px; max-height: 220px; font-size: 14px; }

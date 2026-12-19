@@ -40,6 +40,21 @@ DEFAULTS = {
         "phone": False,  # access from a phone on the same network
         "step_limit": 0,  # tool rounds before the agent pauses; 0 = no limit
     },
+    "voice": {
+        "enabled": False,
+        "wake": True,  # always listening for its name; off: only with the button or the shortcut
+        "follow_up": True,  # after answering it listens a moment without its name
+        "speak": "voice",  # replies read aloud: to spoken requests, always or never
+        "microphone": "",  # empty: the one chosen in Windows
+        "speaker": "",
+        "voice": 0,
+        "speed": 1.05,
+        "volume": 1.0,
+        "language": "",  # of the voice; empty: the one Windows is in
+        "shortcut": "ctrl+alt+v",
+        "only_me": False,
+        "overlay": True,  # the small companion on the screen
+    },
     "vision": {
         "detector": "rfdetr-medium",
         "confidence": 0.4,
@@ -88,6 +103,15 @@ def unseal(sealed):
         return ""  # copied from another machine or user: it has to be typed again
 
 
+def pictures():
+    """The user's Pictures folder, which OneDrive may have moved."""
+    if os.name == "nt":
+        path = ctypes.create_unicode_buffer(260)
+        if not ctypes.windll.shell32.SHGetFolderPathW(None, 0x27, None, 0, path) and path.value:
+            return Path(path.value)
+    return Path.home() / "Pictures"
+
+
 def find_llama_server():
     found = shutil.which("llama-server")
     if found:
@@ -108,7 +132,7 @@ class Config:
         if self.path.exists():
             try:
                 saved = json.loads(self.path.read_text(encoding="utf-8"))
-                nested = {k: {**self.data[k], **saved.get(k, {})} for k in ("vision", "app")}
+                nested = {k: {**self.data[k], **saved.get(k, {})} for k in ("vision", "app", "voice")}
                 self.data.update(saved)
                 self.data.update(nested)
             except (ValueError, OSError):

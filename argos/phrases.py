@@ -22,6 +22,7 @@ DEFAULTS = {
     # Contain a risky word but lose nothing the user keeps
     "harmless": ["clear formatting", "clear format", "remove format", "remove formatting", "format painter",
                  "sort order"],
+    "joins": [", and then ", " and then ", ", then ", " then ", ", and ", " and ", ", "],  # between two commands
     "corrections": {},  # what the recognizer gets wrong: what was said
     "numbers": {"zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
                 "nine": 9, "ten": 10, "fifteen": 15, "twenty": 20, "twenty five": 25, "thirty": 30, "forty": 40,
@@ -69,7 +70,8 @@ DEFAULTS = {
     "replies": {
         "time": "It's {time}.", "date": "Today is {date}.", "battery": "Battery at {number} percent.",
         "no_battery": "This computer has no battery.", "volume": "Volume at {number} percent.",
-        "opening": "Opening {name}.", "no_app": "I can't find an app called {name}.",
+        "opening": "Opening {name}.", "no_window": "{name} has not come to the front, so I stopped there.",
+        "no_app": "I can't find an app called {name}.",
         "no_control": "I can't see {name} in this window.", "many_controls": "There are {number} called {name}.",
         "confirm_click": "{name}. Are you sure?", "confirm_tool": "I need your permission. {what}. Yes or no?",
         "cancelled": "Cancelled.", "stopped": "Stopped.", "done": "Done.", "failed": "I couldn't do that.",
@@ -154,6 +156,7 @@ class Phrases:
                 # The more a pattern says by itself, the earlier it is tried
                 self._commands.append((len(_FIELD.sub("", pattern)), command, re.compile(regex + r"\Z")))
         self._commands.sort(key=lambda item: -item[0])
+        self._joins = re.compile(_words(self.data["joins"]))
         polite = _words(self.data["fillers"])
         self._polite = re.compile(rf"\A(?:(?:{polite})\b[\s,]*)+|[\s,]*\b(?:{polite})\Z")
 
@@ -214,6 +217,43 @@ class Phrases:
                     values[field] = text[slice(*found.span(field))].strip()
             return command, values
         return None
+
+    def chain(self, text):
+        """[(command, values), ...] when the sentence is one command or several in a row, else None."""
+        whole = self.match(text)
+        if whole and not whole[1]:
+            return [whole]
+        for join in self._joins.finditer(fold(text)):
+            first = self.match(text[:join.start()])
+            if not first or "text" in first[1]:  # what is being dictated goes to the end of the sentence
+                continue
+            rest = self.chain(text[join.end():])
+            if rest:
+                return [first, *rest]
+        return [whole] if whole else None
+
+    def joined(self, text):
+        """Whether this looks like two things said together."""
+        self._load()
+        return bool(self._joins.search(fold(text)))
+
+    def begins(self, text):
+        """The command in the first words, up to the first pause: "Stop, don't do that"."""
+        found = self.match(re.split(r"[,.;:!?]", text.lstrip(" ¡¿"), maxsplit=1)[0])
+        return found[0] if found else None
+
+    def leading(self, text):
+        """Commands already complete at the start of a sentence that goes on, and what follows them."""
+        done = []
+        while True:
+            for join in self._joins.finditer(fold(text)):
+                first = self.match(text[:join.start()])
+                if first and "text" not in first[1] and text[join.end():].strip(" .,"):
+                    done.append(first)
+                    text = text[join.end():]
+                    break
+            else:
+                return done, text
 
     def called(self, text):
         """What comes after the wake word when a sentence starts with it, else None. One wrong letter is

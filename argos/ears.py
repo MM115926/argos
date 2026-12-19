@@ -1,0 +1,431 @@
+"""The process that listens and speaks: voice detector, recognizer and speech, all on the processor.
+
+Apart from the app for the same reason as eyes.py: ending it gives the memory back, and the models never
+make the interface wait. Nothing it hears leaves this computer and no sound is written to disk."""
+import collections
+import logging
+import multiprocessing
+import os
+import queue
+import re
+import sys
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+
+from .echo import Echo, resample
+from .phrases import Phrases
+from .sound import BLOCK, RATE, Microphone, Speaker
+
+log = logging.getLogger("argos")
+THREADS = min(max((os.cpu_count() or 4) // 4, 2), 6)  # the PC is also running the model and the user's work
+BEFORE = 14  # blocks kept from before the detector noticed the voice (0.45 s): it misses the first sound
+PARTIAL = 0.4  # seconds of speech between two looks at an unfinished sentence
+SHORT, NORMAL, LONG = 0.3, 0.7, 1.2  # silence that ends a command, a finished sentence and one left hanging
+LONGEST = 30  # seconds of one sentence
+QUIET = 0.05  # a voice weaker than this is amplified for the recognizer
+REMAINS = 0.35  # weaker than this part of the echo, it is echo
+VOICE_SAMPLES = 4  # sentences that make a voice print
+
+
+def finished(phrases, text):
+    """Seconds of silence after which this sentence is over."""
+    rest = phrases.called(text)
+    text = text if rest is None else rest
+    found = phrases.match(text)
+    if found:
+        return NORMAL if found[1] else SHORT  # a name may have more words coming
+    return NORMAL if text.rstrip().endswith((".", "?", "!")) else LONG
+
+
+class Listener:
+    """Turns blocks of sound into sentences. emit(kind, ...) tells what is happening; decode(samples) gives
+    the text. With wait=True everything is decoded on the spot, for tests."""
+
+    def __init__(self, voiced, decode, phrases, emit, wait=False):
+        self.voiced, self.decode, self.phrases, self.emit = voiced, decode, phrases, emit
+        self.before = collections.deque(maxlen=BEFORE)
+        self.blocks, self.number = [], 0
+        self.speaking = self.held = False
+        self.last_voice = 0  # blocks up to the last one with voice
+        self.asked = 0  # blocks when the last partial was asked for
+        self.known = (0, "")  # blocks covered by the latest text, and the text
+        self.lock = threading.Lock()
+        self.wait, self.jobs = wait, queue.Queue()
+        if not wait:
+            threading.Thread(target=self._work, daemon=True).start()
+
+    def hold(self, on):
+        """The talk button: everything until it is released is one sentence, pauses included."""
+        with self.lock:
+            if on and not self.held:
+                if not self.speaking:
+                    self._begin()
+                self.held = True
+            elif not on and self.held:
+                self.held = False
+                if self.last_voice:
+                    self._end(True)
+                else:
+                    self._reset()
+                    self.emit("heard", "", 0.0, None)
+
+    def _begin(self):
+        self.number += 1
+        self.blocks, self.before = list(self.before), collections.deque(maxlen=BEFORE)
+        self.speaking, self.last_voice, self.asked, self.known = True, 0, len(self.blocks), (0, "")
+        self.emit("speech", True)
+
+    def _reset(self):
+        self.speaking, self.blocks = False, []
+        self.emit("speech", False)
+
+    def feed(self, block, remains=False):
+        """remains: what is left of Argos' own voice after cancelling it, not somebody talking."""
+        voice = self.voiced(block) and not remains
+        with self.lock:
+            if not self.speaking:
+                self.before.append(block)
+                if not voice:
+                    return
+                self._begin()
+                self.last_voice = len(self.blocks)
+                return
+            self.blocks.append(block)
+            count = len(self.blocks)
+            if voice:
+                self.last_voice = count
+            seconds = BLOCK / RATE
+            silence = (count - self.last_voice) * seconds
+            fresh = self.last_voice > self.asked
+            if fresh and ((count - self.asked) * seconds >= PARTIAL or not voice):
+                self.asked = count
+                self._job("partial", count)
+            if self.held:
+                if count * seconds > LONGEST * 4:
+                    self.held = False
+                    self._end(True)
+                return
+            covered, text = self.known
+            patience = finished(self.phrases, text) if covered >= self.last_voice else LONG
+            if silence >= patience or count * seconds > LONGEST:
+                self._end(False)
+
+    def _end(self, held):
+        covered, text = self.known
+        self._job("final", len(self.blocks), text if covered >= self.last_voice else None, held)
+        self._reset()
+
+    def _job(self, kind, count, text=None, held=False):
+        job = (kind, self.number, count, self.blocks[:count], text, held, time.monotonic())
+        if self.wait:
+            self._do(job, locked=True)
+        else:
+            self.jobs.put(job)
+
+    def _work(self):
+        while True:
+            job = self.jobs.get()
+            # A newer look at the same sentence makes an older one useless
+            while job[0] == "partial" and not self.jobs.empty():
+                job = self.jobs.get()
+            try:
+                self._do(job)
+            except Exception as error:
+                log.exception("Recognizer failed")
+                self.emit("error", f"The recognizer failed: {error}")
+
+    def _do(self, job, locked=False):
+        kind, number, count, blocks, text, held, asked = job
+        samples = np.concatenate(blocks)
+        if text is None:
+            text = self.decode(samples).strip()
+        if kind == "final":
+            self.emit("heard", text, round(time.monotonic() - asked, 3), samples, held)
+            return
+        if not locked:
+            self.lock.acquire()
+        try:
+            if number == self.number and self.speaking and count > self.known[0]:
+                self.known = (count, text)
+        finally:
+            if not locked:
+                self.lock.release()
+        self.emit("partial", text)
+
+
+class Ears:
+    """Runs inside the voice process. send(event, ...) reaches the app."""
+
+    def __init__(self, folder, home, send):
+        self.folder, self.send = Path(folder), send
+        self.phrases = Phrases(home)
+        self.settings, self.microphone, self.listener = {}, None, None
+        self.recognizer = self.voice = self.prints = None
+        self.profile, self.samples = None, None  # the user's voice print, and the one being made
+        self.meter, self.metered = 0.0, 0.0
+        self.said, self.turn = queue.Queue(), 0
+        self.echo = Echo()
+        self.speaker = Speaker(lambda level: self.send("level", "argos", level), lambda e: self.send("error", e),
+                               self.echo)
+        threading.Thread(target=self._speak, daemon=True).start()
+
+    # -- models ---------------------------------------------------------
+    def load(self):
+        import sherpa_onnx as sherpa
+
+        began = time.monotonic()
+        config = sherpa.VadModelConfig()
+        config.sample_rate = RATE
+        config.silero_vad.model = str(self.folder / "silero_vad.onnx")
+        config.silero_vad.min_silence_duration = config.silero_vad.min_speech_duration = 0.1
+        self.detector = sherpa.VadModel.create(config)
+        folder = self.folder / "parakeet-ultra"
+        self.recognizer = sherpa.OfflineRecognizer.from_transducer(
+            encoder=str(folder / "encoder.int8.onnx"), decoder=str(folder / "decoder.int8.onnx"),
+            joiner=str(folder / "joiner.int8.onnx"), tokens=str(folder / "tokens.txt"),
+            model_type="nemo_transducer", num_threads=THREADS)
+        self.decode(np.zeros(RATE, np.float32))  # the first use is slower
+        self.listener = Listener(lambda block: self.detector.is_speech(block), self.decode, self.phrases, self._heard)
+        self.send("ready", round(time.monotonic() - began, 1))
+
+    def decode(self, samples):
+        return self.decode_all([samples])[0]
+
+    def decode_all(self, cuts):
+        streams = []
+        for samples in cuts:
+            peak = float(np.abs(samples).max()) if len(samples) else 0.0
+            if 0.001 < peak < QUIET * 4:
+                samples = samples * (QUIET * 10 / peak)
+            stream = self.recognizer.create_stream()
+            stream.accept_waveform(RATE, samples)
+            streams.append(stream)
+        self.recognizer.decode_streams(streams)
+        return [stream.result.text for stream in streams]
+
+    def certain(self, samples, text):
+        """The recognizer sometimes loses the last zero of a number (20 becomes 2) depending on where the sound
+        is cut. With figures in the sentence, five readings vote."""
+        if not any(c.isdigit() for c in text):
+            return text
+        cuts = [np.concatenate([np.zeros(RATE // 10, np.float32), samples]),
+                np.concatenate([np.zeros(RATE * 3 // 10, np.float32), samples]), samples[RATE // 20:], samples[RATE // 5:]]
+        readings = [text, *self.decode_all(cuts)]
+        figures = [tuple(re.findall(r"\d+", reading)) for reading in readings]
+        return readings[figures.index(collections.Counter(figures).most_common(1)[0][0])]
+
+    def _tts(self):
+        if self.voice is None:
+            import sherpa_onnx as sherpa
+
+            folder = self.folder / "supertonic3"
+            files = {"duration_predictor": "duration_predictor.int8.onnx", "text_encoder": "text_encoder.int8.onnx",
+                     "vector_estimator": "vector_estimator.int8.onnx", "vocoder": "vocoder.int8.onnx",
+                     "tts_json": "tts.json", "unicode_indexer": "unicode_indexer.bin", "voice_style": "voice.bin"}
+            model = sherpa.OfflineTtsModelConfig(
+                supertonic=sherpa.OfflineTtsSupertonicModelConfig(**{k: str(folder / v) for k, v in files.items()}),
+                num_threads=THREADS)
+            self.voice = sherpa.OfflineTts(sherpa.OfflineTtsConfig(model=model))
+        return self.voice
+
+    # -- listening -------------------------------------------------------
+    def configure(self, settings, profile):
+        changed = settings.get("microphone") != self.settings.get("microphone")
+        self.settings, self.profile = settings, profile
+        self.speaker.name = settings.get("speaker", "")
+        if changed and self.microphone:
+            self.listen(False)
+            self.listen(True)
+
+    def listen(self, on):
+        if on and not self.microphone:
+            self.microphone = Microphone(self.settings.get("microphone", ""), self._block, self._lost)
+        elif not on and self.microphone:
+            microphone, self.microphone = self.microphone, None
+            microphone.close()
+        self.send("microphone", bool(self.microphone))
+
+    def _lost(self, reason):
+        self.microphone = None
+        self.send("error", reason)
+        self.send("microphone", False)
+
+    def _block(self, block):
+        block, echo = self.echo.clean(block)
+        loud = float(np.sqrt(np.mean(block ** 2)))
+        self.meter = max(self.meter, loud)
+        now = time.monotonic()
+        if now - self.metered >= 0.06:
+            self.send("level", "user", self.meter)
+            self.meter, self.metered = 0.0, now
+        self.listener.feed(block, loud < REMAINS * echo)
+
+    def hold(self, on):
+        if self.listener:
+            self.listener.hold(on)
+
+    def _heard(self, kind, *values):
+        if kind == "partial":
+            values = (self.phrases.correct(values[0]),)
+        if kind != "heard":
+            return self.send(kind, *values)
+        text, seconds, samples, held = values if len(values) == 4 else (values[0], 0.0, None, True)
+        if samples is not None:
+            text = self.certain(samples, text)
+        same = None
+        if samples is not None and text and (self.profile or self.samples is not None):
+            mark = self._print(samples)
+            if self.samples is not None:
+                return self._enroll(mark)
+            same = float(np.dot(mark, np.asarray(self.profile)))
+        self.send("heard", self.phrases.correct(text), seconds, same, held)
+
+    # -- whose voice it is --------------------------------------------------
+    def _print(self, samples):
+        if self.prints is None:
+            import sherpa_onnx as sherpa
+
+            self.prints = sherpa.SpeakerEmbeddingExtractor(sherpa.SpeakerEmbeddingExtractorConfig(
+                model=str(self.folder / "campplus_zh_en.onnx"), num_threads=2))
+        stream = self.prints.create_stream()
+        stream.accept_waveform(RATE, samples)
+        stream.input_finished()
+        mark = np.asarray(self.prints.compute(stream), np.float32)
+        return mark / max(float(np.linalg.norm(mark)), 1e-6)
+
+    def enroll(self, on=True):
+        self.samples = [] if on else None
+
+    def _enroll(self, mark):
+        self.samples.append(mark)
+        if len(self.samples) < VOICE_SAMPLES:
+            return self.send("enrolling", len(self.samples), VOICE_SAMPLES)
+        mean = np.mean(self.samples, axis=0)
+        self.samples = None
+        self.send("enrolled", (mean / np.linalg.norm(mean)).tolist())
+
+    # -- speaking --------------------------------------------------------
+    def say(self, number, text):
+        self.said.put((self.turn, number, text))
+
+    def hush(self):
+        self.turn += 1
+        self.speaker.stop()
+
+    def _speak(self):
+        while True:
+            turn, number, text = self.said.get()
+            if turn != self.turn:
+                continue
+            try:
+                import sherpa_onnx as sherpa
+
+                how = sherpa.GenerationConfig()
+                how.sid, how.num_steps = int(self.settings.get("voice", 0)), 5
+                how.speed = float(self.settings.get("speed", 1.0))
+                how.extra = {"lang": self.settings.get("language") or "en"}
+                sound = self._tts().generate(text, how, lambda samples, progress: int(turn == self.turn))
+                if turn != self.turn:
+                    continue
+                samples = np.asarray(sound.samples, np.float32) * float(self.settings.get("volume", 1.0))
+                self.send("saying", number, text)
+                self.speaker.play(samples, sound.sample_rate, copy=resample(samples, sound.sample_rate))
+                self.speaker.mark(lambda n=number: self.send("said", n))
+            except Exception as error:
+                log.exception("Speech failed")
+                self.send("error", f"Speech failed: {error}")
+                self.send("said", number)
+
+    def close(self):
+        if self.microphone:
+            self.microphone.close()
+
+
+def serve(pipe, folder, home):
+    """Main function of the voice process."""
+    sys.stdout = sys.stderr = open(os.path.join(home, "voice.log"), "w", encoding="utf-8", buffering=1)
+    logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    sending = threading.Lock()
+
+    def send(*event):
+        with sending:
+            try:
+                pipe.send(event)
+            except OSError:
+                pass  # the app is gone
+
+    ears = Ears(folder, home, send)
+    while True:
+        try:
+            method, *args = pipe.recv()
+        except (EOFError, OSError):
+            break
+        try:
+            getattr(ears, method)(*args)
+        except Exception as error:
+            log.exception("%s failed", method)
+            send("error", str(error) or type(error).__name__)
+    ears.close()
+
+
+class Worker:
+    """The app's side of the voice process: call() sends an order, on_event receives what happens."""
+
+    def __init__(self, folder, home, on_event):
+        self.folder, self.home, self.on_event = str(folder), str(home), on_event
+        self.lock = threading.Lock()
+        self.process = self.pipe = None
+
+    @property
+    def alive(self):
+        return bool(self.process and self.process.is_alive())
+
+    def start(self):
+        with self.lock:
+            if self.pipe and self.alive:
+                return
+            context = multiprocessing.get_context("spawn")
+            self.pipe, child = context.Pipe()
+            self.process = context.Process(target=serve, args=(child, self.folder, self.home), daemon=True)
+            self.process.start()
+            child.close()
+            threading.Thread(target=self._receive, args=(self.pipe,), daemon=True).start()
+
+    def _receive(self, pipe):
+        while True:
+            try:
+                event = pipe.recv()
+            except (EOFError, OSError):
+                break
+            try:
+                self.on_event(*event)
+            except Exception:
+                log.exception("Voice event %s failed", event[0])
+        with self.lock:
+            lost = self.pipe is pipe
+            if lost:
+                self.pipe = None
+        if lost:
+            self.on_event("gone")
+
+    def call(self, method, *args):
+        with self.lock:
+            if self.pipe:
+                try:
+                    self.pipe.send((method, *args))
+                except OSError:
+                    pass  # _receive reports it
+
+    def close(self):
+        with self.lock:
+            process, pipe, self.process, self.pipe = self.process, self.pipe, None, None
+        if pipe:
+            pipe.close()
+        if process:
+            process.join(5)
+            if process.is_alive():
+                process.kill()
+                process.join(3)

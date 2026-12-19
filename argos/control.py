@@ -231,6 +231,29 @@ def perform(action, point, text="", amount=0):
             guard.close()
 
 
+def keyboard(action, text):
+    """Type text or press a combo in the window the user is in, without touching the mouse."""
+    codes = parse_keys(text) if action == "key" else []
+    user32 = _user32()
+    _guard(user32, user32.GetForegroundWindow())
+    guard = Guard(lambda vk: bool(user32.GetAsyncKeyState(vk) & 1), lambda: _cursor(user32))
+    guard.start()
+    try:
+        _write(user32, guard, action, codes, text)
+    finally:
+        guard.close()
+
+
+def tap(vk):
+    """One press of a key that belongs to no window, such as the ones for music."""
+    _send(_user32(), [_key(vk), _key(vk, flags=2)])
+
+
+def scroll(amount):
+    """Turn the wheel where the pointer is."""
+    _send(_user32(), [_mouse(0x800, int(amount) * 120)])
+
+
 def _do(user32, guard, action, point, codes, text, amount):
     guard.move(point, lambda: user32.SetCursorPos(*point))
     if action == "move":
@@ -245,6 +268,10 @@ def _do(user32, guard, action, point, codes, text, amount):
         return
     guard.wait(0.3)
     _guard(user32, user32.GetForegroundWindow())
+    _write(user32, guard, action, codes, text)
+
+
+def _write(user32, guard, action, codes, text):
     if action == "key":
         if VK_ESCAPE in codes:
             guard.ignore_escape()  # an Esc sent here is ours, not the user's

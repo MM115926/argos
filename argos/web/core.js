@@ -5,6 +5,9 @@ const Core = (() => {
   const COLORS = ["255,184,76", "255,92,138", "164,108,255", "72,214,255"];
   const cores = [];
   let mode = "full", energy = 0, target = 0, burst = 0, swell = 0, last = 0, clock = 0;
+  // The voice: whose turn it is, how loud it sounds now, and how much of the swarm wears its colour
+  const TURNS = { listening: 3, thinking: 2, speaking: 0, asking: 1 };
+  let turn = "", loud = 0, sound = 0, tint = 0, hue = 3;
 
   const sprites = COLORS.map((color) => {
     const c = document.createElement("canvas");
@@ -117,11 +120,11 @@ const Core = (() => {
       const big = size > 100;
       const cos = Math.cos(this.angle), sin = Math.sin(this.angle);
       const tilt = 0.45 + Math.sin(clock * 0.4) * 0.35, ct = Math.cos(tilt), st = Math.sin(tilt);
-      const beat = 1 + Math.sin(this.phase) * (0.02 + energy * 0.04) + burst * 0.16;
+      const beat = 1 + Math.sin(this.phase) * (0.02 + energy * 0.04) + burst * 0.16 + sound * 0.22;
 
       // glowing heart
-      const heart = g.createRadialGradient(cx, cy, 0, cx, cy, radius * (0.75 + energy * 0.35) * beat);
-      heart.addColorStop(0, `rgba(255,214,150,${0.34 + energy * 0.25})`);
+      const heart = g.createRadialGradient(cx, cy, 0, cx, cy, radius * (0.75 + energy * 0.35 + sound * 0.5) * beat);
+      heart.addColorStop(0, `rgba(${tint > 0.5 ? COLORS[hue] : "255,214,150"},${Math.min(0.34 + energy * 0.25 + sound * 0.4, 0.9)})`);
       heart.addColorStop(0.35, "rgba(255,92,138,0.10)");
       heart.addColorStop(1, "rgba(72,214,255,0)");
       g.fillStyle = heart;
@@ -141,17 +144,19 @@ const Core = (() => {
         const x = p.x * cos - p.z * sin, z0 = p.x * sin + p.z * cos;
         const y = p.y * ct - z0 * st, z = p.y * st + z0 * ct;
         const depth = 2.6 / (2.6 + z);
-        let sx = cx + x * radius * depth * beat, sy = cy + y * radius * depth * beat;
+        // Each word runs through the swarm as a wave, from the centre out
+        const wave = 1 + sound * 0.4 * Math.sin(Math.hypot(x, y) * 7 - clock * 13 + p.phase * 0.4);
+        let sx = cx + x * radius * depth * beat * wave, sy = cy + y * radius * depth * beat * wave;
         if (this.pointer && big) {
           const dx = sx - (cx + this.pointer[0] * width), dy = sy - (cy + this.pointer[1] * height);
           const d = Math.hypot(dx, dy) || 1, push = Math.max(0, 1 - d / (size * 0.22)) * size * 0.11;
           sx += (dx / d) * push; sy += (dy / d) * push;
         }
-        dots.push([sx, sy, depth, p.color]);
+        dots.push([sx, sy, depth, p.phase / TAU < tint ? hue : p.color]);
       }
 
       for (const [x, y, depth, color] of dots) {
-        const s = (big ? size * 0.028 : size * 0.13) * depth * depth;
+        const s = (big ? size * 0.028 : size * 0.13) * depth * depth * (1 + sound * 0.6);
         g.globalAlpha = Math.min(1, 0.25 + depth * depth * 0.55) * this.born;
         g.drawImage(sprites[color], x - s / 2, y - s / 2, s, s);
       }
@@ -199,6 +204,8 @@ const Core = (() => {
     if (mode === "off") return;
     clock += dt;
     energy += (target - energy) * 0.025;
+    sound += (loud - sound) * (loud > sound ? 0.5 : 0.16); // jumps with the word, falls softly
+    tint += ((turn in TURNS ? 0.85 : 0) - tint) * 0.08;
     swell *= Math.exp(-dt * 3); // a pulse that swells and settles over about a second
     burst += (swell - burst) * 0.12;
     for (const core of cores) core.draw(dt);
@@ -224,6 +231,11 @@ const Core = (() => {
     },
     busy(value) { target = value ? 1 : 0; },
     burst() { swell = 1; },
+    voice(now, level) {
+      if (now !== turn && now in TURNS) hue = TURNS[now];
+      turn = now;
+      loud = now in TURNS ? level : 0;
+    },
     mode(value) {
       if (value === mode) return;
       mode = value;

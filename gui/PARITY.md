@@ -17,6 +17,7 @@ there and compiles but nobody has used it yet.
 - Following a task started outside the window, as the phone does
 - Settings, model configuration (including a failed connection), Hugging Face search, log panel
 - Confirmation dialog, Skills tab with no skills, Vision panel with the camera off
+- Voice: the core, the bar and the microphone button following each turn, a tap and a hold on the button, its settings
 
 ## Written, not yet used
 
@@ -26,6 +27,7 @@ there and compiles but nobody has used it yet.
 - Attaching, dropping and pasting files; **Stop**, **Send now**, removing a queued message, Undo
 - Saving or deleting a model; Hugging Face files, downloads and models on this PC
 - Changing settings, custom instructions, desktop shortcut, phone access and its code, Quit
+- Teaching and forgetting a voice, dictation, choosing devices, downloading the speech models, the reminder list
 - Camera frames, full screen, "What do you see?", model and weight downloads
 - Sending a queued message while minimized; a real phone driving a task
 

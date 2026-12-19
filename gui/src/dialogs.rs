@@ -173,7 +173,7 @@ fn modal(ctx: &egui::Context, name: &str, width: f32, add: impl FnOnce(&mut Ui))
 }
 
 /// Buttons at the right end of a row.
-fn buttons_row(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+pub fn buttons_row(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     let size = egui::vec2(ui.available_width(), 30.0);
     ui.allocate_ui_with_layout(size, egui::Layout::right_to_left(egui::Align::Center), add);
 }
@@ -198,7 +198,7 @@ fn field(ui: &mut Ui, label: &str, value: &mut String, hint: &str, password: boo
 }
 
 /// One row of Settings: a title, its explanation and a control on the right.
-fn setting(ui: &mut Ui, title: &str, detail: &str, control: impl FnOnce(&mut Ui)) {
+pub fn setting(ui: &mut Ui, title: &str, detail: &str, control: impl FnOnce(&mut Ui)) {
     let width = ui.available_width();
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
@@ -978,6 +978,8 @@ impl App {
             ui.add(egui::Label::new(dim(text(&phone["error"]))).wrap());
         }
 
+        self.voice_settings(ui);
+
         ui.add_space(8.0);
         caption(ui, "Interface");
         setting(ui, "Animations", "Lower them while the GPU is busy elsewhere", |ui| {
@@ -992,6 +994,8 @@ impl App {
                 }
             });
         });
+        self.voice_switch(ui, "overlay", "Companion on the screen",
+                          "Follows your voice and shows where it is going to click");
         switch(self, ui, "open_tools", "Open tool cards", "Show code, output and images without clicking");
         switch(self, ui, "enter_sends", "Enter sends", "Otherwise Ctrl+Enter sends");
 

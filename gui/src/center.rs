@@ -254,6 +254,7 @@ impl App {
             wanted && i.consume_key(if enter_sends { egui::Modifiers::NONE } else { egui::Modifiers::CTRL },
                                     egui::Key::Enter)
         });
+        self.draw_voice_bar(ui);
         frame(SURFACE, line, 16, 6).show(ui, |ui| {
             ui.set_width(ui.available_width());
             self.draw_queue(ui);
@@ -291,6 +292,7 @@ impl App {
                             .stroke(egui::Stroke::NONE).corner_radius(10);
                         send |= ui.add_sized(size, button).on_hover_text("Send").clicked();
                     }
+                    self.draw_mic(ui);
                 });
             });
         });

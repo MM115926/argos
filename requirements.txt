@@ -5,6 +5,9 @@ pypdf
 numpy
 opencv-python
 
+# Voice (runs on the processor)
+sherpa-onnx==2.0.4
+
 # Vision (only needed for the Vision panel and the detector viewer)
 torch
 torchvision

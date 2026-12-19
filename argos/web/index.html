@@ -28,6 +28,7 @@
   <symbol id="i-expand" viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></symbol>
   <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2.500"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></symbol>
   <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 5 6v5.500c0 4.500 3 7.800 7 9.500 4-1.700 7-5 7-9.500V6Z"/></symbol>
+  <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.500 11.500a6.500 6.500 0 0 0 13 0M12 18v3"/></symbol>
   <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 3 5 14h6l-1 7 8-11h-6Z"/></symbol>
 </svg>
 
@@ -127,6 +128,11 @@
   </div>
 
   <div class="dock">
+    <div id="voice-bar" role="status" hidden>
+      <canvas id="core-voice" class="core-voice" aria-hidden="true"></canvas>
+      <strong id="voice-turn"></strong><span id="voice-text"></span>
+      <button type="button" id="voice-hush" class="ghost">Stop talking</button>
+    </div>
     <form id="composer">
       <ul id="queue" aria-label="Queued messages"></ul>
         <div id="thumbs"></div>
@@ -134,6 +140,7 @@
       <div class="actions">
         <label class="icon-button" title="Attach images, video or documents"><svg class="icon"><use href="#i-image"/></svg><input type="file" id="file" multiple hidden></label>
         <span class="hint"><kbd>Enter</kbd> send <kbd>Shift Enter</kbd> new line</span>
+        <button type="button" id="mic" class="icon-button" title="Talk: click and speak, or hold it down"><svg class="icon"><use href="#i-mic"/></svg></button>
         <button id="send" title="Send"><svg class="icon"><use href="#i-send"/></svg></button>
         <button type="button" id="stop" title="Stop" hidden><svg class="icon"><use href="#i-stop"/></svg></button>
       </div>
@@ -277,7 +284,26 @@
     <small id="phone-how"></small>
     <div><button type="button" id="phone-renew" class="ghost">New code</button></div>
   </div>
+  <h3>Voice</h3>
+  <label class="toggle"><span><strong>Talk with Argos</strong><small id="voice-about">Everything is recognized and spoken on this PC, without the GPU</small></span><input type="checkbox" id="voice-on"><i></i></label>
+  <div id="voice-get" class="setting" hidden><span><strong>Voice models</strong><small id="voice-progress"></small></span><button type="button" id="voice-download" class="ghost">Download</button></div>
+  <div id="voice-options" hidden>
+    <label class="toggle"><span><strong>Listen for its name</strong><small>Say "Argos" and what you need. Off: only with the button or the shortcut</small></span><input type="checkbox" data-voice="wake"><i></i></label>
+    <label class="toggle"><span><strong>Keep the conversation open</strong><small>After answering it listens a few seconds without its name</small></span><input type="checkbox" data-voice="follow_up"><i></i></label>
+    <div class="setting"><span><strong>Read replies aloud</strong></span><select data-voice="speak" aria-label="Read replies aloud"><option value="voice">When I ask by voice</option><option value="always">Always</option><option value="never">Never</option></select></div>
+    <div class="setting"><span><strong>Microphone</strong></span><select data-voice="microphone" aria-label="Microphone"></select></div>
+    <div class="setting"><span><strong>Speaker</strong></span><select data-voice="speaker" aria-label="Speaker"></select></div>
+    <div class="setting"><span><strong>Voice</strong></span><select data-voice="voice" aria-label="Voice"></select><button type="button" id="voice-test" class="ghost">Listen</button></div>
+    <div class="setting"><span><strong>Language of the voice</strong></span><select data-voice="language" aria-label="Language of the voice"></select></div>
+    <div class="setting"><span><strong>Speed</strong></span><input type="range" data-voice="speed" min="0.7" max="1.6" step="0.05" aria-label="Speed"></div>
+    <div class="setting"><span><strong>Shortcut</strong><small id="voice-shortcut">Tap it to be heard once, hold it to talk</small></span><input data-voice="shortcut" spellcheck="false" aria-label="Shortcut"></div>
+    <label class="toggle"><span><strong>Only my voice</strong><small id="voice-known">Others are ignored. It learns yours from four sentences</small></span><input type="checkbox" data-voice="only_me"><i></i></label>
+    <div class="setting"><span><strong>Your voice</strong><small id="voice-enrolling">Say four normal sentences, one after another</small></span><button type="button" id="voice-enroll" class="ghost">Teach</button><button type="button" id="voice-forget" class="ghost">Forget</button></div>
+    <div class="setting"><span><strong>Dictation</strong><small>Types what you say in the window in front, until you say stop</small></span><button type="button" id="voice-dictate" class="ghost">Start</button></div>
+  </div>
+  <div id="reminders" class="custom" hidden><span><strong>Reminders</strong></span><ul id="reminder-list"></ul></div>
   <h3>Interface</h3>
+  <label class="toggle"><span><strong>Companion on the screen</strong><small>Follows your voice and shows where it is going to click</small></span><input type="checkbox" data-voice="overlay"><i></i></label>
   <div class="setting"><span><strong>Animations</strong><small>Lower them while the GPU is busy elsewhere</small></span>
     <select data-app="animations" aria-label="Animations"><option value="full">Full</option><option value="calm">Calm</option><option value="off">Off</option></select></div>
   <label class="toggle"><span><strong>Open tool cards</strong><small>Show code, output and images without clicking</small></span><input type="checkbox" data-app="open_tools"><i></i></label>

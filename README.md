@@ -9,6 +9,9 @@ A local coding agent with eyes: it reads, edits and runs code with the model you
 - **Any model, by URL.** llama-server, LM Studio and other OpenAI-compatible servers, Ollama, the Claude API and the OpenAI API. The models each server offers are listed, to switch between them. File writes and edits appear as the model writes them, images from tools are shown in the chat, queued messages are listed, and the speed in tokens per second is displayed. The context size is read from the server when it reports it, each answer ends with its token count and speed, and a reply cut by the length limit is continued. Tool cards can be kept folded from Settings. A long command goes to the background by itself, or with Ctrl+B, and the model is told when it ends.
 - **Coding tools.** Read, search, write and edit files, and run PowerShell commands, also in the background. File edits, and what a command changed in the working folder, can be undone.
 - **Sandbox.** Optionally run commands inside a Windows AppContainer: only the working folder, no network.
+- **Voice.** Say "Argos" and what you need, or hold the microphone button or Ctrl+Alt+V. Speech is recognized and spoken on this PC, on the processor, and nothing is sent anywhere. Simple orders (open an app, type, click a button by its name, volume, time, reminders) run at once without the model, some before you finish the sentence; the rest goes to the model and its reply is read aloud. You can interrupt it, answer a permission with yes or no, dictate into any window and limit it to your own voice. The particle core moves with your voice and with its own.
+- **Companion on the screen.** A small pill shows what it hears and says over any window, a ring marks where it is about to click, and the model can point at things and number them to guide you. Clicks go through it, and screenshots do not show it.
+- **Works while you work.** It can press buttons and fill in fields by their name in a window behind the others, without moving your mouse or taking the focus, in programs that support accessibility.
 - **Web, desktop and extensions.** Web search and page reading, mouse and keyboard control, MCP servers and helper agents for subtasks.
 - **Attachments.** Images, video (as frames), PDF, Word, Excel, PowerPoint and text files.
 - **Long conversations.** When the context fills up, old tool output is trimmed and older steps are replaced by a structured summary. The model can still search the whole conversation word for word.
@@ -22,6 +25,8 @@ A local coding agent with eyes: it reads, edits and runs code with the model you
 - **Models from Hugging Face.** Search the Hub, see downloads, likes, formats and file sizes, download, run the GGUF ones and unload them from memory.
 - **A native window.** Written in Rust, with no browser engine (optional: build it as below; without it the interface opens in a browser).
 - **A desktop app feel.** No console window, a built-in log viewer, start with Windows, desktop shortcut.
+
+![The particle core turning gold while Argos reads a reply aloud](docs/images/voice.png)
 
 ![A permission request showing the exact change to a file](docs/images/permission.png)
 
@@ -52,6 +57,21 @@ Install the CUDA build of PyTorch first if you want the detectors on the GPU. Th
 Model weights are not included. **Download detector and OCR files** in the Vision panel fetches the missing ones into `weights/` from their publishers and checks each hash. **Download image model** fetches `Qwen3.5-2B` (1.9 GB) into `%LOCALAPPDATA%\argos\models\`; it only shows when it is missing and the main model cannot see. The image model also needs `llama-server` from llama.cpp on your `PATH`.
 
 **Hugging Face** under the Model selector searches the Hub, queues downloads and lists or deletes what is on this PC. For private or gated models, save your access token in Settings. **Use** on a downloaded GGUF adds it as a model that Argos serves with `llama-server`. **Unload** takes out of memory what Argos loaded. **Quit** also asks a server on this computer to unload its model (`POST /unload`), if it has that.
+
+## Voice
+
+Turn on **Talk with Argos** in Settings. The first time, **Download** fetches the speech models (0.6 GB) from their publishers and checks each hash. Afterwards it works offline:
+
+| Part | Model |
+|---|---|
+| Speech to text, 25 languages | Parakeet TDT 0.6B Ultra, int8 |
+| Text to speech, 31 languages, 10 voices | Supertonic 3, int8 |
+| Detecting speech | Silero VAD |
+| Telling voices apart | CAM++ |
+
+They were chosen by measuring several on a processor with four threads, on 48 spoken orders in Spanish made with Windows voices: 2.2 % of words wrong in clean audio, 5.6 % with loud noise, and 133 ms per order (median). Your voice, language and microphone will give other figures.
+
+The orders understood without the model are in English. To add those of your language, write them in `%LOCALAPPDATA%\argos\phrases.json`.
 
 ## Native window
 
@@ -94,6 +114,8 @@ They need no GPU and no models: the model server is simulated.
 - The camera, the detectors, the OCR, the image model and mouse and keyboard input are not covered by the tests.
 - Running a model downloaded from Hugging Face and unloading it have only been tested with a simulated server.
 - Only GGUF files can be run, and only what Argos loaded can be unloaded.
+- Voice has been tested with recorded and synthetic speech through a virtual audio cable, not in a real room. With loudspeakers it may hear part of its own voice; headphones avoid it.
+- "Only my voice" is a convenience, not a lock: a recording of you may pass.
 - One reply at a time. Messages sent meanwhile are queued and handed to the model between commands.
 - Undo does not revert what a command changed outside the working folder, in background commands, or in folders too large to back up.
 - The Claude, OpenAI and Ollama connections are tested against a simulated server.

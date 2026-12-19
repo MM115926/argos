@@ -80,6 +80,13 @@ def edit_file(path):
     subprocess.Popen(["notepad", str(path)])
 
 
+def beep():
+    if os.name == "nt":
+        import winsound
+
+        winsound.MessageBeep(winsound.MB_ICONASTERISK)
+
+
 def open_folder(path):
     os.startfile(path)
 
