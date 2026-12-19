@@ -337,7 +337,7 @@ class Agent:
                 text = f"{box.run('skill', {'name': name})[0]}\n\n# Request\n{rest or 'Follow the skill.'}"
 
         available = {"look": self.vision, "screen": self.vision or box.sees, "skill": active}
-        available["computer"] = box.sees  # coordinates only make sense to a model that sees
+        available["computer"] = box.sees or bool(self.vision)  # without sight, the text on the screen gives the places
         available["task"] = available["memory"] = not self.helper
         if box.sandboxed:
             available.update(dict.fromkeys(OUTSIDE, False))

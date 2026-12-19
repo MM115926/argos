@@ -160,7 +160,8 @@ class Vision:
         if settings["ocr"]:
             try:
                 texts = self.read(frame)
-                lines.append("Text read: " + (" | ".join(texts[:60 if objects else 400]) or "none"))
+                lines.append("Text read, as text (x, y) in pixels of this image: " + (" | ".join(
+                    f"{text} ({x}, {y})" for text, x, y in texts[:60 if objects else 400]) or "none"))
             except Exception as error:
                 lines.append(f"OCR failed: {error}")
         if settings["describe"]:

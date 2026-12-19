@@ -534,6 +534,8 @@ class Toolbox:
         return documents.extract("page.pdf", data) if kind == "application/pdf" else text
 
     def _computer(self, args):
+        if not self.sees and not self.vision:
+            raise ToolError("The model cannot see and local vision is disabled")
         if args["action"] == "screenshot":  # models ask for it here as often as with the screen tool
             return self._screen(args)
         missing = [k for k in ("monitor", "x", "y") if k not in args]
@@ -544,6 +546,8 @@ class Toolbox:
         time.sleep(0.5)
         number = int(args["monitor"])
         image = screen.grab(number, screen.monitors())
+        if not self.sees:  # no picture for it: the text on the screen and where it is
+            return "Done. What the monitor shows now:\n" + self._describe(image), []
         return "Done. The image shows the monitor afterwards.", [screen.encode(image)]
 
     def _look(self, args):
@@ -562,12 +566,16 @@ class Toolbox:
         image = screen.grab(number, found)
         shown = f"monitor {number}" if number else "all monitors"
         text = f"Screenshot of {shown}. Monitors:\n{screen.describe(found)}"
-        if not self.sees:
-            import numpy
+        if self.sees:
+            return text, [screen.encode(image)]
+        return text + "\n" + self._describe(image, str(args.get("question") or "")), []
 
-            frame = numpy.asarray(image)[:, :, ::-1].copy()  # the local models expect BGR
-            text += "\n" + self.vision.analyze(frame, str(args.get("question") or ""), objects=False)
-        return text, [screen.encode(image)]
+    def _describe(self, image, question=""):
+        """For a model without sight: the text on the picture with its place, and a description."""
+        import numpy
+
+        frame = numpy.asarray(image)[:, :, ::-1].copy()  # the local models expect BGR
+        return self.vision.analyze(frame, question, objects=False)
 
     def _skill(self, args):
         skill = self.skills.get(str(args["name"]).lstrip("/"))

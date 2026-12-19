@@ -50,10 +50,15 @@ class Eyes:
             return self._model(self.settings["detector"])(frame, float(self.settings["confidence"]))
 
     def read(self, frame):
+        """Text in the frame with the centre of each piece, in pixels: [(text, x, y)]."""
         with self.infer:
             if self.reader is None:
                 self.reader = self._module().TextReader()
-            return [text for _, text, _ in self.reader(frame)]
+            found = []
+            for box, text, _ in self.reader(frame):
+                x, y = (sum(float(point[i]) for point in box) / len(box) for i in (0, 1))
+                found.append((text, round(x), round(y)))
+            return found
 
     def loaded(self):
         return (["detectors"] if self.models else []) + (["OCR"] if self.reader else [])

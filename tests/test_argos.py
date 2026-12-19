@@ -1363,6 +1363,43 @@ class ComputerScreenshot(Base):
         with self.assertRaisesRegex(ToolError, "monitor, x, y"):
             box.run("computer", {"action": "click"})
 
+    def test_a_model_that_sees_gets_the_picture_and_one_that_cannot_gets_the_text_with_its_place(self):
+        import numpy
+
+        class Eyes:
+            def analyze(self, frame, question="", objects=True):
+                return "Text read, as text (x, y) in pixels of this image: Save (412, 88)"
+
+        picture = numpy.zeros((4, 4, 3), numpy.uint8)
+        args = {"action": "click", "monitor": 1, "x": 412, "y": 88}
+        with mock.patch("argos.screen.monitors", return_value=[]), mock.patch("argos.screen.grab", return_value=picture), \
+                mock.patch("argos.screen.encode", return_value="picture") as encode, \
+                mock.patch("argos.control.act") as act, mock.patch("argos.tools.time.sleep"):
+            blind = Toolbox(self.work, self.config.home, self.skills, vision=Eyes(), sees=False)
+            text, images = blind.run("computer", dict(args))
+            self.assertIn("Save (412, 88)", text)
+            self.assertEqual(images, [])
+            seeing = Toolbox(self.work, self.config.home, self.skills, sees=True)
+            self.assertEqual(seeing.run("computer", dict(args))[1], ["picture"])
+        self.assertEqual(act.call_count, 2)
+        encode.assert_called_once()
+        with self.assertRaisesRegex(ToolError, "cannot see"):
+            Toolbox(self.work, self.config.home, self.skills, sees=False).run("computer", dict(args))
+
+
+class TextPlace(unittest.TestCase):
+    def test_each_piece_of_text_keeps_its_centre(self):
+        reader = mock.Mock(return_value=[([[10, 20], [30, 20], [30, 40], [10, 40]], "Save", 0.9)])
+        eyes = Eyes("unused")
+        with mock.patch.object(Eyes, "_module", return_value=mock.Mock(TextReader=mock.Mock(return_value=reader))):
+            self.assertEqual(eyes.read(None), [("Save", 20, 30)])
+
+    def test_the_report_for_a_model_without_sight_has_the_places(self):
+        fake = mock.Mock(config=mock.Mock(data={"vision": {"ocr": True, "describe": False}}),
+                         read=mock.Mock(return_value=[("Save", 412, 88)]))
+        report = vision.Vision.analyze(fake, mock.Mock(shape=(176, 320, 3)), objects=False)
+        self.assertIn("Save (412, 88)", report)
+
 
 class Memory(Base):
     def test_notes_are_added_changed_and_limited(self):
