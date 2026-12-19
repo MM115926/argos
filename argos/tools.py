@@ -10,7 +10,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import control, documents, sandbox, screen, uia, web_tools, windows
+from . import control, documents, hands, sandbox, screen, uia, web_tools, windows
 from .phrases import Phrases
 
 # Key combos that close, delete or quit need a yes every time, even in free mode
@@ -65,15 +65,17 @@ SPECS = [
           id=_I, action=_S, text=_S, timeout=_I),
     _spec("web_search", "Search the web.", ["query"], query=_S),
     _spec("web_fetch", "Read a web page or a PDF from a public address.", ["url"], url=_S),
-    _spec("computer", "Use the mouse and keyboard. Take a screenshot of the monitor first: x and y are pixels "
+    _spec("computer", "Use a mouse and a keyboard of your own: the user keeps theirs and can go on working. Take a screenshot of the monitor first: x and y are pixels "
           "of that screenshot. action: screenshot, controls, click_name, click, double_click, right_click, move, "
           "type, key or scroll. controls lists the named buttons, links and menus of the active window. "
           "click_name presses the control with that exact name (text) and fill replaces what the text field called "
           "name holds with text; amount picks which one if several share it. With window (part of its title) these "
           "three work in a window behind others, so the user can go on with something else; windows lists them. "
           "screenshot needs no x or y; the others need monitor, x and y. type and key click at x,y first. text "
-          "is what to type or a shortcut such as ctrl+s. amount scrolls (negative: down).",
-          ["action"], action=_S, monitor=_I, x=_I, y=_I, text=_S, amount=_I, window=_S, name=_S),
+          "is what to type or a shortcut such as ctrl+s. amount scrolls (negative: down). Some programs (games, "
+          "some terminals) ignore your mouse and keyboard: if a screenshot shows that nothing happened, repeat with "
+          "borrow=true, which takes the user's own for a moment and asks them first.",
+          ["action"], borrow=_B, action=_S, monitor=_I, x=_I, y=_I, text=_S, amount=_I, window=_S, name=_S),
     _spec("point", "Show the user where something is, without touching it: draws a numbered mark on their screen. "
           "Use it when they ask how to do something or where it is. name: the exact name of a control of the "
           "active window; or monitor, x and y in screenshot pixels, with width and height to frame an area. "
@@ -237,8 +239,11 @@ class Toolbox:
         if name != "computer":
             return False
         action = args.get("action")
+        if args.get("borrow"):
+            self.under = "with your own mouse and keyboard, for a moment"
+            return True
         if action == "click_name":
-            return self.phrases.risky(args.get("text"))
+            return self.phrases.risky(args.get("text") or args.get("name"))
         if action == "key" and control.normal_combo(args.get("text")) in RISKY_KEYS:
             return True
         if action not in ("click", "double_click", "type", "key"):
@@ -287,14 +292,14 @@ class Toolbox:
             name = "screen"
         where = f"the window \"{args['window']}\"" if args.get("window") else "the active window"
         if name == "computer" and args.get("action") == "click_name":
-            return f"click the control named \"{args.get('text', '')}\" in {where}"
+            return f"click the control named \"{args.get('text') or args.get('name', '')}\" in {where}"
         if name == "computer" and args.get("action") == "fill":
             return f"replace the text of \"{args.get('name', '')}\" in {where} with\n{args.get('text', '')}"
         if name == "computer" and args.get("action") in ("controls", "windows"):
             return f"read the names of the {args['action']}" + (f" of {where}" if args["action"] == "controls" else "")
         if name == "computer":
             return (f"{args.get('action')} at monitor {args.get('monitor')}, x={args.get('x')}, y={args.get('y')}"
-                    + (f"\non {self.under}" if self.under else "") + f"\n{args.get('text', '')}")
+                    + (f"\n{'' if args.get('borrow') else 'on '}{self.under}" if self.under else "") + f"\n{args.get('text', '')}")
         if name.startswith("mcp__"):
             return f"{name}\n{json.dumps(args, ensure_ascii=False, indent=2)[:4000]}"
         if name == "look":
@@ -603,10 +608,15 @@ class Toolbox:
         if missing:
             raise ToolError(f"Missing arguments: {', '.join(missing)}")
         try:
-            if self.overlay and self.rings:
-                self._aim(*control.real_point(screen.monitors(), int(args["monitor"]), int(args["x"]), int(args["y"])))
-            control.act(str(args["action"]), args["monitor"], args["x"], args["y"],
-                        str(args.get("text", "")), args.get("amount", 0))
+            point = control.real_point(screen.monitors(), int(args["monitor"]), int(args["x"]), int(args["y"]))
+            what = str(args["action"]), point, str(args.get("text", "")), args.get("amount", 0)
+            if args.get("borrow"):
+                self._aim(*point)
+                control.perform(*what)
+            else:
+                hands.perform(*what, show=self._aim)
+        except hands.NeedsMouse as refused:
+            raise ToolError(f"{refused}. Repeat it with borrow=true if it is worth asking the user") from None
         except control.Stopped as stop:  # Esc twice or the mouse: the user wants the whole run to end
             if self.cancel:
                 self.cancel.set()
@@ -633,20 +643,23 @@ class Toolbox:
                 if not args.get("name") or "text" not in args:
                     raise ToolError("fill needs name, the text field as the controls action lists it, and text")
                 target = uia.find(items, str(args["name"]), args.get("amount") or None)
+                self._aim(target["x"], target["y"])
                 if not uia.fill(hwnd, target, str(args["text"])):
                     raise ToolError("That field does not accept it: click it and use type")
-                self._stay(behind, hwnd, before)
+                hands.stay(before, hwnd)
                 return f"\"{target['name']}\" now holds the text.", []
-            if not args.get("text"):
+            wanted = args.get("text") or args.get("name")  # models put it in either
+            if not wanted:
                 raise ToolError("click_name needs text: the exact name of the control, as the controls action lists it")
-            target = uia.find(items, str(args["text"]), args.get("amount") or None)
-            if not behind:
+            target = uia.find(items, str(wanted), args.get("amount") or None)
+            with hands.watching() as guard:
                 self._aim(target["x"], target["y"])
+                guard.check()
             if not uia.press(hwnd, target):
                 if behind:
                     raise ToolError("That control can only be used with the mouse: bring its window to the front")
-                control.perform("click", (target["x"], target["y"]))
-            self._stay(behind, hwnd, before)
+                hands.perform("click", (target["x"], target["y"]))
+            hands.stay(before, hwnd)
         except control.Stopped as stop:
             if self.cancel:
                 self.cancel.set()
@@ -656,18 +669,10 @@ class Toolbox:
         time.sleep(0.5)
         return f"Clicked {target['type']} \"{target['name']}\". Take a screenshot or list the controls to check.", []
 
-    def _stay(self, behind, hwnd, before):
-        """Older programs come to the front when one of their controls is used: the user goes on where they were."""
-        if behind and before != hwnd:
-            time.sleep(0.15)
-            if windows.root(uia.foreground()) == hwnd:
-                windows.front(before)
-
     def _aim(self, x, y):
-        """Let the user see where the click is going, with time to stop it."""
+        """Let the user see where the pointer is going."""
         if self.overlay and self.rings:
             self.overlay.target(x, y)
-            time.sleep(0.35)
 
     def _point(self, args):
         if not self.overlay:

@@ -109,6 +109,8 @@
       <div class="track"><div id="meter-fill"></div></div>
     </div>
     <button id="undo" class="icon-button" title="Undo the agent's last edit"><svg class="icon"><use href="#i-undo"/></svg></button>
+    <button id="toggle-system" class="ghost" title="CPU, GPU, temperatures, memory and model">System</button>
+    <button id="toggle-voice" class="ghost" title="Voice mode: just talk, with no name and no button"><svg class="icon"><use href="#i-mic"/></svg><span>Voice</span></button>
     <button id="toggle-vision" class="ghost"><svg class="icon"><use href="#i-eye"/></svg>Vision</button>
   </header>
 
@@ -126,6 +128,16 @@
     </div>
     <div id="log"></div>
   </div>
+
+  <section id="voice-mode" aria-label="Voice mode" hidden>
+    <canvas id="stage" title="It winks"></canvas>
+    <strong id="figure-turn" role="status"></strong>
+    <p id="figure-text"></p>
+    <div>
+      <button type="button" id="voice-back" class="ghost">Back to the chat</button>
+      <button type="button" id="voice-mode-switch" class="ghost"></button>
+    </div>
+  </section>
 
   <div class="dock">
     <div id="voice-bar" role="status" hidden>
@@ -147,6 +159,11 @@
     </form>
   </div>
 </main>
+
+<aside id="system" aria-label="System" hidden>
+  <div class="system-head"><strong>System</strong><button id="close-system" class="icon-button" title="Close"><svg class="icon"><use href="#i-x"/></svg></button></div>
+  <div id="system-cards"></div>
+</aside>
 
 <aside id="vision" hidden>
   <div class="panel-head"><h2>Vision</h2><button id="close-vision" class="icon-button" title="Close"><svg class="icon"><use href="#i-x"/></svg></button></div>
@@ -277,7 +294,7 @@
   <label class="toggle"><span><strong>Keep running when closed</strong><small>Reopening is instant; models stay loaded</small></span><input type="checkbox" data-app="keep_running"><i></i></label>
   <div class="setting"><span><strong>Desktop shortcut</strong><small>Opens Argos without any console</small></span><button type="button" id="make-shortcut" class="ghost">Create</button></div>
   <h3>Phone</h3>
-  <label class="toggle"><span><strong>Access from your phone</strong><small>Tailscale or the same Wi-Fi. Whoever scans the code controls the agent</small></span><input type="checkbox" id="phone"><i></i></label>
+  <label class="toggle"><span><strong>Access from your phone</strong><small>Tailscale or the same Wi-Fi, while Argos is open. Whoever scans the code controls the agent</small></span><input type="checkbox" id="phone"><i></i></label>
   <div id="phone-info" class="custom" hidden>
     <img id="phone-qr" alt="QR code to open Argos on the phone" width="200" height="200">
     <small id="phone-url"></small>
@@ -306,6 +323,7 @@
   <label class="toggle"><span><strong>Companion on the screen</strong><small>Follows your voice and shows where it is going to click</small></span><input type="checkbox" data-voice="overlay"><i></i></label>
   <div class="setting"><span><strong>Animations</strong><small>Lower them while the GPU is busy elsewhere</small></span>
     <select data-app="animations" aria-label="Animations"><option value="full">Full</option><option value="calm">Calm</option><option value="off">Off</option></select></div>
+  <div class="setting"><span><strong>Reactivity</strong><small>How much the particles follow the voices</small></span><input type="range" data-app="reactivity" min="0" max="100" step="5" aria-label="Reactivity"></div>
   <label class="toggle"><span><strong>Open tool cards</strong><small>Show code, output and images without clicking</small></span><input type="checkbox" data-app="open_tools"><i></i></label>
   <label class="toggle"><span><strong>Enter sends</strong><small>Otherwise Ctrl+Enter sends</small></span><input type="checkbox" data-app="enter_sends"><i></i></label>
   <h3>Agent</h3>
@@ -345,6 +363,7 @@
 
 <div id="toast" role="status" hidden></div>
 <script src="/core.js"></script>
+<script src="/stage.js"></script>
 <script src="/markdown.js"></script>
 <script src="/app.js"></script>
 </body>

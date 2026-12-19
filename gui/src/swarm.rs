@@ -1,62 +1,138 @@
-//! The Argos core: a particle swarm that morphs between 3D shapes. The same motion as core.js.
+//! The Argos core: a particle swarm that morphs between 3D shapes, never the same ones. The same motion as core.js.
 
 use eframe::egui::epaint::{Mesh, Vertex};
 use eframe::egui::{self, pos2, vec2, Color32, Pos2, Rect, Sense, Shape, Stroke, TextureHandle, Ui};
 
 const TAU: f32 = std::f32::consts::TAU;
 const COLORS: [[u8; 3]; 4] = [[255, 184, 76], [255, 92, 138], [164, 108, 255], [72, 214, 255]];
-const SHAPES: usize = 5;
+const KINDS: usize = 7;
+/// What suits each moment: round and calm to listen, busy to think.
+pub const CALM: &[usize] = &[0, 4, 5];
+pub const BUSY: &[usize] = &[1, 2, 3, 6];
 
-fn shape(kind: usize, i: usize, n: usize) -> [f32; 3] {
-    let (fi, fnn) = (i as f32, n as f32);
-    let a = fi * 2.39996;
-    match kind {
-        0 => {
-            // sphere
-            let y = 1.0 - (2.0 * (fi + 0.5)) / fnn;
+/// One shape: a family and where it falls between its limits, so that two of the same family are not alike.
+pub struct Form {
+    pub kind: usize,
+    a: f32,
+    b: f32,
+    c: f32,
+}
+
+impl Form {
+    /// By chance, but never one of the last two families and often one that suits the moment.
+    pub fn pick(random: &mut Random, before: [usize; 2], mood: &[usize]) -> Form {
+        loop {
+            let chance = random.next();
+            let kind = if !mood.is_empty() && random.next() < 0.75 { mood[(chance * mood.len() as f32) as usize % mood.len()] }
+                       else { (chance * KINDS as f32) as usize % KINDS };
+            if !before.contains(&kind) {
+                return Form { kind, a: random.next(), b: random.next(), c: random.next() };
+            }
+        }
+    }
+
+    pub fn sphere() -> Form {
+        Form { kind: 0, a: 0.0, b: 0.0, c: 0.0 }
+    }
+
+    /// Place of particle i of n, inside the unit ball, and where its surface faces.
+    pub fn at(&self, i: usize, n: usize) -> [f32; 6] {
+        let (a, b, c) = (self.a, self.b, self.c);
+        let (fi, part) = (i as f32, i as f32 / n as f32);
+        let round = (fi * 2.399_963) % TAU;
+        let ball = |y: f32| {
             let r = (1.0 - y * y).max(0.0).sqrt();
-            [r * a.cos(), y, r * a.sin()]
-        }
-        1 => {
-            // trefoil knot
-            let t = (fi / fnn) * TAU;
-            let w = 0.1;
-            [(t.sin() + 2.0 * (2.0 * t).sin()) / 3.1 + w * a.cos(),
-             (t.cos() - 2.0 * (2.0 * t).cos()) / 3.1 + w * a.sin(),
-             -(3.0 * t).sin() / 2.4 + w * (a * 1.7).cos()]
-        }
-        2 => {
-            // spiral galaxy
-            let r = (fi / fnn).sqrt();
-            let angle = r * 7.0 + ((i % 3) as f32 * TAU) / 3.0 + (fi * 12.9).sin() * 0.28;
-            [r * angle.cos(), (fi * 78.2).sin() * 0.12 * (1.0 - r), r * angle.sin()]
-        }
-        3 => {
-            // double helix
-            let t = fi / fnn;
-            let angle = t * TAU * 3.2 + (i % 2) as f32 * std::f32::consts::PI;
-            let rung = if i % 9 == 0 { (i % 27) as f32 / 13.0 - 1.0 } else { 1.0 };
-            [0.45 * rung * angle.cos(), t * 1.9 - 0.95, 0.45 * rung * angle.sin()]
-        }
-        _ => {
-            // torus
-            let u = (fi / fnn) * TAU * 23.0;
-            let v = (fi / fnn) * TAU;
-            let r = 0.7 + 0.27 * u.cos();
-            [r * v.cos(), 0.27 * u.sin(), r * v.sin()]
+            [r * round.cos(), y, r * round.sin()]
+        };
+        // A thread with some body: the particles stand around the line
+        let thread = |x: f32, y: f32, z: f32, wide: f32| {
+            let out = ball(((fi * 0.618_034).fract()) * 2.0 - 1.0);
+            [x + out[0] * wide, y + out[1] * wide, z + out[2] * wide, out[0], out[1], out[2]]
+        };
+        match self.kind {
+            0 => {
+                // sphere, from smooth to a flower
+                let out = ball(1.0 - 2.0 * (fi + 0.5) / n as f32);
+                let (high, petals) = (a * 0.32, 2.0 + (b * 5.0).floor());
+                let size = (1.0 + high * (petals * round + out[1] * c * 5.0).sin() * (1.0 - out[1] * out[1])) / (1.0 + high);
+                [out[0] * size, out[1] * size, out[2] * size, out[0], out[1], out[2]]
+            }
+            1 => {
+                // knot that winds p times one way and q the other
+                let (p, q) = [(2.0, 3.0), (3.0, 2.0), (2.0, 5.0), (3.0, 4.0), (3.0, 5.0)][(a * 5.0) as usize % 5];
+                let t = part * TAU;
+                let r = (2.0 + (q * t).cos()) / 3.1;
+                thread(r * (p * t).cos(), r * (p * t).sin(), -(q * t).sin() / 2.6, 0.05 + b * 0.06)
+            }
+            2 => {
+                // spiral galaxy
+                let arms = 2 + (a * 4.0) as usize % 4;
+                let r = part.sqrt();
+                let angle = r * (4.0 + b * 5.0) + (i % arms) as f32 * TAU / arms as f32 + (fi * 12.9).sin() * 0.28;
+                let side = (fi * 78.2).sin();
+                [r * angle.cos(), side * (0.08 + c * 0.12) * (1.0 - r), r * angle.sin(), 0.0, side.signum(), 0.0]
+            }
+            3 => {
+                // helix of two or three strands, wider or narrower in the middle
+                let strands = 2 + (a * 2.0) as usize % 2;
+                let angle = part * TAU * (2.0 + b * 2.5) + (i % strands) as f32 * TAU / strands as f32;
+                let rung = if strands == 2 && i % 9 == 0 { (i % 27) as f32 / 13.0 - 1.0 } else { 1.0 };
+                let y = part * 1.9 - 0.95;
+                let r = 0.45 * rung * (1.0 + (c - 0.5) * (y * 3.1).cos() * 0.8);
+                thread(r * angle.cos(), y, r * angle.sin(), 0.03)
+            }
+            4 => {
+                // ring, smooth or with waves
+                let (u, v) = (part * TAU * 23.0, part * TAU);
+                let waves = (b * 7.0).floor();
+                let tube = (0.16 + a * 0.16) * if waves > 1.0 { 1.0 + 0.3 * (waves * v).sin() } else { 1.0 };
+                let r = 0.68 + tube * u.cos();
+                [r * v.cos(), tube * u.sin(), r * v.sin(), u.cos() * v.cos(), u.sin(), u.cos() * v.sin()]
+            }
+            5 => {
+                // orbits around a heart
+                if i % 4 == 0 {
+                    let out = ball(1.0 - 2.0 * (fi + 0.5) / n as f32);
+                    return [out[0] * 0.3, out[1] * 0.3, out[2] * 0.3, out[0], out[1], out[2]];
+                }
+                let orbits = 3 + (a * 3.0) as usize % 3;
+                let k = (i / 4 % orbits) as f32;
+                let (lean, r) = (k * std::f32::consts::PI / orbits as f32 + b, 0.95 - k * 0.10 * c);
+                let (x, z) = (r * round.cos(), r * round.sin());
+                let (y, z) = (-z * lean.sin(), z * lean.cos());
+                let way = k * 1.3;
+                thread(x * way.cos() - z * way.sin(), y, x * way.sin() + z * way.cos(), 0.022)
+            }
+            _ => {
+                // a ribbon that crosses itself
+                let (p, q, r) = [(3.0, 2.0, 5.0), (2.0, 3.0, 4.0), (3.0, 4.0, 5.0), (1.0, 2.0, 3.0), (2.0, 3.0, 5.0)][(a * 5.0) as usize % 5];
+                let t = part * TAU;
+                thread((p * t + c * 1.5).sin() * 0.74, (q * t + 0.6).sin() * 0.74, (r * t).sin() * 0.74, 0.03 + b * 0.05)
+            }
         }
     }
 }
 
-struct Random(u64);
+pub struct Random(u64);
 
 impl Random {
-    fn next(&mut self) -> f32 {
+    /// Different every time Argos opens.
+    pub fn new(salt: u64) -> Self {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |t| t.as_nanos() as u64);
+        Random((now ^ 0x9e37_79b9_7f4a_7c15 ^ salt) | 1)
+    }
+
+    pub fn next(&mut self) -> f32 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         (self.0 % 100_000) as f32 / 100_000.0
     }
+}
+
+fn place(form: &Form, i: usize, n: usize) -> [f32; 3] {
+    let [x, y, z, ..] = form.at(i, n);
+    [x, y, z]
 }
 
 struct Particle {
@@ -78,7 +154,9 @@ pub struct Swarm {
     particles: Vec<Particle>,
     goal: Vec<[f32; 3]>,
     from: Vec<[f32; 3]>,
-    shape: usize,
+    /// The last two families, and how long this one stays
+    before: [usize; 2],
+    stay: f32,
     since: f32,
     angle: f32,
     phase: f32,
@@ -90,6 +168,7 @@ pub struct Swarm {
     burst: f32,
     /// The voice: how loud it is now, the same smoothed, how much of the swarm wears its colour, and which
     loud: f32,
+    react: f32,
     sound: f32,
     talking: bool,
     tint: f32,
@@ -103,7 +182,7 @@ pub struct Swarm {
 
 impl Swarm {
     pub fn new(count: usize) -> Self {
-        let mut random = Random(0x9e3779b97f4a7c15 ^ count as u64);
+        let mut random = Random::new(count as u64);
         let particles = (0..count)
             .map(|i| Particle {
                 at: [random.next() * 0.3 - 0.15, random.next() * 0.3 - 0.15, random.next() * 0.3 - 0.15],
@@ -112,10 +191,10 @@ impl Swarm {
                 phase: random.next() * TAU,
             })
             .collect();
-        let goal: Vec<[f32; 3]> = (0..count).map(|i| shape(0, i, count)).collect();
-        Swarm { particles, from: goal.clone(), goal, shape: 0, since: 0.0, angle: 0.0, phase: 0.0, mix: 1.0, born: 0.0,
+        let goal: Vec<[f32; 3]> = (0..count).map(|i| place(&Form::sphere(), i, count)).collect();
+        Swarm { particles, from: goal.clone(), goal, before: [0, 0], stay: 6.0, since: 0.0, angle: 0.0, phase: 0.0, mix: 1.0, born: 0.0,
                 clock: 0.0, energy: 0.0, swell: 0.0, burst: 0.0,
-                loud: 0.0, sound: 0.0, talking: false, tint: 0.0, hue: 3, bolts: Vec::new(), random, last: 0.0,
+                loud: 0.0, react: 0.4, sound: 0.0, talking: false, tint: 0.0, hue: 3, bolts: Vec::new(), random, last: 0.0,
                 settled: false, sprites: None }
     }
 
@@ -123,8 +202,9 @@ impl Swarm {
         self.swell = 1.0;
     }
 
-    /// Whose turn it is to talk and how loud it sounds (0 to 1).
-    pub fn voice(&mut self, turn: &str, level: f32) {
+    /// Whose turn it is to talk, how loud it sounds and how much it should be followed (0 to 1).
+    pub fn voice(&mut self, turn: &str, level: f32, react: f32) {
+        self.react = react;
         let hue = match turn {
             "listening" => Some(3),
             "thinking" => Some(2),
@@ -134,7 +214,7 @@ impl Swarm {
         };
         self.talking = hue.is_some();
         self.hue = hue.unwrap_or(self.hue);
-        self.loud = if self.talking { level } else { 0.0 };
+        self.loud = if self.talking { (level * react * 2.0).min(1.3) } else { 0.0 };
     }
 
     fn target(&self, i: usize) -> [f32; 3] {
@@ -148,9 +228,12 @@ impl Swarm {
     /// Morph from wherever the swarm is heading now, so a change never jumps.
     fn next(&mut self) {
         let now: Vec<[f32; 3]> = (0..self.particles.len()).map(|i| self.target(i)).collect();
-        self.shape = (self.shape + 1) % SHAPES;
+        let mood = if self.energy > 0.4 || self.talking && self.hue == 2 { BUSY } else if self.talking && self.hue == 3 { CALM } else { &[] };
+        let form = Form::pick(&mut self.random, self.before, mood);
+        self.before = [self.before[1], form.kind];
+        self.stay = 8.0 + self.random.next() * 6.0;
         let count = self.particles.len();
-        self.goal = (0..count).map(|i| shape(self.shape, i, count)).collect();
+        self.goal = (0..count).map(|i| place(&form, i, count)).collect();
         self.from = now;
         self.mix = 0.0;
         self.since = 0.0;
@@ -159,14 +242,14 @@ impl Swarm {
     fn step(&mut self, dt: f32, busy: bool) {
         self.clock += dt;
         self.energy += (if busy { 1.0 } else { 0.0 } - self.energy) * 0.025;
-        self.sound += (self.loud - self.sound) * if self.loud > self.sound { 0.5 } else { 0.16 };
+        self.sound += (self.loud - self.sound) * if self.loud > self.sound { 0.06 + 0.34 * self.react } else { 0.04 + 0.10 * self.react };
         self.tint += (if self.talking { 0.85 } else { 0.0 } - self.tint) * 0.08;
         self.swell *= (-dt * 3.0).exp();
         self.burst += (self.swell - self.burst) * 0.12;
         self.since += dt;
         self.born = (self.born + dt / 1.8).min(1.0);
-        self.mix = (self.mix + dt / (3.4 - self.energy * 1.4)).min(1.0);
-        if self.mix >= 1.0 && self.since > 6.0 - self.energy * 2.5 {
+        self.mix = (self.mix + dt / (6.5 - self.energy * 2.0)).min(1.0);
+        if self.mix >= 1.0 && self.since > self.stay - self.energy * 2.5 {
             self.next();
         }
         self.angle += dt * (0.3 + self.energy * 1.1);
@@ -314,7 +397,7 @@ impl Swarm {
             let z = p.at[1] * st + z0 * ct;
             let depth = 2.6 / (2.6 + z);
             // Each word runs through the swarm as a wave, from the centre out
-            let wave = 1.0 + self.sound * 0.4 * (x.hypot(y) * 7.0 - self.clock * 13.0 + p.phase * 0.4).sin();
+            let wave = 1.0 + self.sound * 0.28 * (x.hypot(y) * 6.0 - self.clock * 8.0 + p.phase * 0.4).sin();
             let mut at = center + vec2(x, y) * (radius * depth * beat * wave);
             if let (Some(pointer), true) = (pointer, big) {
                 let away = at - pointer;

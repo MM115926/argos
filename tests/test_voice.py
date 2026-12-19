@@ -1,6 +1,7 @@
 """Voice without a microphone, speakers or models: the sound process is replaced."""
 import io
 import json
+import os
 import tarfile
 import time
 import unittest
@@ -140,6 +141,49 @@ class Talking(Base):
         self.voice._confirm("Delete. Are you sure?", mock.Mock())
         self.voice.question[1] = 0
         until(lambda: self.voice.question is None)
+
+    def test_talking_over_a_reply_silences_it_and_its_own_echo_does_not(self):
+        self.voice.converse(True)
+        self.voice._say("The tests pass and I changed two files in the project.")
+        self.voice._event("saying", *next(iter(self.voice.speaking.items())))
+        self.voice._event("partial", "the test pass and I change two files")
+        self.assertTrue(self.voice.speaking)
+        self.voice._event("partial", "wait, look at something else")
+        self.assertFalse(self.voice.speaking)
+        self.model.openai("Sure.")
+        self.hear("Wait, look at something else.")
+        until(lambda: self.model.requests)
+        self.assertIn("look at something else", str(self.model.requests[-1]))
+
+    def test_the_rest_of_a_silenced_reply_is_not_read_and_the_next_one_is(self):
+        self.model.openai("One. Two.")
+        self.hear("Argos, count")
+        until(lambda: self.voice.runs)
+        self.voice.hush()
+        until(lambda: not self.app.busy.locked())
+        time.sleep(0.3)
+        self.assertNotIn(self.voice.phrases.reply("done"), self.spoken())
+        self.model.openai("Three.")
+        self.hear("Argos, go on")
+        until(lambda: "Three." in self.spoken())
+
+    def test_voice_mode_needs_no_name_and_lasts_until_it_is_turned_off(self):
+        self.voice.save({"wake": False})
+        self.voice.converse(True)
+        self.assertTrue(self.voice.microphone)
+        self.assertEqual(self.voice.turn(), "listening")
+        self.hear("Um.")
+        for answer in ("First.", "Second."):
+            self.model.openai(answer)
+            self.hear("Explain this project to me.")
+            until(lambda: answer in self.spoken())
+            self.finish_speaking()
+            until(lambda: not self.app.busy.locked())
+        self.assertEqual(len(self.model.requests), 2)
+        self.assertTrue(json.loads((self.config.home / "config.json").read_text(encoding="utf-8"))["voice"]["conversation"])
+        self.hear("Go to sleep.")
+        until(lambda: not self.voice.conversation)
+        until(lambda: not self.voice.microphone)
 
     def test_stop_works_over_its_own_voice(self):
         self.voice.say("There are three folders and everything works.")
@@ -372,6 +416,21 @@ class Sounds(unittest.TestCase):
         np.testing.assert_array_equal(out, block)
         self.assertEqual(loud, 0.0)
 
+    def test_the_orb_takes_the_shape_of_what_is_said(self):
+        from argos import shapes
+
+        for said, shape, read in (("\u23F0 It is time.", "\u23F0", "It is time."), ("It is 14:35 now.", "14:35", "It is 14:35 now."),
+                                  ("Battery at 45 %.", "45%", "Battery at 45 %."), ("\U0001F44D\U0001F3FD Done", "\U0001F44D", "Done"),
+                                  ("Version 3.5 is out", "", "Version 3.5 is out")):
+            self.assertEqual((shapes.of(said), shapes.without_emoji(said)), (shape, read))
+        self.assertEqual(voice.Reader().add("All done. \U0001F389\n"), ["All done. \U0001F389"])
+        cloud = shapes.points("\u2764")
+        if os.name == "nt":
+            self.assertEqual(len(cloud), shapes.POINTS * 6)
+        places = list(zip(*[iter(cloud)] * 6))
+        self.assertTrue(all(abs(x) <= 1.31 and abs(y) <= 1.01 and abs(z) < 0.3 for x, y, z, *_ in places))
+        self.assertTrue(all(abs(nx * nx + ny * ny + nz * nz - 1) < 0.01 for _, _, _, nx, ny, nz in places))
+
     def test_replies_are_cut_where_a_person_would_breathe(self):
         reader, out = voice.Reader(), []
         for piece in ("The file server.py has ver", "sion 3.5 now. And it", " works!\n- **One** thing\n| a | b |\n", "End"):
@@ -379,7 +438,7 @@ class Sounds(unittest.TestCase):
         out += reader.add("", end=True)
         self.assertEqual(out, ["The file server.py has version 3.5 now.", "And it works!", "One thing", "End"])
         self.assertTrue(reader.skipped)
-        self.assertEqual(voice.plain("# See https://example.com/a/b?c=1 \U0001F600 `x`"), "See example.com x")
+        self.assertEqual(voice.plain("# See https://example.com/a/b?c=1 `x`"), "See example.com x")
 
 
 class Commands(Base):
@@ -415,7 +474,7 @@ class Commands(Base):
     def test_a_risky_button_is_asked_about_and_two_alike_are_not_guessed(self):
         items = [{"name": n, "type": "Button", "x": 1, "y": 2} for n in ("Delete", "Save", "Open", "Open")]
         with mock.patch("argos.instant._control", side_effect=lambda name: [i for i in items if i["name"] == name]), \
-                mock.patch("argos.control.perform") as click:
+                mock.patch("argos.hands.perform") as click:
             self.assertIn("Are you sure", self.instant.run("click", {"name": "Delete"}))
             click.assert_not_called()
             self.asked[0][1]()
@@ -472,7 +531,7 @@ class Guide(Base):
 
     def test_it_points_without_touching(self):
         with mock.patch("argos.screen.monitors", return_value=[(0, 0, 3840, 2160)]), \
-                mock.patch("argos.control.perform") as touched:
+                mock.patch("argos.hands.perform") as touched:
             self.toolbox.run("point", {"monitor": 1, "x": 100, "y": 50, "width": 40, "height": 10, "text": "Here"})
             touched.assert_not_called()
         self.assertEqual(self.sent, [("mark", 200, 100, 80, 20, "Here", 1)])

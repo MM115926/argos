@@ -34,6 +34,7 @@ DEFAULTS = {
         "start_minimized": True,  # applies to the launch done by Windows at sign-in
         "keep_running": False,
         "animations": "full",
+        "reactivity": 40,  # how much the particles follow the voice, 0 to 100
         "enter_sends": True,
         "open_tools": True,
         # A new name: the old max_steps saved 50 for everyone, chosen or not
@@ -53,6 +54,7 @@ DEFAULTS = {
         "language": "",  # of the voice; empty: the one Windows is in
         "shortcut": "ctrl+alt+v",
         "only_me": False,
+        "conversation": False,  # voice mode, with no name and no button
         "overlay": True,  # the small companion on the screen
     },
     "vision": {

@@ -213,6 +213,28 @@ pre:empty { display: none; }
 .core-voice { width: 44px; height: 44px; flex: none; }
 #voice-text { flex: 1; min-width: 0; color: var(--soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #voice-bar button { min-height: 28px; }
+#voice-mode { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 6px; padding: 0 20px 18px; text-align: center; background: #04050a; }
+#voice-mode[hidden] { display: none; }
+#voice-mode > :not(canvas) { position: relative; }
+#stage { position: absolute; inset: 0; width: 100%; height: 100%; cursor: pointer; }
+#figure-turn { font-size: 13px; letter-spacing: 4px; text-transform: uppercase; color: var(--soft); pointer-events: none; }
+#figure-text { margin: 0; height: 78px; max-width: 760px; overflow: hidden; font-size: 19px; pointer-events: none; }
+#figure-text.long { font-size: 14px; }
+#system { width: 300px; flex: none; overflow-y: auto; padding: 12px 14px; background: var(--side); border-left: 1px solid var(--line); }
+#system[hidden] { display: none; }
+.system-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+.meter-card { margin-bottom: 8px; padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); font-size: 12px; }
+.meter-card header { display: grid; grid-template-columns: 58px 1fr; gap: 2px 10px; align-items: center; margin-bottom: 6px; }
+.meter-card .gauge { grid-row: span 3; width: 58px; height: 58px; }
+.meter-card .gauge text { fill: var(--text); stroke: none; font-size: 14px; font-weight: 600; text-anchor: middle; dominant-baseline: central; }
+.meter-card svg { fill: none; }
+.meter-card .minute { width: 100%; height: 18px; }
+.meter-card span { color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.meter-card p { display: flex; justify-content: space-between; gap: 10px; margin: 3px 0 0; color: var(--dim); }
+.meter-card .link { padding: 0; border: 0; background: none; color: var(--accent); font: inherit; cursor: pointer; }
+.meter-card p b { font-weight: 400; color: var(--soft); text-align: right; overflow-wrap: anywhere; }
+#toggle-voice.on { background: var(--accent); color: var(--on-accent, #1a1204); }
+.talking #scroll, .talking .dock { display: none; }
 #voice-options select, #voice-options input:not([type=checkbox]) { width: 190px; }
 #mic.on { color: var(--on-accent); background: var(--accent); }
 #mic.off { opacity: .45; }
@@ -327,7 +349,7 @@ dialog .toggle { margin-top: 8px; }
 #toast { position: fixed; top: 66px; right: 18px; z-index: 5; max-width: 380px; padding: 11px 15px; background: var(--raised); border: 1px solid var(--line-strong); border-left: 3px solid var(--accent); border-radius: var(--radius); box-shadow: 0 12px 34px #0009; white-space: pre-wrap; animation: rise .18s ease-out; }
 #toast.bad { border-left-color: var(--bad); }
 
-@media (max-width: 1150px) { #vision { position: fixed; top: 0; right: 0; bottom: 0; z-index: 3; box-shadow: -20px 0 50px #0008; } .hint, .badge:not(.free) { visibility: hidden; } }
+@media (max-width: 1150px) { #vision, #system { position: fixed; top: 0; right: 0; bottom: 0; z-index: 3; box-shadow: -20px 0 50px #0008; } .hint, .badge:not(.free) { visibility: hidden; } }
 @media (max-width: 760px) { #side { width: 220px; } .suggestions { grid-template-columns: 1fr; } #meter { display: none; } }
 /* The app's own setting decides, not the Windows one: the animation is opt-out in Settings */
 body.still * { animation: none !important; transition: none !important; }

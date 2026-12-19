@@ -32,7 +32,7 @@ pub struct Logs {
 }
 
 /// The page's range input. True when a new value has been chosen.
-fn slider(ui: &mut Ui, value: &mut f64, low: f64, high: f64, step: f64, width: f32) -> bool {
+pub fn slider(ui: &mut Ui, value: &mut f64, low: f64, high: f64, step: f64, width: f32) -> bool {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 18.0), Sense::click_and_drag());
     let (left, right) = (rect.left() + 8.0, rect.right() - 8.0);
     if let Some(at) = response.interact_pointer_pos() {

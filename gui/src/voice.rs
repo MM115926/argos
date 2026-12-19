@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 
 use crate::app::{clock, list, text, App};
 use crate::dialogs::{buttons_row, setting};
+use crate::stage::Stage;
 use crate::swarm::Swarm;
 use crate::theme::*;
 
@@ -21,23 +22,30 @@ const LANGUAGES: [(&str, &str); 32] = [
     ("es", "Spanish"), ("sv", "Swedish"), ("tr", "Turkish"), ("uk", "Ukrainian"), ("vi", "Vietnamese"),
 ];
 const HOLD: f32 = 0.3; // seconds: a shorter press is a click
+const LINGER: f32 = 1.2; // the bar stays this long: between one turn and the next the chat must not jump
 
 pub struct Voice {
     /// The latest line of /api/voice/watch
     pub live: Value,
     pub orb: Swarm,
+    /// Voice mode: its scene, and whether it fills the place of the chat
+    pub stage: Stage,
+    pub open: bool,
+    bar: Option<(Instant, String, String)>,
     pressed: Option<Instant>,
     holding: bool,
     shortcut: String,
     speed: f32,
+    /// The slider of Settings while it is being moved
+    pub react: Option<f64>,
     noticed: Option<Vec<String>>,
     next_status: Option<Instant>,
 }
 
 impl Default for Voice {
     fn default() -> Self {
-        Voice { live: Value::Null, orb: Swarm::new(90), pressed: None, holding: false, shortcut: String::new(),
-                speed: 1.0, noticed: None, next_status: None }
+        Voice { live: Value::Null, orb: Swarm::new(90), stage: Stage::new(), open: false, bar: None, pressed: None, holding: false, shortcut: String::new(),
+                speed: 1.0, react: None, noticed: None, next_status: None }
     }
 }
 
@@ -50,9 +58,11 @@ impl App {
     pub fn voice_live(&mut self, now: Value) {
         let turn = text(&now["turn"]).to_owned();
         let level = now["level"].as_f64().unwrap_or(0.0) as f32;
+        let react = self.option("reactivity").as_f64().unwrap_or(40.0) as f32 / 100.0;
         for swarm in [&mut self.hero, &mut self.small, &mut self.mini, &mut self.voice.orb] {
-            swarm.voice(&turn, level);
+            swarm.voice(&turn, level, react);
         }
+        self.voice.stage.voice(&turn, level, text(&now["form"]), react);
         let error = text(&now["error"]);
         if !error.is_empty() && error != text(&self.voice.live["error"]) {
             self.say(error.to_owned(), true);
@@ -95,19 +105,104 @@ impl App {
         self.voice.noticed = Some(ids);
     }
 
-    pub fn draw_voice_bar(&mut self, ui: &mut Ui) {
-        let turn = self.voice_turn().to_owned();
-        let Some((_, title)) = TURNS.iter().find(|t| t.0 == turn) else { return };
-        let live = &self.voice.live;
-        let words = text(&live[match turn.as_str() {
+    /// Whose turn it is, for people, and what is being heard or said. None when there is nothing to show.
+    fn voice_words(&self) -> Option<(String, String)> {
+        let (turn, live) = (self.voice_turn(), &self.voice.live);
+        let title = TURNS.iter().find(|t| t.0 == turn)?.1;
+        let words = text(&live[match turn {
             "speaking" | "asking" => "said",
             "listening" => "partial",
             _ => "last",
-        }]).to_owned();
+        }]);
         if turn == "thinking" && words.is_empty() {
+            return None;
+        }
+        Some((if live["dictating"] == true { "Dictating" } else { title }.to_owned(), words.to_owned()))
+    }
+
+    /// Opens voice mode, which starts listening, or goes back to the chat, which leaves it listening.
+    pub fn open_voice(&mut self) {
+        self.voice.open = !self.voice.open;
+        self.voice.stage.greet();
+        if self.voice.open && self.voice.live["conversation"] != true {
+            self.voice_call("/conversation", json!({"on": true}));
+        }
+    }
+
+    pub fn draw_voice_button(&mut self, ui: &mut Ui) {
+        let on = self.voice.live["conversation"] == true;
+        let color = if on { ON_ACCENT } else { TEXT };
+        let button = egui::Button::new(RichText::new(if on { "Voice on" } else { "Voice" }).color(color))
+            .fill(if on { ACCENT } else { egui::Color32::TRANSPARENT });
+        if ui.add(button).on_hover_text("Voice mode: just talk, with no name and no button").clicked() {
+            self.open_voice();
+        }
+    }
+
+    /// Voice mode, in the place of the chat.
+    pub fn draw_voice_mode(&mut self, ui: &mut Ui) {
+        let on = self.voice.live["conversation"] == true;
+        let mode = text(self.option("animations")).to_owned();
+        let (title, words) = if on {
+            self.voice_words().unwrap_or_else(|| ("Getting ready".into(), String::new()))
+        } else {
+            ("Voice mode is off".into(), String::new())
+        };
+        let rect = ui.max_rect();
+        let figure = ui.allocate_rect(rect, Sense::click());
+        self.voice.stage.show(ui, rect, self.streaming, &mode);
+        if figure.clicked() {
+            self.voice.stage.greet();
+        }
+        while let Some(form) = self.voice.stage.missing() {
+            let path: String = form.bytes().map(|b| format!("%{b:02X}")).collect();
+            self.api.call(format!("/api/voice/shape?text={path}"), None, move |app, result| {
+                let Ok(points) = result else { return app.voice.stage.forget(&form) };
+                let numbers: Vec<f32> = list(&points).iter().map(|v| v.as_f64().unwrap_or(0.0) as f32).collect();
+                app.voice.stage.learn(form, numbers.chunks_exact(6).map(|at| [0, 1, 2, 3, 4, 5].map(|n| at[n])).collect());
+            });
+        }
+        let wide = (rect.width() - 80.0).min(760.0);
+        let band = egui::Rect::from_center_size(egui::pos2(rect.center().x, rect.bottom() - 104.0), egui::vec2(wide, 176.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(band), |ui| {
+            ui.vertical_centered(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.label(bold(title.to_uppercase(), 13.0).extra_letter_spacing(4.0).color(SOFT));
+                let size = if words.chars().count() > 150 { 14.0 } else { 19.0 };
+                ui.allocate_ui(egui::vec2(wide, 78.0), |ui| {
+                    ui.set_min_height(78.0);
+                    ui.add(egui::Label::new(RichText::new(words).size(size).color(TEXT)).wrap().selectable(false));
+                });
+                let buttons = if on { "Turn off voice mode" } else { "Turn on voice mode" };
+                ui.allocate_ui(egui::vec2(300.0, 34.0), |ui| {
+                    ui.horizontal(|ui| {
+                        if ghost(ui, "Back to the chat").clicked() {
+                            self.voice.open = false;
+                        }
+                        if ghost(ui, buttons).clicked() {
+                            self.voice_call("/conversation", json!({"on": !on}));
+                            self.voice.open = !on;
+                        }
+                    });
+                });
+            });
+        });
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.voice.open = false;
+        }
+    }
+
+    pub fn draw_voice_bar(&mut self, ui: &mut Ui) {
+        let turn = self.voice_turn().to_owned();
+        if let Some((title, words)) = self.voice_words() {
+            self.voice.bar = Some((Instant::now(), title, words));
+        }
+        let Some((since, title, words)) = self.voice.bar.clone() else { return };
+        if since.elapsed().as_secs_f32() > LINGER {
+            self.voice.bar = None;
             return;
         }
-        let title = if live["dictating"] == true { "Dictating" } else { title };
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
         let mode = text(self.option("animations")).to_owned();
         let busy = self.streaming;
         frame(SIDE, LINE, 22, 0).show(ui, |ui| {

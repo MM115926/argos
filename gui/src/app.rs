@@ -145,6 +145,7 @@ pub struct App {
     pub hub: Hub,
     pub settings: SettingsDialog,
     pub logs: Logs,
+    pub system: crate::system::System,
     pub vision: Vision,
     pub shot: Option<TextureHandle>,
 
@@ -171,7 +172,7 @@ impl App {
             rename: None, served: Default::default(), probed: String::new(), dot: (0, "Checking…".into()),
             loaded: Vec::new(), download: Value::Null, log_alert: false,
             toast: None, confirm: None, profile: None, hub: Hub::default(), settings: SettingsDialog::default(),
-            logs: Logs::default(), vision: Vision::default(), shot: None,
+            logs: Logs::default(), system: Default::default(), vision: Vision::default(), shot: None,
             hero: Swarm::new(1300), small: Swarm::new(110), mini: Swarm::new(90),
             voice: Voice::default(),
             next_activity: Instant::now(), asking_activity: false, focused: true,
@@ -757,7 +758,7 @@ impl App {
             self.check_activity();
         }
         let mut next = self.next_activity.saturating_duration_since(now);
-        next = next.min(self.poll_vision()).min(self.poll_logs());
+        next = next.min(self.poll_vision()).min(self.poll_logs()).min(self.poll_system());
         if self.started_at.is_some() {
             next = next.min(Duration::from_secs(1));
         }

@@ -1214,6 +1214,7 @@ function renderApp() {
   // Turning it off folds what is already on screen too
   if (!app.open_tools) for (const card of document.querySelectorAll(".tool[open]:not([data-kept])")) card.open = false;
   Core.mode(app.animations);
+  Stage.mode(app.animations);
   document.body.classList.toggle("still", app.animations === "off");
   Core.still();
 }
@@ -1372,7 +1373,7 @@ async function presence() {
 const TURNS = { listening: "Listening", thinking: "Working", speaking: "Argos", asking: "Yes or no?" };
 const LANGUAGES = ["", "en", "es", "fr", "de", "it", "pt", "nl", "pl", "ru", "uk", "cs", "sk", "ro", "hu", "bg", "hr", "sl",
   "da", "sv", "fi", "et", "lv", "lt", "el", "tr", "ar", "hi", "id", "vi", "ko", "ja"];
-let voiceNow = { turn: "off" };
+let voiceNow = { turn: "off" }, barGoes = 0;
 const voiceCall = (path, body = {}) => safe(async () => {
   try { renderVoice(await api("/api/voice" + path, body)); } catch (error) { await refresh(); throw error; }
 })();
@@ -1413,13 +1414,27 @@ function renderVoice(voice) {
 function voiceLive(now) {
   const before = voiceNow;
   voiceNow = now;
-  Core.voice(now.turn, now.level);
+  const reactivity = (state?.app.reactivity ?? 40) / 100;
+  Core.voice(now.turn, now.level, reactivity);
+  Stage.voice(now.turn, now.level, now.form, reactivity);
   $("#mic").classList.toggle("on", now.turn === "listening");
   $("#mic").classList.toggle("off", now.turn === "off" || now.turn === "loading");
   const words = now.turn === "speaking" || now.turn === "asking" ? now.said : now.turn === "listening" ? now.partial : now.last;
-  $("#voice-bar").hidden = !(now.turn in TURNS) || (now.turn === "thinking" && !now.last) && !now.error;
-  $("#voice-turn").textContent = now.dictating ? "Dictating" : TURNS[now.turn] || "";
-  $("#voice-text").textContent = now.error || words || "";
+  const title = now.dictating ? "Dictating" : TURNS[now.turn] || "";
+  const shown = now.turn in TURNS && (now.turn !== "thinking" || now.last);
+  // It waits before it goes: between one turn and the next the chat must not jump
+  clearTimeout(barGoes);
+  if (shown) {
+    $("#voice-bar").hidden = false;
+    $("#voice-turn").textContent = title;
+    $("#voice-text").textContent = now.error || words || "";
+  } else barGoes = setTimeout(() => ($("#voice-bar").hidden = true), 1200);
+  $("#toggle-voice").classList.toggle("on", !!now.conversation);
+  $("#toggle-voice span").textContent = now.conversation ? "Voice on" : "Voice";
+  $("#voice-mode-switch").textContent = now.conversation ? "Turn off voice mode" : "Turn on voice mode";
+  $("#figure-turn").textContent = now.conversation ? title || "Getting ready" : "Voice mode is off";
+  $("#figure-text").textContent = now.conversation ? words || "" : "";
+  $("#figure-text").classList.toggle("long", (words || "").length > 150);
   $("#voice-hush").hidden = now.turn !== "speaking";
   $("#voice-dictate").textContent = now.dictating ? "Stop" : "Start";
   $("#voice-enrolling").textContent = now.enrolling ? `Listening: ${now.enrolling[0]} of ${now.enrolling[1]}`
@@ -1464,7 +1479,11 @@ $("#mic").addEventListener("click", (e) => e.detail === 0 && voiceNow.turn !== "
 async function followVoice() {
   while (!closed) {
     try {
-      const response = await fetch("/api/voice/watch", { headers: { "X-Argos-Token": token } });
+      // A hidden tab lets go: the browser allows six connections in all, and the one in use needs them
+      while (document.hidden) await new Promise((r) => document.addEventListener("visibilitychange", r, { once: true }));
+      const hidden = new AbortController();
+      document.addEventListener("visibilitychange", () => hidden.abort(), { once: true });
+      const response = await fetch("/api/voice/watch", { headers: { "X-Argos-Token": token }, signal: hidden.signal });
       const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
       for (let rest = "", part; !(part = await reader.read()).done;) {
         const lines = (rest + part.value).split("\n");
@@ -1473,9 +1492,83 @@ async function followVoice() {
         if (last) voiceLive(JSON.parse(last));
       }
     } catch { /* retried below */ }
-    await new Promise((r) => setTimeout(r, 1500));
+    if (!document.hidden) await new Promise((r) => setTimeout(r, 1500));
   }
 }
+// Voice mode takes the place of the chat; leaving it does not stop it listening
+function voiceMode(open) {
+  $("#voice-mode").hidden = !open;
+  document.querySelector("main").classList.toggle("talking", open);
+  if (open) Stage.greet();
+}
+$("#toggle-voice").onclick = () => {
+  const open = $("#voice-mode").hidden;
+  voiceMode(open);
+  if (open && !voiceNow.conversation) voiceCall("/conversation", { on: true });
+};
+$("#voice-back").onclick = () => voiceMode(false);
+$("#voice-mode-switch").onclick = () => {
+  if (voiceNow.conversation) voiceMode(false);
+  voiceCall("/conversation", { on: !voiceNow.conversation });
+};
+$("#stage").onclick = () => Stage.greet();
+document.addEventListener("keydown", (e) => e.key === "Escape" && !$("#voice-mode").hidden && voiceMode(false));
+
+// -- system --------------------------------------------------------------------
+const minutes = {}; // the last readings of each part, one a second
+const level = (value, busy, much) => (value >= much ? "var(--bad)" : value >= busy ? "var(--accent)" : "var(--ok)");
+function svg(tag, attributes, ...children) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, value);
+  node.append(...children);
+  return node;
+}
+const facts = (pairs) => pairs.filter(([, value]) => value != null).map(([what, value, color]) =>
+  el("p", { text: what }, Object.assign(el("b", {}, value), color ? { style: `color:${color}` } : {})));
+function meterCard(title, name, used, pairs) {
+  const past = (minutes[title + name] ||= []), color = used == null ? "var(--dim)" : level(used, 70, 92);
+  past.push(used || 0);
+  if (past.length > 60) past.shift();
+  const arc = (part, stroke) => svg("circle", { cx: 29, cy: 29, r: 25, stroke, "stroke-width": 4.5, pathLength: 100,
+    "stroke-dasharray": `${part * 75} 100`, transform: "rotate(135 29 29)" });
+  const points = past.map((v, n) => `${((60 - past.length + n) / 59) * 100},${17 - (v / 100) * 16}`).join(" ");
+  return el("section", { class: "meter-card" }, el("header", {},
+    svg("svg", { class: "gauge", viewBox: "0 0 58 58" }, arc(1, "var(--line-strong)"), ...(used > 0.5 ? [arc(used / 100, color)] : []),
+      svg("text", { x: 29, y: 29 }, used == null ? "–" : `${Math.round(used)}%`)),
+    el("strong", { text: title }), el("span", { text: name, title: name }),
+    svg("svg", { class: "minute", viewBox: "0 0 100 18", preserveAspectRatio: "none" },
+      svg("polyline", { points, stroke: color, "stroke-width": 1.3, "vector-effect": "non-scaling-stroke" }))), ...facts(pairs));
+}
+function renderSystem({ cpu, gpus, memory, disk }) {
+  const gb = (bytes) => bytes / 2 ** 30, heat = (c) => (c == null ? [null] : [`${c} °C`, level(c, 75, 88)]);
+  const profile = state.config.profiles.find((p) => p.name === state.config.active) || {};
+  const host = (profile.url || "").split("://").pop().split(/[/:]/)[0];
+  const here = profile.type === "llama" || ["", "localhost", "127.0.0.1"].includes(host);
+  const unread = cpu.heat === "ask" ? el("button", { class: "link", text: "Show", title: "Windows will ask for permission: only administrators can read it",
+    onclick: () => api("/api/system/temperature", {}).catch(() => {}) }) : cpu.heat === "waiting" ? "waiting for Windows…" : "not readable here";
+  $("#system-cards").replaceChildren(
+    meterCard("CPU", cpu.name, cpu.use, [["Temperature", ...(cpu.temperature == null ? [unread] : heat(cpu.temperature))],
+      ["Speed", cpu.speed && `${cpu.speed.toFixed(1)} GHz`], ["Threads", cpu.threads]]),
+    ...gpus.map((gpu) => meterCard("GPU", gpu.name, gpu.use, [["Temperature", ...heat(gpu.temperature)],
+      ["Memory", gpu.memory_total && `${gb(gpu.memory_used).toFixed(1)} of ${gb(gpu.memory_total).toFixed(1)} GB`, level((gpu.memory_used / gpu.memory_total) * 100, 80, 95)],
+      ["Power", gpu.power != null ? `${gpu.power} W` : null]])),
+    meterCard("RAM", `${gb(memory.used).toFixed(1)} of ${gb(memory.total).toFixed(1)} GB`, (memory.used / memory.total) * 100,
+      [["Free", `${gb(memory.total - memory.used).toFixed(1)} GB`], ["Disk free", `${Math.round(gb(disk.total - disk.used))} GB`]]),
+    el("section", { class: "meter-card" }, el("strong", { text: "Model" }), el("div", { text: profile.model || profile.name || "" }),
+      ...facts([["Runs on", here ? "this PC" : host], ["Context", $("#meter").hidden ? null : $("#usage").textContent],
+        ["Speed", /^\d/.test($("#speed").textContent) ? $("#speed").textContent : null], ["In memory", (state.loaded || []).join(", ") || "nothing"]])));
+}
+async function followSystem() {
+  while (!closed && !$("#system").hidden) { // nothing is measured while the panel is closed
+    if (!document.hidden) await api("/api/system").then(renderSystem).catch(() => {});
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+}
+$("#toggle-system").onclick = () => {
+  $("#system").hidden = !$("#system").hidden;
+  if (!$("#system").hidden) followSystem();
+};
+$("#close-system").onclick = () => ($("#system").hidden = true);
 let noticed = null;
 function reminded(notices) {
   for (const item of notices.filter((n) => noticed && !noticed.has(n.id))) toast(item.text ? `Reminder: ${item.text}` : "Time's up");

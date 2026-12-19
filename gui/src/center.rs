@@ -72,9 +72,18 @@ impl App {
                 .frame(egui::Frame::new().fill(SIDE).inner_margin(Margin { left: 16, right: 16, top: 0, bottom: 12 }))
                 .show(ctx, |ui| self.draw_vision(ui));
         }
+        if self.system.open {
+            self.draw_system(ctx);
+        }
         egui::TopBottomPanel::top("bar").exact_height(56.0)
             .frame(egui::Frame::new().fill(BG).inner_margin(Margin { left: 22, right: 16, top: 0, bottom: 0 }))
             .show(ctx, |ui| self.draw_header(ui, narrow));
+        if self.voice.open {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| self.draw_voice_mode(ui));
+            self.draw_dialogs(ctx);
+            self.draw_toast(ctx);
+            return;
+        }
         egui::TopBottomPanel::bottom("dock").show_separator_line(false)
             .frame(egui::Frame::new().fill(BG).inner_margin(Margin { left: 0, right: 0, top: 4, bottom: 18 }))
             .show(ctx, |ui| column(ui, 780.0, |ui| self.draw_composer(ui, narrow)));
@@ -114,6 +123,11 @@ impl App {
                     && ui.add(egui::Button::new(format!("👁  Vision")).fill(Color32::TRANSPARENT)).clicked() {
                     self.vision.open = !self.vision.open;
                 }
+                if ui.add(egui::Button::new("System").fill(Color32::TRANSPARENT)).on_hover_text("CPU, GPU, temperatures, memory and model")
+                    .clicked() {
+                    self.system.open = !self.system.open;
+                }
+                self.draw_voice_button(ui);
                 if icon_button(ui, icon::UNDO, "Undo the agent's last edit").clicked() {
                     self.send_then("/api/undo", serde_json::json!({}), |app, data| {
                         app.say(text(&data["message"]).to_owned(), false);

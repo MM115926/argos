@@ -5,6 +5,7 @@ sentence only counts when it starts with Argos' name, follows its reply or comes
 and a risky action needs a whole spoken yes after its own question."""
 import collections
 import ctypes
+import difflib
 import json
 import logging
 import os
@@ -15,7 +16,7 @@ import time
 from ctypes import wintypes
 from urllib.parse import urlsplit
 
-from . import control, ears, sound, speech
+from . import control, ears, shapes, sound, speech
 from .instant import EARLY, Instant, NotHere
 from .phrases import Phrases, fold
 
@@ -43,7 +44,6 @@ def plain(text):
     text = re.sub(r"https?://\S+", lambda m: urlsplit(m.group()).hostname or "", text)
     text = re.sub(r"^\s*(?:#{1,6}|[-*+>]|\d+[.)])\s+", "", text)
     text = re.sub(r"[*_`~|]+", "", text)
-    text = re.sub(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]", "", text)
     return " ".join(text.split())
 
 
@@ -86,6 +86,8 @@ class Reader:
         out = []
         for piece in re.split(r"(?<=[.!?…])\s+", plain(line)):
             if not any(c.isalnum() for c in piece):
+                if out:  # an emoji after the full stop goes with what it follows
+                    out[-1] += f" {piece}"
                 continue
             if self.count >= SENTENCES or self.letters >= LETTERS:
                 self.skipped = True
@@ -102,12 +104,14 @@ class Voice:
         self.download = speech.Download(self.home)
         self.instant = Instant(self.phrases, self._confirm, lambda seconds, text: app.reminders.add(seconds, text),
                                self._save_picture)
+        self.instant.show = lambda x, y: app.overlay.target(x, y) if self.settings["overlay"] else None
         self.worker = None
         self.lock = threading.RLock()
         self.changed = threading.Condition()
         self.version = 0
         self.ready = self.microphone = self.speech = False
         self.held = self.dictating = False
+        self.forms = {}  # of each sentence being said
         self.awake_until = 0.0
         self.invited = False  # by the button or the shortcut: whose voice it is does not matter
         self.open = False  # the sentence being said began while it was listening: it may end much later
@@ -122,6 +126,7 @@ class Voice:
         self.early, self.candidate = 0, 0  # commands already done of the sentence being said
         self.enrolling = None
         self.runs = set()  # runs whose reply is read aloud
+        self.muted = set()  # those the user silenced: what is left of the reply is only shown
         self.closed = False
         self.orders = queue.Queue()
         threading.Thread(target=self._work, daemon=True).start()
@@ -152,7 +157,8 @@ class Voice:
         if self.speaking:
             return "speaking"
         if self.held or self.dictating or time.monotonic() < self.awake_until \
-                or (self.speech and self.open) or (self.speech and self.phrases.called(self.partial) is not None):
+                or self.conversation and not self.app.busy.locked() or (self.speech and self.open) \
+                or (self.speech and self.phrases.called(self.partial) is not None):
             return "listening"
         if self.app.busy.locked():
             return "thinking"
@@ -164,8 +170,12 @@ class Voice:
         level = self.argos_level if turn == "speaking" else self.user_level if self.microphone else 0.0
         return {"turn": turn, "level": round(min(level * 6, 1.0), 3), "microphone": self.microphone,
                 "partial": self.partial if turn == "listening" or self.dictating else "", "last": self.last,
-                "said": next(iter(self.speaking.values()), ""), "dictating": self.dictating, "error": self.error,
-                "enrolling": self.enrolling}
+                "said": next(iter(self.speaking.values()), ""), "form": self.form(turn), "dictating": self.dictating, "conversation": self.conversation,
+                "error": self.error, "enrolling": self.enrolling}
+
+    def form(self, turn):
+        """What the orb of voice mode looks like now: an emoji, some letters or just an orb."""
+        return "?" if turn == "asking" else self.forms.get(next(iter(self.speaking), 0), "") if turn == "speaking" else ""
 
     def status(self):
         settings = dict(self.settings)
@@ -202,6 +212,8 @@ class Voice:
             now = self.live()
             turn = now["turn"] if now["turn"] in ("listening", "speaking", "asking") else \
                 "thinking" if now["turn"] == "thinking" and self.runs else ""
+            if self.conversation and turn == "listening" and not self.speech:
+                turn = ""  # it always listens: only while somebody talks
             text = now["said"] if turn in ("speaking", "asking") else now["partial"] if turn == "listening" else now["last"]
             self.app.overlay.show(turn if self.settings["overlay"] else "", now["level"], text)
             time.sleep(1 / 30)
@@ -309,8 +321,8 @@ class Voice:
 
     def _microphone(self):
         """Open only while it is needed: without the name, the button opens it and the sentence closes it."""
-        wanted = bool(self.settings["wake"] or self.held or self.dictating or self.enrolling or self.question
-                      or self.permission or self.speech or time.monotonic() < self.awake_until)
+        wanted = bool(self.settings["wake"] or self.conversation or self.held or self.dictating
+                      or self.enrolling or self.question or self.permission or self.speech or time.monotonic() < self.awake_until)
         if wanted != self.microphone and self.ready:
             self.microphone = wanted  # corrected by the process if it cannot
             self._call("listen", wanted)
@@ -341,6 +353,24 @@ class Voice:
     def _invite(self):
         self.invited = self.open = True
         self._wake()
+
+    @property
+    def conversation(self):
+        """Voice mode: everything said is for Argos until it is turned off, also after starting it again."""
+        return bool(self.worker and self.settings["conversation"])
+
+    def converse(self, on):
+        """Voice mode: no name and no button, and talking over Argos interrupts it."""
+        if on and not self.worker:
+            self.save({"enabled": True})
+        if on:
+            self._need()
+        elif self.conversation:
+            self.hush()
+        self.settings["conversation"], self.awake_until = on, 0.0
+        self.app.config.save()
+        self._microphone()
+        self._touch()
 
     def dictate(self, on):
         """What is said is typed in the window in front until it is turned off."""
@@ -430,7 +460,7 @@ class Voice:
     def _on_speech(self, on):
         self.speech = on
         if on:
-            self.open = time.monotonic() < self.awake_until
+            self.open = self.conversation or time.monotonic() < self.awake_until
             self.over = bool(self.speaking)
             self.partial, self.error = "", ""
             self.early = self.candidate = 0
@@ -459,6 +489,7 @@ class Voice:
                 self._extend_question()
             elif self.runs and not self.app.busy.locked():
                 self.runs.clear()
+                self.muted.clear()
                 if self.settings["follow_up"]:
                     self._wake()  # the user may answer without saying its name again
 
@@ -490,8 +521,21 @@ class Voice:
         wake = {fold(w) for w in self.phrases.wake}
         return "wake" if wake & set(re.findall(r"\w+", " ".join(words))) - echo else None
 
+    def _over(self, text):
+        """The user talking over a reply, in a conversation: words that are not what Argos is saying. Its own
+        ones may come back misheard, so those that look alike do not count."""
+        if self.question or self.permission or not (self.speaking and (self.conversation or self.runs)):
+            return False
+        words, echo = re.findall(r"\w+", fold(text)), self._echo()
+        new = [w for w in words if w not in echo and not difflib.get_close_matches(w, echo, 1, 0.6)]
+        return len(new) >= 2 and len("".join(new)) >= 8 and len(new) >= len(words) * 0.6
+
     def _on_partial(self, text):
         self.partial = text
+        if self.speaking and not self._interrupts(text) and self._over(text):
+            self.hush()
+            self.open = True
+            return
         if self.speaking:
             found = self._interrupts(text)
             if found:
@@ -516,7 +560,7 @@ class Voice:
             self._background(self._run, [command], text)
 
     def _addressed(self, text):
-        return self.held or time.monotonic() < self.awake_until or self.phrases.called(text) is not None
+        return self.held or self.conversation or time.monotonic() < self.awake_until or self.phrases.called(text) is not None
 
     def _background(self, function, *args):
         """Orders take time (apps, the screen): the events keep flowing meanwhile. One at a time and in the
@@ -545,7 +589,10 @@ class Voice:
                 self._invite()
             return
         now = time.monotonic()
-        opened, self.open = self.open or now < self.awake_until + 1.5, False
+        if not self._interrupts(text) and self._over(text):
+            self.hush()
+            self.open = True
+        opened, self.open = self.open or self.conversation or now < self.awake_until + 1.5, False
         invited, self.invited = held or self.invited and opened, False
         if self.settings["only_me"] and same is not None and same < SAME_VOICE and not invited:
             log.info("Another voice was ignored (%.2f)", same)
@@ -581,6 +628,8 @@ class Voice:
             return self._background(control.keyboard, "type", text + " ")
         if not (held or rest is not None or opened):
             return
+        if self.conversation and rest is None and not invited and not command and len(said.strip(" .,!?…")) < 4:
+            return  # a cough or a noise taken for a word
         self.last = said or text
         if not any(c.isalnum() for c in said):
             return self._wake()  # only its name: it waits for the order
@@ -623,6 +672,8 @@ class Voice:
         self.hush()
         if command == "quiet":
             return
+        if command == "sleep" and self.conversation:
+            return self.converse(False)
         if command == "sleep":
             self.dictating, self.awake_until = False, 0.0
             self.settings["wake"] = False
@@ -685,29 +736,32 @@ class Voice:
         image.save(folder / f"Argos {time.strftime('%Y-%m-%d %H%M%S')}.png")
 
     # -- speaking ----------------------------------------------------------------------
-    def say(self, text):
+    def say(self, text, form=""):
         if not text or not self.worker:
             return
         self.said = text
         for sentence in re.split(r"(?<=[.!?…])\s+", text):
-            self._say(sentence)
+            self._say(sentence, form)
 
-    def _say(self, sentence):
+    def _say(self, sentence, form=""):
+        form, sentence = form or shapes.of(sentence), shapes.without_emoji(sentence)
         with self.lock:
             self.numbers += 1
             number = self.numbers
             self.speaking[number] = sentence
+            self.forms = {**{n: f for n, f in self.forms.items() if n in self.speaking}, number: form}
         self._call("say", number, sentence)
         self._touch()
 
     def hush(self):
         self.speaking.clear()
+        self.muted |= self.runs
         self._call("hush")
         self._touch()
 
     def announce(self, text):
         """A reminder: said even if nobody has spoken."""
-        self.say(self.phrases.reply("reminder", text=text) if text else self.phrases.reply("timer_done"))
+        self.say(self.phrases.reply("reminder", text=text) if text else self.phrases.reply("timer_done"), "\u23F0")
 
     def test(self):
         self._need()
@@ -728,6 +782,7 @@ class Voice:
                 if kind == "user" and (event.get("voice") and self.settings["speak"] != "never"
                                        or self.settings["speak"] == "always"):
                     self.runs.add(run)
+                    self.muted.discard(run)
                 if kind == "permission":
                     self._permission(event)
                 elif kind == "permission_done" and self.permission and self.permission[0] == event["id"]:
@@ -738,19 +793,20 @@ class Voice:
                 if kind in ("text", "message_end", "error"):
                     sentences = reader.add(event["text"]) if kind == "text" else reader.add("", end=True)
                     if kind == "error":
-                        sentences = [self.phrases.reply("failed")]
+                        sentences = ["\u26A0 " + self.phrases.reply("failed")]
                     for sentence in sentences:
-                        read, talked = f"{read} {sentence}".strip(), True
+                        read, talked = f"{read} {shapes.without_emoji(sentence)}".strip(), True
                         self.said = read
-                        self._say(sentence)
+                        if run not in self.muted:
+                            self._say(sentence)
                     if kind == "message_end":
                         skipped, reader = reader.skipped, Reader()
-                        if skipped:
+                        if skipped and run not in self.muted:
                             self._say(self.phrases.reply("finished"))
                         read = ""
             if done and not events and run in self.runs:
-                if not talked:
-                    self._say(self.phrases.reply("done"))
+                if not talked and run not in self.muted:
+                    self._say(self.phrases.reply("done"), "\u2714")
                     talked = True
                 time.sleep(0.2)
             elif done and not events:
@@ -758,7 +814,7 @@ class Voice:
 
     def _permission(self, event):
         """Ask for it aloud only if the request was spoken: the windows show it anyway."""
-        if not self.runs and self.settings["speak"] != "always":
+        if not self.runs and not self.conversation and self.settings["speak"] != "always":
             return
         self.permission = [event["id"], time.monotonic() + ANSWER]
         key = "tool_" + event["tool"]

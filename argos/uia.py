@@ -13,7 +13,7 @@ from ctypes import wintypes
 from . import control
 
 TYPES = {50000: "Button", 50002: "CheckBox", 50003: "ComboBox", 50004: "Edit", 50005: "Hyperlink",
-         50007: "ListItem", 50011: "MenuItem", 50013: "RadioButton", 50019: "TabItem", 50020: "Text",
+         50007: "ListItem", 50011: "MenuItem", 50013: "RadioButton", 50019: "TabItem", 50020: "Text", 50030: "Document",
          50024: "TreeItem", 50031: "SplitButton", 50032: "Window", 50033: "Pane"}
 CLICKABLE = {"Button", "Hyperlink", "MenuItem", "TabItem", "CheckBox", "RadioButton", "ListItem",
              "TreeItem", "ComboBox", "SplitButton"}
@@ -42,7 +42,8 @@ class _Variant(ctypes.Structure):
 
 
 # How each kind of control is pressed: (identifier of the pattern, its interface, place of the function)
-_PATTERN_AS, _ENABLED = 14, 29
+_PATTERN_AS, _NOW_ENABLED = 14, 28
+_VALUE_NOW, _READ_ONLY = 4, 5
 _INVOKE = (10000, _Guid(0xFB377FBE, 0x8EA6, 0x46D5, (ctypes.c_ubyte * 8)(0x9C, 0x73, 0x64, 0x99, 0x64, 0x2D, 0x30, 0x59)), 3)
 _SELECT = (10010, _Guid(0xA8EFA66A, 0x0FDA, 0x421A, (ctypes.c_ubyte * 8)(0x91, 0x94, 0x38, 0x02, 0x1F, 0x35, 0x78, 0xEA)), 3)
 _TOGGLE = (10015, _Guid(0x94CF8058, 0x9B8D, 0x4AB9, (ctypes.c_ubyte * 8)(0x8B, 0xFD, 0x4C, 0xD0, 0xA3, 0x3C, 0x8C, 0x70)), 3)
@@ -182,29 +183,33 @@ def _act(automation, hwnd, target, patterns, text):
     if not same:
         raise OSError(f"{target['name']!r} has moved or is gone: list the controls again")
     item = keep[same[0]]
-    if not item.get(_ENABLED - 1, ctypes.c_int):
+    if not item.get(_NOW_ENABLED, ctypes.c_int):
         raise OSError(f"{target['name']!r} is disabled")
-    for number, interface, place in patterns:
-        try:
-            pattern = item.object(_PATTERN_AS, (ctypes.c_int, number), (ctypes.c_void_p, ctypes.addressof(interface)))
-        except OSError:
-            continue
-        if not pattern:
-            continue
-        if text is None:
-            pattern.call(place)
+    for wanted in patterns:
+        pattern = _pattern(item, wanted)
+        if pattern:
+            pattern.call(wanted[2]) if text is None else _set(pattern, text)
             return True
-        written = ctypes.WinDLL("oleaut32").SysAllocString
-        written.restype, written.argtypes = ctypes.c_void_p, [ctypes.c_wchar_p]
-        pointer = written(text)
-        try:
-            pattern.call(place, (ctypes.c_void_p, pointer))
-        finally:
-            free = ctypes.WinDLL("oleaut32").SysFreeString
-            free.argtypes = [ctypes.c_void_p]
-            free(pointer)
-        return True
     return False
+
+
+def _pattern(item, wanted):
+    try:
+        return item.object(_PATTERN_AS, (ctypes.c_int, wanted[0]), (ctypes.c_void_p, ctypes.addressof(wanted[1])))
+    except OSError:
+        return None
+
+
+def _set(field, text):
+    written = ctypes.WinDLL("oleaut32").SysAllocString
+    written.restype, written.argtypes = ctypes.c_void_p, [ctypes.c_wchar_p]
+    pointer = written(text)
+    try:
+        field.call(_VALUE[2], (ctypes.c_void_p, pointer))
+    finally:
+        free = ctypes.WinDLL("oleaut32").SysFreeString
+        free.argtypes = [ctypes.c_void_p]
+        free(pointer)
 
 
 def _controls(automation, hwnd, kinds=CLICKABLE, keep=None):
@@ -241,6 +246,50 @@ def at(x, y):
     with _automation() as automation:
         found = _at(automation, x, y)
     return found
+
+
+def touch(x, y):
+    """Press what is under a point of the desktop. False if it is nothing that can be pressed this way."""
+    return _in_time(lambda: _under(x, y, CLICKABLE, _touch))
+
+
+def write(x, y, text):
+    """Add text to the field under a point. False if there is none or it does not accept it."""
+    return _in_time(lambda: _under(x, y, {"Edit", "ComboBox", "Document"}, lambda item, kind: _append(item, text)))
+
+
+def _under(x, y, kinds, do):
+    with _automation() as automation:
+        item = automation.object(_FROM_POINT, (wintypes.POINT, wintypes.POINT(int(x), int(y))))
+        walker, done = automation.object(_CONTROL_WALKER), False
+        for _ in range(4):
+            kind = TYPES.get(item.get(_NOW_TYPE, ctypes.c_int)) if item else "Window"
+            if kind in ("Window", "Pane"):
+                break
+            if kind in kinds:
+                done = do(item, kind)
+                break
+            item = walker.object(_PARENT, (ctypes.c_void_p, item.pointer))
+    return done
+
+
+def _touch(item, kind):
+    if not item.get(_NOW_ENABLED, ctypes.c_int):
+        raise OSError("That control is disabled")
+    for pattern in PRESS.get(kind, (_INVOKE, _EXPAND)):
+        found = _pattern(item, pattern)
+        if found:
+            found.call(pattern[2])
+            return True
+    return False
+
+
+def _append(item, text):
+    field = _pattern(item, _VALUE)
+    if not field or field.get(_READ_ONLY, ctypes.c_int) or item.get(_NOW_PASSWORD, ctypes.c_int):
+        return False
+    _set(field, field.text(_VALUE_NOW) + text)
+    return True
 
 
 def _at(automation, x, y):

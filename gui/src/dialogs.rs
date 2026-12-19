@@ -899,7 +899,7 @@ impl App {
         }
     }
 
-    fn app_setting(&mut self, name: &str, value: Value) {
+    pub fn app_setting(&mut self, name: &str, value: Value) {
         self.api.call("/api/app-settings", Some(json!({name: value})), |app, result| {
             if let Err(error) = result {
                 app.fail(error);
@@ -956,7 +956,7 @@ impl App {
         let phone = self.state["phone"].clone();
         let mut running = phone["running"] == true;
         if toggle(ui, &mut running, "Access from your phone",
-                  "Tailscale or the same Wi-Fi. Whoever scans the code controls the agent", ACCENT, false) {
+                  "Tailscale or the same Wi-Fi, while Argos is open. Whoever scans the code controls the agent", ACCENT, false) {
             self.set_phone(running, false);
         }
         if phone["running"] == true {
@@ -993,6 +993,15 @@ impl App {
                     }
                 }
             });
+        });
+        setting(ui, "Reactivity", "How much the particles follow the voices", |ui| {
+            let mut value = self.voice.react.unwrap_or_else(|| self.option("reactivity").as_f64().unwrap_or(40.0));
+            let chosen = crate::panels::slider(ui, &mut value, 0.0, 100.0, 5.0, 120.0);
+            self.voice.react = Some(value);
+            if chosen {
+                self.state["app"]["reactivity"] = json!(value);
+                self.app_setting("reactivity", json!(value));
+            }
         });
         self.voice_switch(ui, "overlay", "Companion on the screen",
                           "Follows your voice and shows where it is going to click");

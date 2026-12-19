@@ -1,12 +1,15 @@
 """Models that run on this PC: downloading their files and serving them with llama-server."""
 import atexit
 import collections
+import ctypes
 import hashlib
 import logging
+import os
 import socket
 import subprocess
 import threading
 import time
+from ctypes import wintypes
 from urllib.parse import quote
 
 import requests
@@ -17,6 +20,23 @@ from .config import find_llama_server
 log = logging.getLogger("argos")
 
 SPEED_WINDOW = 5.0  # seconds the current speed is averaged over
+_job = None  # ends what is in it when Argos ends
+
+
+def die_with_us(process):
+    """Windows ends it when Argos ends, also when Argos is killed: a model must not stay in memory alone."""
+    global _job
+    if os.name != "nt":
+        return
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.restype = wintypes.HANDLE
+    if _job is None:
+        limits = ctypes.create_string_buffer(144)  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        ctypes.c_uint32.from_buffer(limits, 16).value = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        _job = kernel.CreateJobObjectW(None, None)
+        kernel.SetInformationJobObject(wintypes.HANDLE(_job), 9, limits, len(limits))
+    if not kernel.AssignProcessToJobObject(wintypes.HANDLE(_job), wintypes.HANDLE(int(process._handle))):
+        log.warning("The model server is not tied to Argos (error %d)", ctypes.get_last_error())
 
 
 class ModelDownload:
@@ -183,6 +203,7 @@ class LlamaServer:
                 self.process = subprocess.Popen(
                     [server, "-m", *command, "-np", "1", "--host", "127.0.0.1", "--port", str(port), "--no-webui"],
                     stdout=out, stderr=out, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                die_with_us(self.process)
             self.command, self.address = command, f"http://localhost:{port}/v1"
             deadline = time.monotonic() + 300
             while time.monotonic() < deadline and not (cancel and cancel.is_set()):

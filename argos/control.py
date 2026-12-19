@@ -1,5 +1,6 @@
 """Mouse and keyboard, in screenshot coordinates."""
 import ctypes
+import math
 import os
 import threading
 import time
@@ -16,6 +17,7 @@ KEYS = {"ctrl": 0x11, "shift": 0x10, "alt": 0x12, "win": 0x5B, "enter": 0x0D, "t
 EXTENDED = {0x2E, 0x2D, 0x26, 0x28, 0x25, 0x27, 0x24, 0x23, 0x21, 0x22, 0x5B}
 VK_ESCAPE = 0x1B
 MOVED_PX = 40  # the user moving the mouse this far stops an action
+GLIDE = 0.65  # seconds the pointer takes to the farthest place
 ESC_WINDOW = 1.0  # two Esc presses this close together stop it
 
 
@@ -178,8 +180,11 @@ class Guard:
     def move(self, point, set_pointer):
         with self.lock:
             self.expected = None  # the pointer jumps here: that is not the user
+            before = self.cursor()
             set_pointer()
-            self.expected = point
+            after = self.cursor()
+            # Between monitors of different heights there are places the pointer cannot be in
+            self.expected = point if after == before else after
 
     def ignore_escape(self, seconds=0.5):
         with self.lock:
@@ -205,14 +210,31 @@ class Guard:
             time.sleep(min(0.02, left))
 
 
-def act(action, monitor, x, y, text="", amount=0):
-    """One action at a point of a monitor. Typing and keys click there first to take the focus.
-    Esc twice, or moving the mouse by hand, stops it (Stopped). Half a second passes afterwards."""
-    perform(action, real_point(screen.monitors(), int(monitor), int(x), int(y)), text, amount)
+def _glide(user32, guard, point):
+    """Takes the pointer there at a speed the eye can follow, instead of making it jump."""
+    start, drift = _cursor(user32), 0
+    far = math.hypot(point[0] - start[0], point[1] - start[1])
+    seconds, began = min(0.2 + far / 2600, GLIDE), time.monotonic()
+    while far > 4:
+        k = min((time.monotonic() - began) / seconds, 1)
+        if k == 1:
+            break
+        eased = k * k * (3 - 2 * k)
+        step = tuple(round(a + (b - a) * eased) for a, b in zip(start, point))
+        if guard.expected:  # the user's hand, against ours
+            now = _cursor(user32)
+            drift += max(abs(now[0] - guard.expected[0]), abs(now[1] - guard.expected[1]))
+            if drift > MOVED_PX * 3:
+                guard.why = guard.why or "You moved the mouse, so I stopped."
+        guard.check()
+        guard.move(step, lambda: user32.SetCursorPos(*step))
+        time.sleep(0.007)
+    guard.move(point, lambda: user32.SetCursorPos(*point))
 
 
-def perform(action, point, text="", amount=0):
-    """The same, at a point already in real desktop pixels (UI Automation reports those)."""
+def perform(action, point, text="", amount=0, pause=0.5):
+    """One action with the user's own mouse and keyboard, at a point in real desktop pixels. Typing and keys click
+    there first to take the focus. Esc twice, or moving the mouse by hand, stops it (Stopped)."""
     if action not in ACTIONS:
         raise ValueError(f"action must be one of: {', '.join(ACTIONS)}")
     codes = parse_keys(text) if action == "key" else []
@@ -226,7 +248,7 @@ def perform(action, point, text="", amount=0):
         guard.start()
         try:
             _do(user32, guard, action, point, codes, text, amount)
-            guard.wait(0.5)
+            guard.wait(pause)
         finally:
             guard.close()
 
@@ -255,7 +277,7 @@ def scroll(amount):
 
 
 def _do(user32, guard, action, point, codes, text, amount):
-    guard.move(point, lambda: user32.SetCursorPos(*point))
+    _glide(user32, guard, point)
     if action == "move":
         return
     if action == "scroll":

@@ -11,7 +11,7 @@ import time
 import webbrowser
 from datetime import datetime
 
-from . import control, screen, uia, windows
+from . import control, hands, screen, uia, windows
 from .phrases import fold
 
 log = logging.getLogger("argos")
@@ -113,6 +113,7 @@ class Instant:
     def __init__(self, phrases, confirm, remind, save_picture):
         self.phrases, self.confirm, self.remind, self.save_picture = phrases, confirm, remind, save_picture
         self.apps = Apps()
+        self.show = None  # takes Argos' pointer to a place, if it is drawn
         self.lost = float("-inf")  # when an app just opened did not come to the front
 
     def run(self, command, values):
@@ -191,7 +192,7 @@ class Instant:
         target = hits[0]
 
         def press():
-            control.perform("click", (target["x"], target["y"]))
+            hands.perform("click", (target["x"], target["y"]), show=self.show)
             return ""
 
         if self.phrases.risky(target["name"]):

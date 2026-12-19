@@ -16,7 +16,10 @@ COLORS = {"listening": (72, 214, 255), "thinking": (164, 108, 255), "speaking": 
 WIDTH, HEIGHT = 460, 84  # of the companion, at 100 % scaling
 FRAME = 1 / 30
 MARKS, MARK_SECONDS = 12, 45
+LINGER = 1.2  # the companion waits before it goes: between one turn and the next it must not blink
 TARGET_SECONDS = 0.9
+HAND = (0.25, 0.8, 1800)  # seconds the pointer takes at least and at most, and its speed in pixels a second
+HAND_STAYS = 4.0  # after its last move
 BROWSERS = {"chrome.exe", "msedge.exe", "brave.exe", "firefox.exe"}  # the interface may be open in one
 TEXT = 70  # characters of what is heard or said
 
@@ -292,6 +295,62 @@ def target(age, scale):
     return image.resize((side, side), Image.LANCZOS)
 
 
+def hand(scale, font):
+    """Argos' own pointer, with its name: nobody takes it for theirs. Also where its tip is in the picture."""
+    from PIL import Image, ImageDraw, ImageFilter
+
+    big, edge = 4, int(6 * scale)
+    width, height = int(96 * scale), int(58 * scale)
+    arrow = [(0, 0), (0, 25), (6.2, 19.4), (10.2, 28.6), (14.6, 26.7), (10.6, 17.7), (18.6, 17.2)]
+    points = [((edge + x * scale) * big, (edge + y * scale) * big) for x, y in arrow]
+    shape = Image.new("L", (width * big, height * big), 0)
+    ImageDraw.Draw(shape).polygon(points, 255)
+    rim = shape.copy()
+    ImageDraw.Draw(rim).line([*points, *points[:2]], 255, int(3 * scale * big), joint="curve")
+    shape, rim = (m.resize((width, height), Image.LANCZOS) for m in (shape, rim))
+    image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    image.paste((0, 0, 0, 110), (0, 0), rim.filter(ImageFilter.GaussianBlur(2.5 * scale)))
+    image.alpha_composite(Image.merge("RGBA", (*Image.new("RGB", image.size, (255, 255, 255)).split(), rim)))
+    warm = Image.linear_gradient("L").resize((1, int(30 * scale))).resize((width, int(30 * scale)))
+    paint = Image.new("RGB", image.size, COLORS["asking"])
+    paint.paste(Image.composite(Image.new("RGB", warm.size, COLORS["asking"]),
+                                Image.new("RGB", warm.size, COLORS["speaking"]), warm), (0, edge))
+    image.alpha_composite(Image.merge("RGBA", (*paint.split(), shape)))
+    pen, left, top = ImageDraw.Draw(image), edge + 20 * scale, edge + 25 * scale
+    right = left + font.getlength("Argos") + 14 * scale
+    pen.rounded_rectangle((left, top, right, top + 20 * scale), 10 * scale, (13, 14, 22, 235), (255, 184, 76, 200), 1)
+    pen.text(((left + right) / 2, top + 10 * scale), "Argos", (255, 240, 214, 255), font, anchor="mm")
+    return image, edge
+
+
+class Hand:
+    """Where Argos' pointer is and where it goes: it travels, so the eye can follow it."""
+
+    def __init__(self, place, now):
+        self.start = self.goal = place
+        self.began, self.seconds = now, 0.0
+
+    def go(self, x, y, now):
+        self.start, self.goal, self.began = self.at(now), (x, y), now
+        far = math.hypot(x - self.start[0], y - self.start[1])
+        self.seconds = min(HAND[0] + far / HAND[2], HAND[1]) if far > 2 else 0.0
+        return self.seconds
+
+    def at(self, now):
+        k = min((now - self.began) / self.seconds, 1) if self.seconds else 1
+        k = k * k * (3 - 2 * k)
+        (x, y), (to_x, to_y) = self.start, self.goal
+        # A slight curve, as a wrist makes
+        bend = math.sin(k * math.pi) * 0.06
+        return x + (to_x - x) * k - (to_y - y) * bend, y + (to_y - y) * k + (to_x - x) * bend
+
+    def arrived(self, now):
+        return now - self.began >= self.seconds
+
+    def light(self, now):
+        return min(max((self.began + self.seconds + HAND_STAYS - now) / 0.4, 0), 1)
+
+
 def mark(width, height, text, number, scale, fonts, above):
     """A frame around something, or a dot when it has no size, with a numbered label."""
     from PIL import Image, ImageDraw
@@ -322,21 +381,31 @@ def serve(pipe):
     desktop = control._user32()
     scale = max(user.GetDpiForSystem() / 96, 1)
     fonts = {"text": _font(15 * scale)}
-    pill = ring = None
+    pill = ring = pointer = own_hand = None
     marks, state = [], {"turn": "", "level": 0.0, "text": ""}
     shown, level, aim, message = 0.0, 0.0, None, wintypes.MSG()
-    swarm, last, looked, own, near = Swarm(), 0.0, 0.0, False, 0.0
+    swarm, last, looked, own, near, heard = Swarm(), 0.0, 0.0, False, 0.0, 0.0
     while True:
         # Asleep while there is nothing on the screen
-        idle = not state["turn"] and not shown and not aim and not marks
+        idle = not state["turn"] and not shown and not aim and not marks and not own_hand
         try:
             while pipe.poll(None if idle else 0):
                 idle = False
                 kind, *values = pipe.recv()
                 if kind == "state":
-                    state = values[0]
+                    if values[0]["turn"]:
+                        state, heard = values[0], float("inf")
+                    elif state["turn"]:  # what it showed, for the moment it takes to go
+                        heard, state["level"] = time.monotonic(), 0.0
                 elif kind == "target":
-                    aim = (*values, time.monotonic())
+                    now = time.monotonic()
+                    if not own_hand:  # it comes out from where the companion is
+                        left, top, right, bottom = screen.monitors()[0]
+                        own_hand = Hand(((left + right) / 2, bottom - 100 * scale), now)
+                        arrow, tip = hand(scale, _font(11 * scale))
+                        pointer = pointer or Layer()
+                    aim = (*values, now + own_hand.go(*values, now))
+                    pipe.send(aim[2] - now)
                 elif kind == "clear":
                     for layer, _ in marks:
                         layer.close()
@@ -351,6 +420,8 @@ def serve(pipe):
         except (EOFError, OSError):
             return
         began = time.monotonic()
+        if began - heard > LINGER:
+            state["turn"] = ""
         while user.PeekMessageW(ctypes.byref(message), None, 0, 0, 1):
             user.TranslateMessage(ctypes.byref(message))
             user.DispatchMessageW(ctypes.byref(message))
@@ -378,18 +449,30 @@ def serve(pipe):
             pill.hide()
         if aim:
             age = began - aim[2]
-            if age < TARGET_SECONDS:
+            if age < 0:
+                pass  # the pointer is still on its way
+            elif age < TARGET_SECONDS:
                 ring = ring or Layer()
                 image = target(age, scale)
                 ring.draw(image, aim[0] - image.width // 2, aim[1] - image.height // 2)
             else:
-                ring.hide()
+                if ring:
+                    ring.hide()
                 aim = None
+        if own_hand:
+            light = own_hand.light(began)
+            if light:
+                x, y = own_hand.at(began)
+                pointer.draw(arrow, x - tip, y - tip, 255 * light)
+            else:
+                pointer.hide()
+                own_hand = None
         for layer, until in marks:
             if began > until:
                 layer.close()
         marks = [m for m in marks if began <= m[1]]
-        time.sleep(max(FRAME - (time.monotonic() - began), 0.004))
+        moving = own_hand and not own_hand.arrived(began)
+        time.sleep(max((FRAME / 3 if moving else FRAME) - (time.monotonic() - began), 0.004))
 
 
 class Overlay:
@@ -422,7 +505,16 @@ class Overlay:
             self._send("state", now)
 
     def target(self, x, y):
-        self._send("target", x, y)
+        """Sends Argos' pointer there and waits until it arrives, so that what happens is seen to come from it."""
+        while self.pipe and self.pipe.poll():
+            self.pipe.recv()  # an answer that came too late for its own wait
+        if not self._send("target", x, y) or not self.pipe:
+            return
+        try:
+            if self.pipe.poll(3):  # the first time, its process has to start
+                time.sleep(self.pipe.recv())
+        except (EOFError, OSError):
+            pass
 
     def mark(self, left, top, width, height, text):
         self.steps += 1

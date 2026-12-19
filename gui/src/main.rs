@@ -9,7 +9,9 @@ mod dialogs;
 mod markdown;
 mod panels;
 mod side;
+mod stage;
 mod swarm;
+mod system;
 mod theme;
 mod voice;
 

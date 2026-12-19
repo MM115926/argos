@@ -171,7 +171,8 @@ def system_prompt(workspace, context, skills, tools, custom="", spoken=False):
         text += "Use the look tool when you need to see what is in front of the camera.\n"
     if spoken:
         text += "The user may be speaking: guess what was meant when a word looks misheard. Your replies may be " \
-                "read aloud, so begin them with one or two short plain sentences and leave the details for after.\n"
+                "read aloud, so begin them with one or two short plain sentences and leave the details for after. " \
+                "Start one with an emoji when it fits what it says: it is not read, the orb on the screen takes its shape.\n"
     if "screen" in tools:
         text += "Use the screen tool when you need to see the user's monitors.\n"
     for name in ("ARGOS.md", "AGENTS.md", "CLAUDE.md"):

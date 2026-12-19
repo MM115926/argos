@@ -1,4 +1,5 @@
 """python -m unittest discover -s tests   (no GPU or models needed)"""
+import contextlib
 import base64
 import hashlib
 import http.client
@@ -344,10 +345,10 @@ class Server(Base):
         self.assertEqual(self.config.profile("p")["key"], "")
 
     def test_app_settings_are_validated(self):
-        body = {"keep_running": True, "animations": "nope", "step_limit": "-3"}
+        body = {"keep_running": True, "animations": "nope", "step_limit": "-3", "reactivity": 250}
         self.assertEqual(self.request("POST", "/api/app-settings", body, self.auth())[0], 200)
         app = self.config.data["app"]
-        self.assertEqual((app["keep_running"], app["animations"], app["step_limit"]), (True, "full", 0))
+        self.assertEqual((app["keep_running"], app["animations"], app["step_limit"], app["reactivity"]), (True, "full", 0, 100))
 
     def test_closes_after_the_last_window(self):
         self.assertFalse(self.app.should_exit(5))
@@ -1171,7 +1172,8 @@ class Extras(Base):
             self.addCleanup(app.remote.stop)
         if not app.remote.running:
             self.skipTest(app.remote.error)
-        self.assertFalse(app.should_exit(1000))
+        app.had_window, app.window_gone = True, time.monotonic() - 60
+        self.assertTrue(app.should_exit(1000))  # phone access does not keep it open by itself
         root = app.remote.url.rstrip("/")
         code = {"X-Argos-Code": app.remote.code()}
 
@@ -1357,7 +1359,7 @@ class ComputerScreenshot(Base):
         self.assertTrue(box.needs_permission("computer", args))
         self.assertIn("monitor 2", box.preview("computer", args))
         with mock.patch.object(Toolbox, "_screen", return_value=("shot", ["image"])) as screen_tool, \
-                mock.patch("argos.control.act") as act:
+                mock.patch("argos.hands.perform") as act:
             self.assertEqual(box.run("computer", {"action": "screenshot"}), ("shot", ["image"]))
         screen_tool.assert_called_once()
         act.assert_not_called()
@@ -1375,7 +1377,8 @@ class ComputerScreenshot(Base):
         args = {"action": "click", "monitor": 1, "x": 412, "y": 88}
         with mock.patch("argos.screen.monitors", return_value=[]), mock.patch("argos.screen.grab", return_value=picture), \
                 mock.patch("argos.screen.encode", return_value="picture") as encode, \
-                mock.patch("argos.control.act") as act, mock.patch("argos.tools.time.sleep"):
+                mock.patch("argos.control.real_point", return_value=(412, 88)), \
+                mock.patch("argos.hands.perform") as act, mock.patch("argos.tools.time.sleep"):
             blind = Toolbox(self.work, self.config.home, self.skills, vision=Eyes(), sees=False)
             text, images = blind.run("computer", dict(args))
             self.assertIn("Save (412, 88)", text)
@@ -1404,7 +1407,8 @@ class ComputerScreenshot(Base):
 
         with mock.patch("argos.uia.foreground", return_value=7), mock.patch("argos.control._guard"), \
                 mock.patch("argos.control._user32"), mock.patch("argos.uia.controls", return_value=items), \
-                mock.patch("argos.control.perform") as perform, mock.patch("argos.tools.time.sleep"), \
+                mock.patch("argos.hands.perform") as perform, mock.patch("argos.tools.time.sleep"), \
+                mock.patch("argos.hands.watching"), mock.patch("argos.hands.stay"), \
                 mock.patch("argos.uia.press", return_value=False):
             Agent(self.config, self.skills).run("delete it", [], [].append, ask)
         self.assertEqual(len(asks), 1)
@@ -1414,10 +1418,174 @@ class ComputerScreenshot(Base):
         box = Toolbox(self.work, self.config.home, self.skills, sees=True)
         box.cancel = threading.Event()
         stop = control.Stopped("You pressed Esc twice, so I stopped.")
-        with mock.patch("argos.control.act", side_effect=stop):
+        with mock.patch("argos.hands.perform", side_effect=stop), \
+                mock.patch("argos.control.real_point", return_value=(1, 1)):
             with self.assertRaisesRegex(ToolError, "Esc twice"):
                 box.run("computer", {"action": "click", "monitor": 1, "x": 1, "y": 1})
         self.assertTrue(box.cancel.is_set())
+
+
+@unittest.skipUnless(os.name == "nt", "Windows")
+class OwnHands(Base):
+    """Argos has its own mouse and keyboard: nothing here may touch the user's."""
+
+    def setUp(self):
+        super().setUp()
+        from argos import hands
+
+        self.hands, self.sent = hands, []
+        self.user32 = mock.MagicMock()
+        self.user32.GetForegroundWindow.return_value = 5
+        self.user32.WindowFromPoint.return_value = 9
+        self.user32.GetAsyncKeyState.return_value = 0
+        self.user32.GetWindowThreadProcessId.return_value = 3
+        self.user32.MapVirtualKeyW.return_value = 1
+        self.user32.PostMessageW.side_effect = lambda window, message, first, second: self.sent.append(message) or 1
+        for target, value in (("argos.control._user32", mock.Mock(return_value=self.user32)), ("argos.control._guard", mock.Mock()),
+                              ("argos.control._real_pixels", lambda user32: contextlib.nullcontext()),
+                              ("argos.windows.root", lambda window: window), ("argos.uia.foreground", mock.Mock(return_value=5)),
+                              ("argos.uia.touch", mock.Mock(return_value=False)), ("argos.uia.write", mock.Mock(return_value=False))):
+            patch = mock.patch(target, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_the_real_mouse_and_keyboard_stay_the_users(self):
+        with mock.patch("argos.control._send") as real:
+            for action in ("click", "double_click", "right_click", "scroll", "move"):
+                self.hands.perform(action, (10, 20))
+            self.hands.perform("type", (10, 20), "ab")
+            self.hands.perform("key", (10, 20), "enter")
+        real.assert_not_called()
+        self.user32.SetCursorPos.assert_not_called()
+        self.user32.SetForegroundWindow.assert_not_called()
+        self.assertEqual([m for m in self.sent if m in (0x102, 0x100, 0x101, 0x20A)], [0x20A, 0x102, 0x102, 0x100, 0x101])
+
+    def test_the_pointer_gets_there_before_the_click(self):
+        self.hands.perform("click", (10, 20), show=lambda x, y: self.sent.append((x, y)))
+        self.assertEqual(self.sent, [(10, 20), 0x200, 0x201, 0x202])
+
+    def test_shortcuts_it_cannot_do_by_itself_are_said(self):
+        for keys in ("alt+f4", "win+r"):
+            with self.assertRaises(self.hands.NeedsMouse):
+                self.hands.perform("key", (10, 20), keys)
+
+    def test_borrowing_the_users_mouse_always_asks(self):
+        box = Toolbox(self.work, self.config.home, self.skills, sees=True)
+        args = {"action": "click", "monitor": 1, "x": 1, "y": 1, "borrow": True}
+        self.assertTrue(box.forced("computer", args))
+        self.assertIn("your own mouse", box.preview("computer", args))
+        with mock.patch("argos.control.real_point", return_value=(1, 1)), mock.patch("argos.control.perform") as mouse, \
+                mock.patch("argos.screen.monitors"), mock.patch("argos.screen.grab"), mock.patch("argos.screen.encode"), \
+                mock.patch("argos.tools.time.sleep"):
+            box.run("computer", dict(args))
+            mouse.assert_called_once()
+            box.run("computer", {**args, "borrow": False})
+            mouse.assert_called_once()
+        self.assertTrue(self.sent)
+
+    def test_its_pointer_travels_instead_of_jumping(self):
+        from argos import overlay
+
+        hand = overlay.Hand((0, 0), 100.0)
+        seconds = hand.go(1600, 0, 100.0)
+        path = [hand.at(100 + seconds * n / 40) for n in range(41)]
+        self.assertTrue(0.25 <= seconds <= 0.8)
+        self.assertEqual((round(path[-1][0]), round(path[-1][1])), (1600, 0))
+        self.assertLess(max(b[0] - a[0] for a, b in zip(path, path[1:])), 100)
+        self.assertEqual(hand.light(100 + seconds + 10), 0)
+
+
+class SystemPanel(Base):
+    def test_it_reads_the_pc_and_never_makes_a_temperature_up(self):
+        from argos import system
+
+        counters, card = mock.Mock(), {"name": "Card", "use": 50, "temperature": 70}
+        counters.read.return_value = {"cpu": [140.0], "speed": [200.0], "base": [2000.0], "zones": [3010.0]}
+        with mock.patch("argos.system._Counters", return_value=counters), \
+                mock.patch("argos.system._Nvidia", side_effect=OSError("no driver")) as driver:
+            pc = system.System()
+            now = pc.read()
+            self.assertEqual((now["cpu"]["use"], now["cpu"]["speed"]), (100, 4.0))
+            self.assertIsNone(now["cpu"]["temperature"])  # 27.8 degrees is a firmware that does not measure
+            self.assertEqual(now["gpus"], [])
+            self.assertTrue(0 < now["memory"]["used"] < now["memory"]["total"] or os.name != "nt")
+            self.assertIs(pc.read(), now)  # two windows do not ask twice
+            pc.when, counters.read.return_value = 0.0, {"zones": [3010.0, 3531.5]}
+            pc.nvidia = mock.Mock(read=lambda: [card])
+            now = pc.read()
+            self.assertEqual((now["cpu"]["temperature"], now["cpu"]["use"], now["gpus"]), (80, None, [card]))
+        driver.assert_called_once()
+
+
+@unittest.skipUnless(os.name == "nt", "Windows only")
+class ProcessorHeat(Base):
+    """The helper itself, only without asking to be administrator."""
+
+    def run_helper(self, answers):
+        from argos import system
+
+        def ask(heat, name):
+            code = "; ".join(system.HELPER.replace("PIPE", name).splitlines())
+            fake = f"function Get-CimInstance {{ {answers} }}; "
+            self.helper = subprocess.Popen(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", fake + code],
+                                           creationflags=subprocess.CREATE_NO_WINDOW)
+
+        heat = system.Heat()
+        with mock.patch.object(system.Heat, "_ask", ask):
+            heat.start()
+            for _ in range(300):
+                if heat.state not in ("ask", "waiting"):
+                    break
+                time.sleep(0.1)
+        return heat
+
+    def test_it_gives_the_hottest_part_of_the_processor(self):
+        one = "[pscustomobject]@{{InstanceName='{}'; Temperature={}}}"
+        heat = self.run_helper("; ".join(one.format(*part) for part in (("PCI\\VEN_8086&DEV_1", 71), ("PCI\\VEN_8086&DEV_2", 93),
+                                                                       ("ACPI\\BOARD", 120))))
+        self.assertEqual((heat.state, heat.read()), ("on", 93))
+        self.helper.terminate()
+        self.helper.wait()
+        for _ in range(100):
+            heat.read()
+            if heat.state == "ask":
+                break
+            time.sleep(0.1)
+        self.assertEqual((heat.state, heat.value), ("ask", None))  # it can be asked again
+
+    def test_a_pc_without_the_sensor_says_so_and_the_helper_ends(self):
+        heat = self.run_helper("throw 'none'")
+        self.assertEqual((heat.state, heat.value), ("none", None))
+        self.assertEqual(self.helper.wait(20), 0)
+
+    def test_a_no_to_windows_can_be_asked_again(self):
+        from argos import system
+
+        heat = system.Heat()
+        with mock.patch.object(system.Heat, "_ask", side_effect=OSError("no")):
+            heat.start()
+            for _ in range(50):
+                if heat.state == "ask":
+                    break
+                time.sleep(0.05)
+        self.assertEqual((heat.state, heat.value), ("ask", None))
+
+
+@unittest.skipUnless(os.name == "nt", "Windows only")
+class ModelServerEnds(unittest.TestCase):
+    def test_the_model_server_ends_even_if_argos_is_killed(self):
+        code = ("import subprocess, sys, time; from argos import local; "
+                "child = subprocess.Popen([sys.executable, '-c', 'print(1, flush=True); import time; time.sleep(60)'], stdout=sys.stdout); "
+                "local.die_with_us(child); time.sleep(60)")
+        argos = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, cwd=Path(__file__).parents[1])
+        self.assertEqual(argos.stdout.readline().strip(), b"1")
+        time.sleep(0.5)
+        argos.kill()
+        started = time.monotonic()
+        argos.stdout.read()  # ends when nobody is left holding it
+        self.assertLess(time.monotonic() - started, 10)
+        argos.wait()
+        argos.stdout.close()
 
 
 class NamedControls(Base):
@@ -1456,7 +1624,8 @@ class NamedControls(Base):
         box = Toolbox(self.work, self.config.home, self.skills, sees=True)
         with mock.patch("argos.uia.foreground", return_value=7), mock.patch("argos.control._guard"), \
                 mock.patch("argos.control._user32"), mock.patch("argos.uia.controls", return_value=self.ITEMS), \
-                mock.patch("argos.windows.named", return_value=9), mock.patch("argos.control.perform") as mouse, \
+                mock.patch("argos.windows.named", return_value=9), mock.patch("argos.hands.perform") as mouse, \
+                mock.patch("argos.hands.watching"), mock.patch("argos.hands.stay"), mock.patch("argos.tools.time.sleep"), \
                 mock.patch("argos.uia.press", return_value=True) as press, mock.patch("argos.uia.fill", return_value=True) as fill:
             box.run("computer", {"action": "click_name", "text": "Delete account"})
             press.assert_called_once_with(7, self.ITEMS[2])
@@ -1556,7 +1725,8 @@ class NamedControls(Base):
         box = Toolbox(self.work, self.config.home, self.skills, sees=True)
         with mock.patch("argos.uia.foreground", return_value=77), mock.patch("argos.control._guard"), \
                 mock.patch("argos.control._user32"), mock.patch("argos.uia.controls", return_value=self.ITEMS), \
-                mock.patch("argos.control.perform") as perform, mock.patch("argos.tools.time.sleep"), \
+                mock.patch("argos.hands.perform") as perform, mock.patch("argos.tools.time.sleep"), \
+                mock.patch("argos.hands.watching"), mock.patch("argos.hands.stay"), \
                 mock.patch("argos.uia.press", return_value=False):
             text, images = box.run("computer", {"action": "click_name", "text": "Save", "amount": 1})
         perform.assert_called_once_with("click", (412, 88))

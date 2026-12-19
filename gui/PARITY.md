@@ -18,6 +18,7 @@ there and compiles but nobody has used it yet.
 - Settings, model configuration (including a failed connection), Hugging Face search, log panel
 - Confirmation dialog, Skills tab with no skills, Vision panel with the camera off
 - Voice: the core, the bar and the microphone button following each turn, a tap and a hold on the button, its settings
+- Voice mode with its shapes and forms, the Reactivity setting, the System panel
 
 ## Written, not yet used
 

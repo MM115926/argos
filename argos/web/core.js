@@ -1,5 +1,5 @@
 "use strict";
-// The Argos core: a particle swarm that morphs between 3D shapes. Plain 2D canvas, no GPU shaders.
+// The Argos core: a particle swarm that morphs between 3D shapes, never the same ones. Plain 2D canvas, no GPU shaders.
 const Core = (() => {
   const TAU = Math.PI * 2;
   const COLORS = ["255,184,76", "255,92,138", "164,108,255", "72,214,255"];
@@ -7,7 +7,7 @@ const Core = (() => {
   let mode = "full", energy = 0, target = 0, burst = 0, swell = 0, last = 0, clock = 0;
   // The voice: whose turn it is, how loud it sounds now, and how much of the swarm wears its colour
   const TURNS = { listening: 3, thinking: 2, speaking: 0, asking: 1 };
-  let turn = "", loud = 0, sound = 0, tint = 0, hue = 3;
+  let turn = "", loud = 0, sound = 0, tint = 0, hue = 3, react = 0.4;
 
   const sprites = COLORS.map((color) => {
     const c = document.createElement("canvas");
@@ -23,37 +23,76 @@ const Core = (() => {
     return c;
   });
 
-  // Every shape maps particle i of n to a point inside the unit ball
-  const SHAPES = [
-    (i, n) => { // sphere
-      const y = 1 - (2 * (i + 0.5)) / n, r = Math.sqrt(1 - y * y), a = i * 2.39996;
-      return [r * Math.cos(a), y, r * Math.sin(a)];
+  // Each shape is a family and where it falls between its limits, so that two of the same family are not alike.
+  // It maps particle i of n to a place inside the unit ball and to where its surface faces
+  const ball = (y, round) => { const r = Math.sqrt(Math.max(0, 1 - y * y)); return [r * Math.cos(round), y, r * Math.sin(round)]; };
+  const around = (i) => (i * 2.399963) % TAU;
+  // A thread with some body: the particles stand around the line
+  function thread(i, x, y, z, wide) {
+    const out = ball(((i * 0.618034) % 1) * 2 - 1, around(i));
+    return [x + out[0] * wide, y + out[1] * wide, z + out[2] * wide, ...out];
+  }
+  const FAMILIES = [
+    (a, b, c) => (i, n) => { // sphere, from smooth to a flower
+      const round = around(i), out = ball(1 - (2 * (i + 0.5)) / n, round), high = a * 0.32, petals = 2 + Math.floor(b * 5);
+      const size = (1 + high * Math.sin(petals * round + out[1] * c * 5) * (1 - out[1] ** 2)) / (1 + high);
+      return [...out.map((v) => v * size), ...out];
     },
-    (i, n) => { // trefoil knot
-      const t = (i / n) * TAU, a = i * 2.39996, w = 0.1;
-      return [(Math.sin(t) + 2 * Math.sin(2 * t)) / 3.1 + w * Math.cos(a),
-        (Math.cos(t) - 2 * Math.cos(2 * t)) / 3.1 + w * Math.sin(a), -Math.sin(3 * t) / 2.4 + w * Math.cos(a * 1.7)];
+    (a, b) => (i, n) => { // knot that winds p times one way and q the other
+      const [p, q] = [[2, 3], [3, 2], [2, 5], [3, 4], [3, 5]][Math.floor(a * 5)], t = (i / n) * TAU, r = (2 + Math.cos(q * t)) / 3.1;
+      return thread(i, r * Math.cos(p * t), r * Math.sin(p * t), -Math.sin(q * t) / 2.6, 0.05 + b * 0.06);
     },
-    (i, n) => { // spiral galaxy
-      const r = Math.sqrt(i / n), a = r * 7 + ((i % 3) * TAU) / 3 + Math.sin(i * 12.9) * 0.28;
-      return [r * Math.cos(a), Math.sin(i * 78.2) * 0.12 * (1 - r), r * Math.sin(a)];
+    (a, b, c) => (i, n) => { // spiral galaxy
+      const arms = 2 + Math.floor(a * 4), r = Math.sqrt(i / n), side = Math.sin(i * 78.2);
+      const angle = r * (4 + b * 5) + ((i % arms) * TAU) / arms + Math.sin(i * 12.9) * 0.28;
+      return [r * Math.cos(angle), side * (0.08 + c * 0.12) * (1 - r), r * Math.sin(angle), 0, Math.sign(side), 0];
     },
-    (i, n) => { // double helix
-      const t = i / n, a = t * TAU * 3.2 + (i % 2) * Math.PI, rung = i % 9 === 0 ? (i % 27) / 13 - 1 : 1;
-      return [0.45 * rung * Math.cos(a), t * 1.9 - 0.95, 0.45 * rung * Math.sin(a)];
+    (a, b, c) => (i, n) => { // helix of two or three strands, wider or narrower in the middle
+      const strands = 2 + Math.floor(a * 2), angle = (i / n) * TAU * (2 + b * 2.5) + ((i % strands) * TAU) / strands;
+      const rung = strands === 2 && i % 9 === 0 ? (i % 27) / 13 - 1 : 1, y = (i / n) * 1.9 - 0.95;
+      const r = 0.45 * rung * (1 + (c - 0.5) * Math.cos(y * 3.1) * 0.8);
+      return thread(i, r * Math.cos(angle), y, r * Math.sin(angle), 0.03);
     },
-    (i, n) => { // torus
-      const u = (i / n) * TAU * 23, v = (i / n) * TAU, r = 0.7 + 0.27 * Math.cos(u);
-      return [r * Math.cos(v), 0.27 * Math.sin(u), r * Math.sin(v)];
+    (a, b) => (i, n) => { // ring, smooth or with waves
+      const u = (i / n) * TAU * 23, v = (i / n) * TAU, waves = Math.floor(b * 7);
+      const tube = (0.16 + a * 0.16) * (waves > 1 ? 1 + 0.3 * Math.sin(waves * v) : 1), r = 0.68 + tube * Math.cos(u);
+      return [r * Math.cos(v), tube * Math.sin(u), r * Math.sin(v), Math.cos(u) * Math.cos(v), Math.sin(u), Math.cos(u) * Math.sin(v)];
+    },
+    (a, b, c) => (i, n) => { // orbits around a heart
+      const round = around(i);
+      if (i % 4 === 0) {
+        const out = ball(1 - (2 * (i + 0.5)) / n, round);
+        return [...out.map((v) => v * 0.3), ...out];
+      }
+      const orbits = 3 + Math.floor(a * 3), k = Math.floor(i / 4) % orbits, lean = (k * Math.PI) / orbits + b, r = 0.95 - k * 0.1 * c;
+      const x = r * Math.cos(round), deep = r * Math.sin(round), y = -deep * Math.sin(lean), z = deep * Math.cos(lean), way = k * 1.3;
+      return thread(i, x * Math.cos(way) - z * Math.sin(way), y, x * Math.sin(way) + z * Math.cos(way), 0.022);
+    },
+    (a, b, c) => (i, n) => { // a ribbon that crosses itself
+      const [p, q, r] = [[3, 2, 5], [2, 3, 4], [3, 4, 5], [1, 2, 3], [2, 3, 5]][Math.floor(a * 5)], t = (i / n) * TAU;
+      return thread(i, Math.sin(p * t + c * 1.5) * 0.74, Math.sin(q * t + 0.6) * 0.74, Math.sin(r * t) * 0.74, 0.03 + b * 0.05);
     },
   ];
+  // What suits each moment: round and calm to listen, busy to think
+  const MOODS = { listening: [0, 4, 5], asking: [0, 4, 5], thinking: [1, 2, 3, 6] };
+  // By chance, but never one of the last two families and often one that suits the moment
+  function pick(before, now) {
+    const mood = MOODS[now], any = (list) => list[Math.floor(Math.random() * list.length)];
+    for (;;) {
+      const kind = mood && Math.random() < 0.75 ? any(mood) : Math.floor(Math.random() * FAMILIES.length);
+      if (!before.includes(kind)) return { kind, at: FAMILIES[kind](Math.random(), Math.random(), Math.random()) };
+    }
+  }
+  const sphere = FAMILIES[0](0, 0, 0);
 
   class Swarm {
     constructor(canvas, count) {
       this.canvas = canvas;
       this.g = canvas.getContext("2d");
       this.count = count;
-      this.shape = 0;
+      this.before = [0, 0]; // the last two families
+      this.form = sphere;
+      this.stay = 6;
       this.since = 0;
       this.angle = 0;
       this.phase = 0;
@@ -75,14 +114,17 @@ const Core = (() => {
     }
 
     aim() {
-      this.goal = this.p.map((_, i) => SHAPES[this.shape](i, this.count));
+      this.goal = this.p.map((_, i) => this.form(i, this.count));
       this.from = this.goal;
     }
 
     // Morph from wherever the swarm is heading now, so a change never jumps
     next() {
       const now = this.p.map((_, i) => this.target(i));
-      this.shape = (this.shape + 1) % SHAPES.length;
+      const { kind, at } = pick(this.before, energy > 0.4 ? "thinking" : turn);
+      this.before = [this.before[1], kind];
+      this.form = at;
+      this.stay = 8 + Math.random() * 6;
       this.aim();
       this.from = now;
       this.mix = 0;
@@ -112,8 +154,8 @@ const Core = (() => {
 
       this.since += dt;
       this.born = Math.min(1, this.born + dt / 1.8);
-      this.mix = Math.min(1, this.mix + dt / (3.4 - energy * 1.4));
-      if (this.mix === 1 && this.since > 6 - energy * 2.5) this.next();
+      this.mix = Math.min(1, this.mix + dt / (6.5 - energy * 2));
+      if (this.mix === 1 && this.since > this.stay - energy * 2.5) this.next();
       this.angle += dt * (0.3 + energy * 1.1);
       this.phase += dt * (1.6 + energy * 3.5); // accumulated, so a speed change does not skip
       const size = Math.min(width, height), radius = size * 0.3, cx = width / 2, cy = height / 2;
@@ -145,7 +187,7 @@ const Core = (() => {
         const y = p.y * ct - z0 * st, z = p.y * st + z0 * ct;
         const depth = 2.6 / (2.6 + z);
         // Each word runs through the swarm as a wave, from the centre out
-        const wave = 1 + sound * 0.4 * Math.sin(Math.hypot(x, y) * 7 - clock * 13 + p.phase * 0.4);
+        const wave = 1 + sound * 0.28 * Math.sin(Math.hypot(x, y) * 6 - clock * 8 + p.phase * 0.4);
         let sx = cx + x * radius * depth * beat * wave, sy = cy + y * radius * depth * beat * wave;
         if (this.pointer && big) {
           const dx = sx - (cx + this.pointer[0] * width), dy = sy - (cy + this.pointer[1] * height);
@@ -204,7 +246,7 @@ const Core = (() => {
     if (mode === "off") return;
     clock += dt;
     energy += (target - energy) * 0.025;
-    sound += (loud - sound) * (loud > sound ? 0.5 : 0.16); // jumps with the word, falls softly
+    sound += (loud - sound) * (loud > sound ? 0.06 + 0.34 * react : 0.04 + 0.1 * react); // rises with the word, falls softly
     tint += ((turn in TURNS ? 0.85 : 0) - tint) * 0.08;
     swell *= Math.exp(-dt * 3); // a pulse that swells and settles over about a second
     burst += (swell - burst) * 0.12;
@@ -220,6 +262,7 @@ const Core = (() => {
   }
 
   return {
+    pick, sphere, MOODS,
     add(canvas, count) {
       const swarm = new Swarm(canvas, count);
       cores.push(swarm);
@@ -231,10 +274,11 @@ const Core = (() => {
     },
     busy(value) { target = value ? 1 : 0; },
     burst() { swell = 1; },
-    voice(now, level) {
+    voice(now, level, reactivity) {
+      react = reactivity;
       if (now !== turn && now in TURNS) hue = TURNS[now];
       turn = now;
-      loud = now in TURNS ? level : 0;
+      loud = now in TURNS ? Math.min(level * react * 2, 1.3) : 0;
     },
     mode(value) {
       if (value === mode) return;

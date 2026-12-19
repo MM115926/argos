@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from .remote import Feed, Remote
-from . import __version__, applog, desktop, documents, local, mcp, memory, overlay, providers, sandbox, vision as vision_module
+from . import __version__, applog, desktop, documents, local, mcp, memory, overlay, providers, sandbox, shapes, system, vision as vision_module
 from . import voice as voice_module
 from .agent import Agent
 from .config import seal
@@ -27,6 +27,7 @@ log = logging.getLogger("argos")
 WEB = Path(__file__).resolve().parent / "web"
 STATIC = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
           "/style.css": ("style.css", "text/css"), "/core.js": ("core.js", "text/javascript"),
+          "/stage.js": ("stage.js", "text/javascript"),
           "/markdown.js": ("markdown.js", "text/javascript")}
 MAX_BODY = 200 * 1024 * 1024
 VIDEOS = (".mp4", ".mov", ".webm", ".avi", ".mkv")
@@ -56,6 +57,7 @@ class App:
         self.waiting = {}  # the same for this computer's window, which keeps its own list
         self.remote = Remote(self)
         self.overlay = overlay.Overlay()
+        self.system = system.System()
         self.notices = []  # reminders that came due, for the windows
         self.reminders = Reminders(config.home, self.remind)
         self.new_chat()
@@ -87,7 +89,7 @@ class App:
         """waited: seconds since launch; a window that never shows up also ends the process."""
         if self.quit.is_set():
             return True
-        if self.config.data["app"]["keep_running"] or self.windows or self.remote.running:
+        if self.config.data["app"]["keep_running"] or self.windows:
             return False
         if not self.had_window:
             return waited > 120
@@ -100,6 +102,8 @@ class App:
                 settings[key] = body[key] is True
         if body.get("animations") in ("full", "calm", "off"):
             settings["animations"] = body["animations"]
+        if "reactivity" in body:
+            settings["reactivity"] = min(max(int(float(body["reactivity"] or 0)), 0), 100)
         if "step_limit" in body:
             settings["step_limit"] = min(max(int(body["step_limit"] or 0), 0), 100000)
         if "start_with_windows" in body:
@@ -249,6 +253,8 @@ class App:
             return providers.inspect(profile)
         elif path == "/api/app-settings":
             self.app_settings(body)
+        elif path == "/api/system/temperature":
+            self.system.heat.start()
         elif path == "/api/system/terminal":
             desktop.open_log_terminal(applog.log_path(config.home))
         elif path == "/api/system/mcp":
@@ -381,6 +387,8 @@ class App:
             voice.listen()
         elif path == "/api/voice/hush":
             voice.hush()
+        elif path == "/api/voice/conversation":
+            voice.converse(body.get("on") is True)
         elif path == "/api/voice/dictate":
             voice.dictate(body.get("on") is True)
         elif path == "/api/voice/test":
@@ -680,6 +688,10 @@ def make_handler(app):
                     return  # the window was closed
             if url.path == "/api/voice":
                 return self.reply(200, app.voice.status())
+            if url.path == "/api/voice/shape":
+                return self.reply(200, shapes.points(parse_qs(url.query).get("text", [""])[0][:8]))
+            if url.path == "/api/system":
+                return self.reply(200, app.system.read())
             if url.path == "/api/activity":
                 return self.reply(200, {"notices": app.notices, "voice": app.voice.turn(), "loaded": app.loaded(), "download": app.hub.status(),
                                         "busy": app.busy.locked(), "run": app.feed.run})
