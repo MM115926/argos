@@ -1386,6 +1386,62 @@ class ComputerScreenshot(Base):
         with self.assertRaisesRegex(ToolError, "cannot see"):
             Toolbox(self.work, self.config.home, self.skills, sees=False).run("computer", dict(args))
 
+    def test_esc_twice_during_a_click_ends_the_whole_run(self):
+        box = Toolbox(self.work, self.config.home, self.skills, sees=True)
+        box.cancel = threading.Event()
+        stop = control.Stopped("You pressed Esc twice, so I stopped.")
+        with mock.patch("argos.control.act", side_effect=stop):
+            with self.assertRaisesRegex(ToolError, "Esc twice"):
+                box.run("computer", {"action": "click", "monitor": 1, "x": 1, "y": 1})
+        self.assertTrue(box.cancel.is_set())
+
+
+class StopKey(unittest.TestCase):
+    """Esc twice or a hand on the mouse stops computer actions. Fake clock, presses and pointer: no real input."""
+
+    def guard(self, presses=(), pointer=(0, 0)):
+        from collections import deque
+        clock = [100.0]
+        keys, where = deque(presses), [pointer]
+        guard = control.Guard(lambda vk: bool(keys and keys.popleft()), lambda: where[0],
+                              clock=lambda: clock[0])
+        return guard, clock, keys, where
+
+    def test_two_escapes_close_together_stop_and_one_does_not(self):
+        guard, clock, keys, _ = self.guard()
+        keys.extend([True])
+        guard.look()
+        self.assertEqual(guard.why, "")
+        clock[0] += 2.0  # too late to pair with the first one
+        keys.extend([True])
+        guard.look()
+        self.assertEqual(guard.why, "")
+        keys.extend([True])
+        guard.look()
+        self.assertIn("Esc twice", guard.why)
+        with self.assertRaises(control.Stopped):
+            guard.check()
+
+    def test_our_own_pointer_moves_do_not_stop_but_the_users_do(self):
+        guard, _, _, where = self.guard(pointer=(10, 10))
+        guard.move((500, 300), lambda: where.__setitem__(0, (500, 300)))
+        guard.look()
+        self.assertEqual(guard.why, "")
+        where[0] = (500 + control.MOVED_PX, 300)  # just inside the tolerance
+        guard.look()
+        self.assertEqual(guard.why, "")
+        where[0] = (500 + control.MOVED_PX + 1, 300)
+        guard.look()
+        self.assertIn("moved the mouse", guard.why)
+
+    def test_our_own_escape_from_a_key_action_is_ignored(self):
+        guard, clock, keys, _ = self.guard()
+        guard.ignore_escape(0.5)
+        keys.extend([True, True])
+        guard.look()
+        guard.look()
+        self.assertEqual(guard.why, "")
+
 
 class TextPlace(unittest.TestCase):
     def test_each_piece_of_text_keeps_its_centre(self):

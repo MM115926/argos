@@ -1,8 +1,9 @@
 """Mouse and keyboard, in screenshot coordinates."""
 import ctypes
 import os
+import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from ctypes import wintypes
 
 from . import screen
@@ -13,6 +14,9 @@ KEYS = {"ctrl": 0x11, "shift": 0x10, "alt": 0x12, "win": 0x5B, "enter": 0x0D, "t
         "left": 0x25, "right": 0x27, "home": 0x24, "end": 0x23, "pageup": 0x21, "pagedown": 0x22,
         **{f"f{n}": 0x6F + n for n in range(1, 13)}}
 EXTENDED = {0x2E, 0x2D, 0x26, 0x28, 0x25, 0x27, 0x24, 0x23, 0x21, 0x22, 0x5B}
+VK_ESCAPE = 0x1B
+MOVED_PX = 40  # the user moving the mouse this far stops an action
+ESC_WINDOW = 1.0  # two Esc presses this close together stop it
 
 
 class _Mouse(ctypes.Structure):
@@ -95,6 +99,12 @@ def _guard(user32, window):
         raise ValueError("The Argos window is in the way. Ask the user to move or minimize it")
 
 
+def _cursor(user32):
+    point = wintypes.POINT()
+    user32.GetCursorPos(ctypes.byref(point))
+    return point.x, point.y
+
+
 def _send(user32, items):
     array = (_Input * len(items))(*items)
     if user32.SendInput(len(items), array, ctypes.sizeof(_Input)) != len(items):
@@ -109,8 +119,84 @@ def _key(vk, scan=0, flags=0):
     return _Input(1, _Union(keyboard=_Keyboard(vk, scan, flags | (1 if vk in EXTENDED else 0), 0, None)))
 
 
+class Stopped(Exception):
+    """The user stopped an action: Esc twice, or by moving the mouse."""
+
+
+class Guard:
+    """Watches Esc and the mouse while an action runs. Our own moves are expected, so they never count."""
+
+    def __init__(self, pressed, cursor, clock=time.monotonic, dpi=nullcontext):
+        self.pressed, self.cursor, self.clock, self.dpi = pressed, cursor, clock, dpi
+        self.lock = threading.Lock()  # the watcher reads the pointer while we move it
+        self.expected = None  # where our last move left the pointer
+        self.escapes = []  # when Esc was pressed, lately
+        self.quiet_until = 0.0  # our own Esc presses (a key action) do not count
+        self.why, self.running, self.thread = "", False, None
+        self.pressed(VK_ESCAPE)  # forget the presses from before this action
+
+    def start(self):
+        self.running = True
+        self.thread = threading.Thread(target=self._watch, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.running = False
+        if self.thread:
+            self.thread.join(1)
+
+    def _watch(self):
+        with self.dpi():  # the pointer is read in real pixels, as it is set
+            while self.running:
+                self.look()
+                time.sleep(0.02)
+
+    def look(self):
+        """One reading of Esc and the mouse. Sets why when the user has stopped the action."""
+        with self.lock:
+            now = self.clock()
+            if self.pressed(VK_ESCAPE) and now >= self.quiet_until:
+                self.escapes = [t for t in self.escapes if now - t <= ESC_WINDOW] + [now]
+            if len(self.escapes) >= 2 and not self.why:
+                self.why = "You pressed Esc twice, so I stopped."
+            if self.expected is not None and not self.why:
+                x, y = self.cursor()
+                if max(abs(x - self.expected[0]), abs(y - self.expected[1])) > MOVED_PX:
+                    self.why = "You moved the mouse, so I stopped."
+
+    def move(self, point, set_pointer):
+        with self.lock:
+            self.expected = None  # the pointer jumps here: that is not the user
+            set_pointer()
+            self.expected = point
+
+    def ignore_escape(self, seconds=0.5):
+        with self.lock:
+            self.quiet_until = self.clock() + seconds
+            self.escapes = []
+
+    def check(self):
+        if self.why:
+            raise Stopped(self.why)
+
+    def send(self, user32, items):
+        self.check()
+        _send(user32, items)
+
+    def wait(self, seconds):
+        """Sleep, still watching the user."""
+        end = self.clock() + seconds
+        while True:
+            self.check()
+            left = end - self.clock()
+            if left <= 0:
+                return
+            time.sleep(min(0.02, left))
+
+
 def act(action, monitor, x, y, text="", amount=0):
-    """One action at a point of a monitor. Typing and keys click there first to take the focus."""
+    """One action at a point of a monitor. Typing and keys click there first to take the focus.
+    Esc twice, or moving the mouse by hand, stops it (Stopped). Half a second passes afterwards."""
     if action not in ACTIONS:
         raise ValueError(f"action must be one of: {', '.join(ACTIONS)}")
     codes = parse_keys(text) if action == "key" else []
@@ -120,27 +206,40 @@ def act(action, monitor, x, y, text="", amount=0):
     user32 = _user32()
     with _real_pixels(user32):
         _guard(user32, user32.GetAncestor(user32.WindowFromPoint(wintypes.POINT(*point)), 2))
-        user32.SetCursorPos(*point)
-        if action == "move":
-            return
-        if action == "scroll":
-            _send(user32, [_mouse(0x800, int(amount or -3) * 120)])
-            return
-        down, up = (0x8, 0x10) if action == "right_click" else (0x2, 0x4)
-        for _ in range(2 if action == "double_click" else 1):
-            _send(user32, [_mouse(down), _mouse(up)])
-        if action not in ("type", "key"):
-            return
-        time.sleep(0.3)
-        _guard(user32, user32.GetForegroundWindow())
-        if action == "key":
-            _send(user32, [_key(c) for c in codes] + [_key(c, flags=2) for c in reversed(codes)])
-            return
-        for character in str(text)[:5000].replace("\r\n", "\n"):
-            if character == "\n":
-                _send(user32, [_key(0x0D), _key(0x0D, flags=2)])
-                continue
-            raw = character.encode("utf-16-le")
-            units = [int.from_bytes(raw[i:i + 2], "little") for i in range(0, len(raw), 2)]
-            _send(user32, [_key(0, u, 4) for u in units] + [_key(0, u, 6) for u in units])
-            time.sleep(0.004)
+        guard = Guard(lambda vk: bool(user32.GetAsyncKeyState(vk) & 1), lambda: _cursor(user32),
+                      dpi=lambda: _real_pixels(user32))
+        guard.start()
+        try:
+            _do(user32, guard, action, point, codes, text, amount)
+            guard.wait(0.5)
+        finally:
+            guard.close()
+
+
+def _do(user32, guard, action, point, codes, text, amount):
+    guard.move(point, lambda: user32.SetCursorPos(*point))
+    if action == "move":
+        return
+    if action == "scroll":
+        guard.send(user32, [_mouse(0x800, int(amount or -3) * 120)])
+        return
+    down, up = (0x8, 0x10) if action == "right_click" else (0x2, 0x4)
+    for _ in range(2 if action == "double_click" else 1):
+        guard.send(user32, [_mouse(down), _mouse(up)])
+    if action not in ("type", "key"):
+        return
+    guard.wait(0.3)
+    _guard(user32, user32.GetForegroundWindow())
+    if action == "key":
+        if VK_ESCAPE in codes:
+            guard.ignore_escape()  # an Esc sent here is ours, not the user's
+        guard.send(user32, [_key(c) for c in codes] + [_key(c, flags=2) for c in reversed(codes)])
+        return
+    for character in str(text)[:5000].replace("\r\n", "\n"):
+        if character == "\n":
+            guard.send(user32, [_key(0x0D), _key(0x0D, flags=2)])
+            continue
+        raw = character.encode("utf-16-le")
+        units = [int.from_bytes(raw[i:i + 2], "little") for i in range(0, len(raw), 2)]
+        guard.send(user32, [_key(0, u, 4) for u in units] + [_key(0, u, 6) for u in units])
+        time.sleep(0.004)

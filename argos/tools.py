@@ -541,8 +541,13 @@ class Toolbox:
         missing = [k for k in ("monitor", "x", "y") if k not in args]
         if missing:
             raise ToolError(f"Missing arguments: {', '.join(missing)}")
-        control.act(str(args["action"]), args["monitor"], args["x"], args["y"],
-                    str(args.get("text", "")), args.get("amount", 0))
+        try:
+            control.act(str(args["action"]), args["monitor"], args["x"], args["y"],
+                        str(args.get("text", "")), args.get("amount", 0))
+        except control.Stopped as stop:  # Esc twice or the mouse: the user wants the whole run to end
+            if self.cancel:
+                self.cancel.set()
+            raise ToolError(str(stop)) from None
         time.sleep(0.5)
         number = int(args["monitor"])
         image = screen.grab(number, screen.monitors())
