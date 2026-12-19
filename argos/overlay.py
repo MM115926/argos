@@ -17,6 +17,7 @@ WIDTH, HEIGHT = 460, 84  # of the companion, at 100 % scaling
 FRAME = 1 / 30
 MARKS, MARK_SECONDS = 12, 45
 TARGET_SECONDS = 0.9
+BROWSERS = {"chrome.exe", "msedge.exe", "brave.exe", "firefox.exe"}  # the interface may be open in one
 TEXT = 70  # characters of what is heard or said
 
 
@@ -111,41 +112,148 @@ def _font(size):
     return ImageFont.load_default()
 
 
-def companion(turn, level, text, clock, scale, fonts):
-    """The pill: a drop of light whose rings follow the voice, and what is being heard or said."""
-    import numpy
+class Swarm:
+    """The particles of the Argos core (core.js), small enough to float over other programs."""
+
+    COUNT, SHAPES = 260, 5
+    PALETTE = ((255, 184, 76), (255, 92, 138), (164, 108, 255), (72, 214, 255))
+
+    def __init__(self):
+        import numpy
+
+        self.np, n = numpy, self.COUNT
+        rng = numpy.random.default_rng()
+        self.place, self.speed = rng.uniform(-0.15, 0.15, (n, 3)), numpy.zeros((n, 3))
+        self.phase = rng.uniform(0, math.tau, n)
+        self.palette = numpy.array(self.PALETTE, float)
+        self.hues = self.palette[numpy.arange(n) * 4 // n]
+        self.kind, self.mix, self.since = 0, 1.0, 0.0
+        self.angle = self.clock = self.energy = self.tint = 0.0
+        self.color = self.palette[3]
+        self.source = self.goal = self._shape(0)
+
+    def _shape(self, kind):
+        """Every shape puts particle i of n inside the unit ball."""
+        np, n = self.np, self.COUNT
+        i = np.arange(n)
+        part, a = i / n, i * 2.39996
+        if kind == 0:  # sphere
+            y = 1 - 2 * (i + 0.5) / n
+            r = np.sqrt(1 - y * y)
+            points = r * np.cos(a), y, r * np.sin(a)
+        elif kind == 1:  # trefoil knot
+            t = part * math.tau
+            points = ((np.sin(t) + 2 * np.sin(2 * t)) / 3.1 + 0.1 * np.cos(a),
+                      (np.cos(t) - 2 * np.cos(2 * t)) / 3.1 + 0.1 * np.sin(a), -np.sin(3 * t) / 2.4 + 0.1 * np.cos(a * 1.7))
+        elif kind == 2:  # spiral galaxy
+            r = np.sqrt(part)
+            turn = r * 7 + (i % 3) * math.tau / 3 + np.sin(i * 12.9) * 0.28
+            points = r * np.cos(turn), np.sin(i * 78.2) * 0.12 * (1 - r), r * np.sin(turn)
+        elif kind == 3:  # double helix
+            turn, rung = part * math.tau * 3.2 + (i % 2) * math.pi, np.where(i % 9 == 0, (i % 27) / 13 - 1, 1)
+            points = 0.45 * rung * np.cos(turn), part * 1.9 - 0.95, 0.45 * rung * np.sin(turn)
+        else:  # torus
+            u, v = part * math.tau * 23, part * math.tau
+            r = 0.7 + 0.27 * np.cos(u)
+            points = r * np.cos(v), 0.27 * np.sin(u), r * np.sin(v)
+        return np.stack(points, 1)
+
+    def _target(self):
+        k = self.np.clip((self.mix - self.np.arange(self.COUNT) / self.COUNT * 0.35) / 0.65, 0, 1)[:, None]
+        return self.source + (self.goal - self.source) * k * k * (3 - 2 * k)
+
+    def draw(self, turn, level, seconds, side):
+        from PIL import Image
+
+        np, color = self.np, COLORS.get(turn, COLORS["working"])
+        self.clock += seconds
+        self.energy += ((1.0 if turn in ("thinking", "working") else 0.25) - self.energy) * 0.05
+        self.tint += (0.7 - self.tint) * 0.08
+        self.color = self.color + (np.array(color, float) - self.color) * 0.15
+        self.since += seconds
+        self.mix = min(1.0, self.mix + seconds / 2.4)
+        if self.mix == 1 and self.since > 5 - self.energy * 2:
+            self.source, self.kind = self._target(), (self.kind + 1) % self.SHAPES
+            self.goal, self.mix, self.since = self._shape(self.kind), 0.0, 0.0
+        self.angle += seconds * (0.4 + self.energy * 1.1)
+
+        shake = 0.0025 + self.energy * 0.012
+        self.speed += (self._target() - self.place) * 0.03
+        self.speed[:, 0] += np.sin(self.clock * 3 + self.phase) * shake
+        self.speed[:, 1] += np.cos(self.clock * 2.3 + self.phase * 1.7) * shake
+        self.speed *= 0.84
+        self.place += self.speed
+        x, y, z = self.place.T
+        tilt = 0.45 + math.sin(self.clock * 0.4) * 0.35
+        x, z = x * math.cos(self.angle) - z * math.sin(self.angle), x * math.sin(self.angle) + z * math.cos(self.angle)
+        y, z = y * math.cos(tilt) - z * math.sin(tilt), y * math.sin(tilt) + z * math.cos(tilt)
+        depth = 2.6 / (2.6 + z)
+        wave = 1 + level * 0.4 * np.sin(np.hypot(x, y) * 7 - self.clock * 13 + self.phase * 0.4)
+        reach = side * 0.29 * depth * (1 + math.sin(self.clock * 2) * 0.03 + level * 0.22) * wave
+        x, y = side / 2 + x * reach, side / 2 + y * reach
+
+        # Every particle is a soft dot with a white middle; where they cross, the light adds up
+        size = np.clip(side * 0.034 * depth ** 2 * (1 + level * 0.6), 1.5, 8)[:, None, None]
+        near = np.arange(-8, 9)
+        column, row = np.floor(x)[:, None, None] + near[None, None, :], np.floor(y)[:, None, None] + near[None, :, None]
+        away = np.hypot(column - x[:, None, None], row - y[:, None, None]) / size
+        light = np.interp(away, (0, 0.18, 0.45, 1), (0.95, 0.9, 0.22, 0)) * np.minimum(1, 0.25 + depth ** 2 * 0.55)[:, None, None]
+        white = np.clip(1 - away / 0.3, 0, 1)
+        tinted = np.where((self.phase / math.tau < self.tint)[:, None], self.color, self.hues)
+        inside = (column >= 0) & (column < side) & (row >= 0) & (row < side) & (light > 0)
+        spot = (row * side + column)[inside].astype(int)
+        light, white = light[inside], white[inside]
+        which = np.broadcast_to(np.arange(self.COUNT)[:, None, None], inside.shape)[inside]
+        total = np.stack([np.bincount(spot, light * (tinted[which, c] + (255 - tinted[which, c]) * white), side * side)
+                          for c in range(3)], 1).reshape(side, side, 3)
+        grid = np.arange(side) - (side - 1) / 2
+        middle = np.hypot(grid[None, :], grid[:, None]) / side
+        total += (np.clip(1 - middle / (0.26 + level * 0.16), 0, 1) ** 2 * (0.3 + level * 0.4))[:, :, None] * self.color
+        total *= np.clip((0.5 - middle) / 0.12, 0, 1)[:, :, None]
+        alpha = np.clip(total.max(2, keepdims=True) / 255, 0, 1)
+        flat = np.clip(total / np.maximum(alpha, 1e-3), 0, 255)
+        return Image.fromarray(np.concatenate([flat, alpha * 255], 2).astype(np.uint8), "RGBA")
+
+
+def companion(swarm, turn, level, text, seconds, scale, fonts):
+    """The pill: the swarm, which follows the voice, and what is being heard or said."""
     from PIL import Image, ImageDraw
 
     color, text = COLORS.get(turn, COLORS["working"]), " ".join(text.split())
     if fonts.get("pill", [None])[0] != (color, text):  # the same for many frames
         fonts["pill"] = [(color, text), _pill(color, text, scale, fonts["text"])]
     image = fonts["pill"][1].copy()
-    side = HEIGHT  # the light is soft: drawn at 100 % and enlarged
-    y, x = numpy.mgrid[0:side, 0:side].astype(numpy.float32) - (side - 1) / 2
-    distance, angle = numpy.hypot(x, y), numpy.arctan2(y, x)
-    if turn in ("thinking", "working"):  # turns by itself: there is no voice to follow
-        level = 0.25 + 0.15 * math.sin(clock * 3)
-        wave = numpy.sin(angle * 2 + clock * 5) * 0.5 + 0.5
-    else:
-        wave = numpy.sin(angle * 5 + clock * 4) * numpy.sin(angle * 3 - clock * 3) * level
-    size = 10 + 9 * level + 3.5 * wave * (0.4 + level)
-    light = numpy.clip(1.15 - distance / numpy.maximum(size, 1), 0, 1) ** 0.7
-    ring = numpy.exp(-((distance - size - 5 - 5 * level) / 1.5) ** 2) * (0.25 + 0.75 * level)
-    glow = numpy.exp(-(distance / (14 + 12 * level)) ** 2) * (0.35 + 0.4 * level)
-    alpha = numpy.clip(light + ring + glow, 0, 1) * numpy.clip((side / 2 - distance) / 5, 0, 1)
-    orb = numpy.zeros((side, side, 4), numpy.uint8)
-    for channel in range(3):
-        orb[:, :, channel] = color[channel] + (255 - color[channel]) * light ** 3 * 0.8
-    orb[:, :, 3] = alpha * 255
-    image.alpha_composite(Image.fromarray(orb, "RGBA").resize((image.height, image.height), Image.BILINEAR),
-                          (int(4 * scale), 0))
+    light = swarm.draw(turn, level, seconds, int(HEIGHT * min(scale, 1.5)))
+    image.alpha_composite(light.resize((image.height, image.height), Image.BILINEAR), (int(4 * scale), 0))
     if not text:  # bars instead of words, when there are none yet
         pen, left, middle = ImageDraw.Draw(image), int(86 * scale), image.height / 2
         for n in range(24):
-            tall = (2 + 13 * level * abs(math.sin(n * 1.7 + clock * 7))) * scale
+            tall = (2 + 13 * level * abs(math.sin(n * 1.7 + swarm.clock * 7))) * scale
             at = left + n * int(12 * scale)
             pen.line((at, middle - tall, at, middle + tall), (*color, 190), max(int(2.5 * scale), 1))
     return image
+
+
+def in_argos(user):
+    """Whether the user is in the Argos window, which already shows all this. By its program as well as its
+    title: a folder may be called Argos too."""
+    from . import control
+
+    window = user.GetForegroundWindow()
+    if not window:
+        return False
+    process = wintypes.DWORD()
+    user.GetWindowThreadProcessId(window, ctypes.byref(process))
+    kernel = ctypes.WinDLL("kernel32")
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    handle = kernel.OpenProcess(0x1000, False, process.value)
+    if not handle:
+        return False
+    path, size = ctypes.create_unicode_buffer(1024), wintypes.DWORD(1024)
+    kernel.QueryFullProcessImageNameW(ctypes.c_void_p(handle), 0, path, ctypes.byref(size))
+    kernel.CloseHandle(ctypes.c_void_p(handle))
+    program = os.path.basename(path.value).lower()
+    return program == "argos-gui.exe" or program in BROWSERS and control.is_own_window(control._title(user, window))
 
 
 def _pill(color, text, scale, font):
@@ -209,13 +317,15 @@ def serve(pipe):
     user = ctypes.WinDLL("user32")
     user.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
     user.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
-    from . import screen
+    from . import control, screen
 
+    desktop = control._user32()
     scale = max(user.GetDpiForSystem() / 96, 1)
     fonts = {"text": _font(15 * scale)}
     pill = ring = None
     marks, state = [], {"turn": "", "level": 0.0, "text": ""}
     shown, level, aim, message = 0.0, 0.0, None, wintypes.MSG()
+    swarm, last, looked, own, near = Swarm(), 0.0, 0.0, False, 0.0
     while True:
         # Asleep while there is nothing on the screen
         idle = not state["turn"] and not shown and not aim and not marks
@@ -244,16 +354,26 @@ def serve(pipe):
         while user.PeekMessageW(ctypes.byref(message), None, 0, 0, 1):
             user.TranslateMessage(ctypes.byref(message))
             user.DispatchMessageW(ctypes.byref(message))
-        shown = min(max(shown + (0.15 if state["turn"] else -0.12), 0.0), 1.0)
+        place = None
+        if state["turn"] or shown:
+            left, top, right, bottom = screen.monitors()[0]
+            width, height = int(WIDTH * scale), int(HEIGHT * scale)
+            place = (left + right - width) // 2, bottom - height - int(64 * scale)
+            if began - looked > 0.1:
+                looked, own = began, in_argos(desktop)
+            x, y = control._cursor(desktop)
+            if place[0] <= x < place[0] + width and place[1] <= y < place[1] + height:
+                near = began  # the pointer is there: it gets out of the way
+        wanted = state["turn"] and not own and began - near > 0.4
+        shown = min(max(shown + (0.15 if wanted else -0.2), 0.0), 1.0)
         level += (state["level"] - level) * (0.6 if state["level"] > level else 0.25)
         if shown:
             pill = pill or Layer()
             turn = state["turn"] or turn
-            left, top, right, bottom = screen.monitors()[0]
-            image = companion(turn, level, state["text"], began, scale, fonts)
+            image = companion(swarm, turn, level, state["text"], min(began - last, 0.08), scale, fonts)
+            last = began
             rise = int((1 - shown) * 24 * scale)
-            pill.draw(image, (left + right - image.width) // 2, bottom - image.height - int(64 * scale) + rise,
-                      255 * shown)
+            pill.draw(image, place[0], place[1] + rise, 255 * shown)
         elif pill:
             pill.hide()
         if aim:

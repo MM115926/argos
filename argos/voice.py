@@ -23,7 +23,7 @@ log = logging.getLogger("argos")
 AWAKE = 8  # seconds it keeps listening without its name after being called or answering
 ANSWER = 20  # seconds a question waits for its yes or no
 ECHO = 10  # seconds what it has just said can still come back through the microphone
-SAME_VOICE = 0.65  # likeness to the user's voice print
+SAME_VOICE = 0.5  # likeness to the user's voice print
 SENTENCES, LETTERS = 5, 500  # of each reply read aloud; the rest is on the screen
 HOLD = 0.35  # seconds: a shorter press of the shortcut is a tap
 TURNS = ("off", "loading", "idle", "waiting", "listening", "thinking", "asking", "speaking")
@@ -109,6 +109,8 @@ class Voice:
         self.ready = self.microphone = self.speech = False
         self.held = self.dictating = False
         self.awake_until = 0.0
+        self.invited = False  # by the button or the shortcut: whose voice it is does not matter
+        self.open = False  # the sentence being said began while it was listening: it may end much later
         self.partial, self.last, self.said, self.error = "", "", "", ""
         self.user_level = self.argos_level = 0.0
         self.speaking = collections.OrderedDict()  # number: text of what is waiting to sound or sounding
@@ -150,7 +152,7 @@ class Voice:
         if self.speaking:
             return "speaking"
         if self.held or self.dictating or time.monotonic() < self.awake_until \
-                or (self.speech and self.phrases.called(self.partial) is not None):
+                or (self.speech and self.open) or (self.speech and self.phrases.called(self.partial) is not None):
             return "listening"
         if self.app.busy.locked():
             return "thinking"
@@ -327,9 +329,17 @@ class Voice:
         self._touch()
 
     def listen(self):
-        """One tap: the next sentence is for Argos, without its name."""
+        """One tap: the next sentence is for Argos, without its name and whoever says it. Another tap before
+        speaking takes it back."""
         self._need()
+        if self.invited and not self.speech and time.monotonic() < self.awake_until:
+            self.invited, self.awake_until = False, 0.0
+            return self._touch()
         self.hush()
+        self._invite()
+
+    def _invite(self):
+        self.invited = self.open = True
         self._wake()
 
     def dictate(self, on):
@@ -381,7 +391,7 @@ class Voice:
             while user32.GetAsyncKeyState(key) & 0x8000 and not self.closed:
                 time.sleep(0.01)
             if time.monotonic() - began < HOLD:
-                self._wake()
+                self._invite()
             self.talk(False)
         except ValueError as error:
             self.error = str(error)
@@ -420,6 +430,7 @@ class Voice:
     def _on_speech(self, on):
         self.speech = on
         if on:
+            self.open = time.monotonic() < self.awake_until
             self.over = bool(self.speaking)
             self.partial, self.error = "", ""
             self.early = self.candidate = 0
@@ -530,9 +541,16 @@ class Voice:
         self.partial = ""
         early, self.early, self.candidate = self.early, 0, 0
         if not any(c.isalnum() for c in text):
+            if held:  # a slow click, or held in silence: it goes on listening as after a tap
+                self._invite()
             return
-        if self.settings["only_me"] and same is not None and same < SAME_VOICE and not held:
+        now = time.monotonic()
+        opened, self.open = self.open or now < self.awake_until + 1.5, False
+        invited, self.invited = held or self.invited and opened, False
+        if self.settings["only_me"] and same is not None and same < SAME_VOICE and not invited:
             log.info("Another voice was ignored (%.2f)", same)
+            if opened or self.phrases.called(text) is not None:
+                self.error = "That did not sound like your voice. Use the button, or teach it your voice again in Settings"
             return
         if not held:  # its own words, when some get through, come before the user's
             pieces = re.split(r"(?<=[.!?…])\s+", text)
@@ -561,7 +579,7 @@ class Voice:
             return self._answer(command[0] == "yes")
         if self.dictating:
             return self._background(control.keyboard, "type", text + " ")
-        if not (held or rest is not None or time.monotonic() < self.awake_until + 1.5):
+        if not (held or rest is not None or opened):
             return
         self.last = said or text
         if not any(c.isalnum() for c in said):

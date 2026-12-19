@@ -220,6 +220,31 @@ class Talking(Base):
         with self.assertRaisesRegex(ValueError, "Teach it"):
             self.voice.save({"only_me": True})
 
+    def test_the_button_listens_to_anyone_and_waits_for_a_long_sentence(self):
+        (self.config.home / "voice-print.json").write_text("[1.0]", encoding="utf-8")
+        self.voice.save({"only_me": True})
+        with mock.patch.object(self.app, "enqueue") as asked:
+            self.hear("Argos, check the tests", same=0.3)
+            asked.assert_not_called()
+            self.assertIn("did not sound like your voice", self.voice.live()["error"])
+            self.voice.listen()
+            self.voice._event("speech", True)
+            self.voice.awake_until = time.monotonic() - 20  # it took longer to say than the time it waits
+            self.assertEqual(self.voice.turn(), "listening")
+            self.voice._event("heard", "Check the tests", 0.0, 0.3, False)
+            self.voice._event("speech", False)
+            asked.assert_called_once_with("Check the tests", voice=True)
+            self.hear("Check them again", same=0.3)  # one tap, one sentence
+            asked.assert_called_once()
+
+    def test_a_slow_click_listens_and_a_second_tap_takes_it_back(self):
+        self.voice.talk(True)
+        self.voice.talk(False)
+        self.voice._event("heard", "", 0.0, None, True)  # nothing was said while it was down
+        self.assertEqual(self.voice.turn(), "listening")
+        self.voice.listen()
+        self.assertEqual(self.voice.turn(), "waiting")
+
     def test_reminders_are_set_by_voice_and_said_when_due(self):
         self.hear("Argos, remind me in 5 minutes to call Ana.")
         until(lambda: self.app.reminders.list())
@@ -466,9 +491,10 @@ class Guide(Base):
         self.assertEqual(self.sent, [("target", 5, 6)])
 
     def test_drawings_have_the_size_of_what_they_surround(self):
-        fonts = {"text": overlay._font(15)}
+        fonts, swarm = {"text": overlay._font(15)}, overlay.Swarm()
         for turn in overlay.COLORS:
-            self.assertEqual(overlay.companion(turn, 0.5, "hello", 1.0, 1, fonts).size, (overlay.WIDTH, overlay.HEIGHT))
+            drawn = overlay.companion(swarm, turn, 0.5, "hello", 0.03, 1, fonts)
+            self.assertEqual(drawn.size, (overlay.WIDTH, overlay.HEIGHT))
         image, dx, dy = overlay.mark(200, 40, "Press", 1, 1, fonts, above=True)
         self.assertEqual(image.getpixel((dx + 100, dy + 20))[3], 0)  # what it frames stays visible
 
