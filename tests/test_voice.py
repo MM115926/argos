@@ -154,6 +154,14 @@ class Talking(Base):
             stop.assert_called_once()
         self.assertIn(("hush",), self.worker.orders)
 
+    def test_a_stop_mixed_with_its_own_words_counts_and_another_sentence_does_not(self):
+        self.voice.say("It keeps telling things for quite a while.")
+        number, text = next(iter(self.voice.speaking.items()))
+        self.voice._event("saying", number, text)
+        self.assertEqual(self.voice._interrupts("It keeps telling things and stop quite a while"), "stop")
+        self.assertIsNone(self.voice._interrupts("It keeps telling things for quite"))
+        self.assertIsNone(self.voice._interrupts("the bus stop near my old house"))
+
     def test_its_own_words_are_taken_off_the_start(self):
         self.voice.spoken.append([time.monotonic(), {"i", "could", "not", "do", "that"}])
         with mock.patch.object(self.app, "enqueue") as asked:

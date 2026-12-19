@@ -239,7 +239,7 @@ class Phrases:
 
     def begins(self, text):
         """The command in the first words, up to the first pause: "Stop, don't do that"."""
-        found = self.match(re.split(r"[,.;:!?]", text.lstrip(" ¡¿"), maxsplit=1)[0])
+        found = self.match(re.split(r"[,.;:!?]", re.sub(r"^\W+", "", text), maxsplit=1)[0])
         return found[0] if found else None
 
     def leading(self, text):

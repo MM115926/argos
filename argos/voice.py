@@ -463,13 +463,19 @@ class Voice:
         return bool(words and echo) and sum(w in echo for w in words) / len(words) >= 0.6
 
     def _interrupts(self, text):
-        """A stop said over its own voice arrives at the end of a sentence that is mostly echo."""
+        """A stop said over its own voice arrives in a sentence that is mostly echo: at its end, or in the
+        middle when the recognizer mixes both voices."""
         echo, words = self._echo(), fold(text).split()
+        known = [set(re.findall(r"\w+", word)) <= echo for word in words]
         for count in range(1, 5):
-            tail = " ".join(words[-count:])
-            found = self.phrases.match(tail)
-            if found and found[0] in ("stop", "quiet") and not set(re.findall(r"\w+", tail)) <= echo:
-                return found[0]
+            for start in range(len(words) - count, -1, -1):
+                end = start + count
+                rest = known[:start] + known[end:]
+                if all(known[start:end]) or end < len(words) and sum(rest) < len(rest) * 0.6:
+                    continue
+                found = self.phrases.match(" ".join(words[start:end]))
+                if found and found[0] in ("stop", "quiet"):
+                    return found[0]
         wake = {fold(w) for w in self.phrases.wake}
         return "wake" if wake & set(re.findall(r"\w+", " ".join(words))) - echo else None
 
