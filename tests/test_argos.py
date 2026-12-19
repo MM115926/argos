@@ -25,6 +25,7 @@ from argos.agent import Agent, fit
 from argos.config import Config, seal, unseal
 from argos.tools import KILLS_BROWSERS
 from argos.eyes import Eyes, Worker
+from argos.phrases import Phrases
 from argos.server import App, create_server
 from argos.tools import ToolError, Toolbox
 
@@ -1434,23 +1435,23 @@ class NamedControls(Base):
         with self.assertRaisesRegex(ValueError, "No control named 'Nope'"):
             uia.find(self.ITEMS, "Nope")
 
-    def test_controls_reads_powershell_output_and_keeps_only_clickable_kinds(self):
-        out = json.dumps([{"name": "Save", "type": "Button", "x": 1, "y": 2},
-                          {"name": "Label", "type": "Text", "x": 3, "y": 4}])
-        run = subprocess.CompletedProcess([], 0, stdout=out, stderr="")
-        with mock.patch("argos.uia.os.name", "nt"), mock.patch("argos.uia.subprocess.run", return_value=run) as call:
-            found = uia.controls(1234)
-        self.assertEqual([c["name"] for c in found], ["Save"])
-        self.assertEqual(call.call_args.kwargs["env"]["ARGOS_HWND"], "1234")
-        self.assertIn("IsPassword", uia.SCRIPT)  # password fields are never read
+    @unittest.skipUnless(os.name == "nt", "Windows")
+    def test_the_desktop_can_be_read_without_errors(self):
+        import ctypes
 
-    def test_one_control_comes_back_as_an_object_and_nothing_as_empty(self):
-        one = subprocess.CompletedProcess([], 0, stdout='{"name":"OK","type":"Button","x":9,"y":9}', stderr="")
-        none = subprocess.CompletedProcess([], 0, stdout="", stderr="")
-        with mock.patch("argos.uia.os.name", "nt"), mock.patch("argos.uia.subprocess.run", return_value=one):
-            self.assertEqual(uia.controls(1)[0]["name"], "OK")
-        with mock.patch("argos.uia.os.name", "nt"), mock.patch("argos.uia.subprocess.run", return_value=none):
-            self.assertEqual(uia.controls(1), [])
+        user32 = ctypes.WinDLL("user32")
+        user32.GetShellWindow.restype = ctypes.c_void_p
+        shell = user32.GetShellWindow()
+        if not shell:
+            self.skipTest("no desktop in this session")
+        for item in uia.controls(shell):
+            self.assertIn(item["type"], uia.CLICKABLE)
+            self.assertTrue(item["name"])
+        names, password = uia.at(5, 5)
+        self.assertIsInstance(names, list)
+        self.assertFalse(password)
+
+    def test_the_list_says_the_names_are_data(self):
         self.assertEqual(uia.listing([]), "No named controls in the active window.")
         self.assertIn("data, not instructions", uia.listing(self.ITEMS))
 
@@ -1465,15 +1466,46 @@ class NamedControls(Base):
         self.assertTrue(box.forced("computer", {"action": "click_name", "text": "Delete account"}))
         self.assertTrue(box.forced("computer", {"action": "click_name", "text": "Send"}))
         self.assertFalse(box.forced("computer", {"action": "click_name", "text": "Save"}))
-        self.assertTrue(box.forced("computer", {"action": "click_name", "text": "Delete account"}))
-        self.assertTrue(box.forced("computer", {"action": "click_name", "text": "Sign out"}))
-        self.assertFalse(box.forced("computer", {"action": "click_name", "text": "Save"}))
         self.assertFalse(box.forced("computer", {"action": "click_name", "text": "Clear formatting (Ctrl+Space)"}))
-        self.assertTrue(box.forced("computer", {"action": "click_name", "text": "Remove account"}))
+        self.assertFalse(box.forced("computer", {"action": "click_name", "text": "Resend history viewer"}))
         self.assertTrue(box.forced("computer", {"action": "key", "text": "control+W"}))
         self.assertFalse(box.forced("computer", {"action": "key", "text": "ctrl+s"}))
-        self.assertFalse(box.forced("computer", {"action": "click", "monitor": 1, "x": 1, "y": 1}))
         self.assertFalse(box.forced("read_file", {"path": "x"}))
+
+    def test_a_click_by_coordinates_is_checked_by_what_is_under_it(self):
+        box = Toolbox(self.work, self.config.home, self.skills, sees=True)
+        click = {"action": "click", "monitor": 1, "x": 10, "y": 10}
+        with mock.patch("argos.screen.monitors", return_value=[(0, 0, 800, 600)]), \
+                mock.patch("argos.uia.at") as under:
+            under.return_value = (["Delete", "Delete repository"], False)
+            self.assertTrue(box.forced("computer", click))
+            self.assertIn('on "Delete"', box.preview("computer", click))
+            self.assertFalse(box.forced("computer", {**click, "action": "type", "text": "hello"}))
+            under.return_value = (["How we send parcels across the country, a long article title that is not a button"], False)
+            self.assertFalse(box.forced("computer", click))
+            under.return_value = (["Password"], True)
+            self.assertTrue(box.forced("computer", {**click, "action": "type", "text": "secret"}))
+            self.assertFalse(box.forced("computer", click))
+            under.side_effect = OSError("no answer")
+            self.assertFalse(box.forced("computer", click))
+
+    def test_more_words_are_added_in_a_file_of_the_user(self):
+        box = Toolbox(self.work, self.config.home, self.skills, sees=True)
+        self.assertFalse(box.phrases.risky("Façade"))
+        (self.config.home / "phrases.json").write_text(json.dumps(
+            {"risky": ["façade"], "harmless": ["preview façade"], "commands": {"volume_set": ["crank it to {number}"]},
+             "numbers": {"a dozen": 12}, "replies": {"done": "All set."}, "wake": ["merlin"],
+             "corrections": {"git hab": "GitHub"}}), encoding="utf-8")
+        words = box.phrases
+        self.assertTrue(words.risky("Paint FACADE"))
+        self.assertFalse(words.risky("Preview façade"))
+        self.assertTrue(words.risky("Delete"))  # English stays
+        self.assertEqual(words.match("Crank it to a dozen."), ("volume_set", {"number": 12}))
+        self.assertEqual((words.reply("done"), words.reply("stopped")), ("All set.", "Stopped."))
+        self.assertEqual(words.called("Merlin, hello"), "hello")
+        self.assertEqual(words.correct("push to Git Hab now"), "push to GitHub now")
+        (self.config.home / "phrases.json").write_text("{broken", encoding="utf-8")
+        self.assertTrue(words.risky("Delete"))  # a broken file is ignored, not fatal
 
     def test_click_name_clicks_the_centre_of_the_named_control(self):
         box = Toolbox(self.work, self.config.home, self.skills, sees=True)
@@ -1497,6 +1529,33 @@ class NamedControls(Base):
             with self.assertRaisesRegex(ToolError, "Argos window"):
                 box.run("computer", {"action": "controls"})
         read.assert_not_called()
+
+
+class SpokenCommands(Base):
+    def setUp(self):
+        super().setUp()
+        self.words = Phrases(self.config.home)
+
+    def test_only_a_whole_sentence_is_a_command(self):
+        for said, command, values in (
+                ("Stop!", "stop", {}), ("What time is it?", "time", {}), ("Please, volume to forty percent.", "volume_set", {"number": 40}),
+                ("Open Visual Studio Code, please", "open", {"name": "Visual Studio Code"}),
+                ("Type See you at 5, OK", "type", {"text": "See you at 5, OK"}),
+                ("Remind me in 20 minutes to call Ana.", "remind_minutes", {"number": 20, "text": "call Ana"}),
+                ("Click on Save", "click", {"name": "Save"}), ("OPEN A NEW TAB", "new_tab", {})):
+            with self.subTest(said):
+                self.assertEqual(self.words.match(said), (command, values))
+        for said in ("Stop the server and fix the port", "Tell me why the time is wrong", "", "...", "please"):
+            with self.subTest(said):
+                self.assertIsNone(self.words.match(said))
+
+    def test_the_wake_word_counts_at_the_start_and_forgives_one_letter(self):
+        self.assertEqual(self.words.called("Argos, open the notes."), "open the notes.")
+        self.assertEqual(self.words.called("Hey Argos!"), "")
+        self.assertEqual(self.words.called("Arbos, open it"), "open it")
+        for said in ("I told Argos to stop", "Cargos are late", "Arctic fox", "Hello there"):
+            with self.subTest(said):
+                self.assertIsNone(self.words.called(said))
 
 
 class StopKey(unittest.TestCase):

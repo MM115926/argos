@@ -11,16 +11,11 @@ import uuid
 from pathlib import Path
 
 from . import control, documents, sandbox, screen, uia, web_tools
+from .phrases import Phrases
 
-# Actions that need a yes every time, even in free mode: a control whose name says it deletes,
-# sends, buys or signs out, and key combos that close, delete or quit.
-RISKY_NAME = re.compile(
-    r"\b(delete|remove|erase|format|uninstall|install|send|post|publish|submit|buy|pay|purchase|order|"
-    r"transfer|empty|reset|sign out|log out|shut down|restart|turn off|allow|grant|accept|agree)\b", re.I)
+# Key combos that close, delete or quit need a yes every time, even in free mode
 RISKY_KEYS = {"alt+f4", "ctrl+w", "ctrl+shift+w", "shift+delete", "delete", "ctrl+shift+delete", "ctrl+alt+delete"}
-
-# Editors' "clear formatting" buttons contain a risky word but delete nothing the user keeps.
-FORMAT_BUTTON = re.compile(r"\b(clear|remove) formatting\b", re.I)
+BUTTON_NAME = 60  # characters: anything longer under the pointer is content, not the name of a button
 
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "target", "dist", "build", ".godot"}
 
@@ -206,6 +201,8 @@ class Toolbox:
         self.sandboxed = sandboxed
         self.processes = {} if processes is None else processes  # id: [process, log, bytes read]
         self.backups = Backups(self.home / "backups")
+        self.phrases = Phrases(self.home)
+        self.under = ""  # name of what the last click checked by forced() would hit
 
     def resolve(self, path):
         path = Path(os.path.expandvars(str(path or "."))).expanduser()
@@ -222,15 +219,32 @@ class Toolbox:
         return path
 
     def forced(self, name, args):
-        """Needs the user's yes even in free mode, and "always" does not skip it."""
+        """Needs the user's yes even in free mode, and "always" does not skip it: a control whose name says
+        it deletes, sends or buys, a password field, and keys that close or delete."""
+        self.under = ""
         if name != "computer":
             return False
-        if args.get("action") == "click_name":
-            text = str(args.get("text") or "")
-            return bool(RISKY_NAME.search(text)) and not FORMAT_BUTTON.search(text)
-        if args.get("action") == "key":
-            return control.normal_combo(args.get("text")) in RISKY_KEYS
-        return False
+        action = args.get("action")
+        if action == "click_name":
+            return self.phrases.risky(args.get("text"))
+        if action == "key" and control.normal_combo(args.get("text")) in RISKY_KEYS:
+            return True
+        if action not in ("click", "double_click", "type", "key"):
+            return False
+        try:
+            point = control.real_point(screen.monitors(), int(args["monitor"]), int(args["x"]), int(args["y"]))
+            names, password = uia.at(*point)
+        except (KeyError, TypeError, ValueError, OSError):
+            return False  # a bad point fails by itself when it runs; a window that tells nothing cannot be checked
+        if password and action == "type":
+            self.under = "a password field"
+            return True
+        risky = [n for n in names if len(n) <= BUTTON_NAME and self.phrases.risky(n)]
+        # Writing in "Send a message" sends nothing: only a click that stops there does
+        if action in ("type", "key") or not risky:
+            return False
+        self.under = f'"{risky[0]}"'
+        return True
 
     def needs_permission(self, name, args):
         """Writing, running and screenshots always; the camera only if it is off; reading only outside
@@ -263,7 +277,7 @@ class Toolbox:
             return f"click the control named \"{args.get('text', '')}\" in the active window"
         if name == "computer":
             return (f"{args.get('action')} at monitor {args.get('monitor')}, x={args.get('x')}, y={args.get('y')}"
-                    f"\n{args.get('text', '')}")
+                    + (f"\non {self.under}" if self.under else "") + f"\n{args.get('text', '')}")
         if name.startswith("mcp__"):
             return f"{name}\n{json.dumps(args, ensure_ascii=False, indent=2)[:4000]}"
         if name == "look":
