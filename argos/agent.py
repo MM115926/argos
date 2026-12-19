@@ -541,12 +541,13 @@ class Agent:
             return "Cancelled by the user", [], False
         emit({"type": "tool", "id": call["id"], "name": name, "args": _short(args)})
         try:
-            if "_invalid" not in args and box.needs_permission(name, args) \
-                    and not self.config.data["free_mode"] and name not in self.always:
+            forced = "_invalid" not in args and box.forced(name, args)  # risky: asked even in free mode
+            if "_invalid" not in args and (forced or box.needs_permission(name, args)
+                                           and not self.config.data["free_mode"] and name not in self.always):
                 decision = ask(call["id"], name, box.preview(name, args))
-                if decision == "always":
+                if decision == "always" and not forced:
                     self.always.add(name)
-                elif decision != "allow":
+                if decision not in ("allow", "always"):
                     return "The user did not allow it. Do not try another way without asking.", [], False
             if name.startswith("mcp__") and self.mcp and not box.sandboxed:
                 output, pictures = self.mcp.call(name, args)

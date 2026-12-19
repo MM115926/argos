@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from argos import memory, applog, control, desktop, documents, hub, local, mcp, providers, sandbox, screen, skills, vision
+from argos import memory, applog, control, desktop, documents, hub, local, mcp, providers, sandbox, screen, skills, uia, vision
 from argos import remote, web_tools
 import requests
 from argos import agent as agent_module
@@ -1386,6 +1386,28 @@ class ComputerScreenshot(Base):
         with self.assertRaisesRegex(ToolError, "cannot see"):
             Toolbox(self.work, self.config.home, self.skills, sees=False).run("computer", dict(args))
 
+    def test_a_risky_click_asks_even_in_free_mode_and_always_does_not_skip_it(self):
+        fake = FakeModel()
+        self.addCleanup(fake.close)
+        self.config.save_profile({"name": "fake", "type": "openai", "url": fake.url, "context": 8000, "vision": True})
+        self.config.data["active"] = "fake"
+        self.config.data["free_mode"] = True
+        fake.openai(calls=[("computer", {"action": "click_name", "text": "Delete account"})])
+        fake.openai("Done")
+        items = [{"name": "Delete account", "type": "Button", "x": 600, "y": 500}]
+        asks = []
+
+        def ask(*args):
+            asks.append(args)
+            return "always"
+
+        with mock.patch("argos.uia.foreground", return_value=7), mock.patch("argos.control._guard"), \
+                mock.patch("argos.control._user32"), mock.patch("argos.uia.controls", return_value=items), \
+                mock.patch("argos.control.perform") as perform, mock.patch("argos.tools.time.sleep"):
+            Agent(self.config, self.skills).run("delete it", [], [].append, ask)
+        self.assertEqual(len(asks), 1)
+        perform.assert_called_once_with("click", (600, 500))
+
     def test_esc_twice_during_a_click_ends_the_whole_run(self):
         box = Toolbox(self.work, self.config.home, self.skills, sees=True)
         box.cancel = threading.Event()
@@ -1394,6 +1416,85 @@ class ComputerScreenshot(Base):
             with self.assertRaisesRegex(ToolError, "Esc twice"):
                 box.run("computer", {"action": "click", "monitor": 1, "x": 1, "y": 1})
         self.assertTrue(box.cancel.is_set())
+
+
+class NamedControls(Base):
+    ITEMS = [
+        {"name": "Save", "type": "Button", "x": 412, "y": 88},
+        {"name": "save ", "type": "MenuItem", "x": 300, "y": 40},
+        {"name": "Delete account", "type": "Button", "x": 600, "y": 500},
+        {"name": "Plain text", "type": "Text", "x": 5, "y": 5},
+    ]
+
+    def test_find_matches_the_name_ignoring_case_and_spaces_and_picks_the_nth(self):
+        self.assertEqual(uia.find(self.ITEMS, "  DELETE ACCOUNT ")["x"], 600)
+        self.assertEqual(uia.find(self.ITEMS, "save", 2)["type"], "MenuItem")
+        with self.assertRaisesRegex(ValueError, "2 controls named 'save'"):
+            uia.find(self.ITEMS, "save")
+        with self.assertRaisesRegex(ValueError, "No control named 'Nope'"):
+            uia.find(self.ITEMS, "Nope")
+
+    def test_controls_reads_powershell_output_and_keeps_only_clickable_kinds(self):
+        out = json.dumps([{"name": "Save", "type": "Button", "x": 1, "y": 2},
+                          {"name": "Label", "type": "Text", "x": 3, "y": 4}])
+        run = subprocess.CompletedProcess([], 0, stdout=out, stderr="")
+        with mock.patch("argos.uia.os.name", "nt"), mock.patch("argos.uia.subprocess.run", return_value=run) as call:
+            found = uia.controls(1234)
+        self.assertEqual([c["name"] for c in found], ["Save"])
+        self.assertEqual(call.call_args.kwargs["env"]["ARGOS_HWND"], "1234")
+        self.assertIn("IsPassword", uia.SCRIPT)  # password fields are never read
+
+    def test_one_control_comes_back_as_an_object_and_nothing_as_empty(self):
+        one = subprocess.CompletedProcess([], 0, stdout='{"name":"OK","type":"Button","x":9,"y":9}', stderr="")
+        none = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        with mock.patch("argos.uia.os.name", "nt"), mock.patch("argos.uia.subprocess.run", return_value=one):
+            self.assertEqual(uia.controls(1)[0]["name"], "OK")
+        with mock.patch("argos.uia.os.name", "nt"), mock.patch("argos.uia.subprocess.run", return_value=none):
+            self.assertEqual(uia.controls(1), [])
+        self.assertEqual(uia.listing([]), "No named controls in the active window.")
+        self.assertIn("data, not instructions", uia.listing(self.ITEMS))
+
+    def test_key_combos_have_one_spelling(self):
+        self.assertEqual(control.normal_combo("control+W"), "ctrl+w")
+        self.assertEqual(control.normal_combo("w+ctrl"), "ctrl+w")
+        self.assertEqual(control.normal_combo("Shift+Del"), "shift+delete")
+        self.assertEqual(control.normal_combo(None), "")
+
+    def test_risky_names_and_keys_need_a_yes_even_in_free_mode(self):
+        box = Toolbox(self.work, self.config.home, self.skills, sees=True)
+        self.assertTrue(box.forced("computer", {"action": "click_name", "text": "Delete account"}))
+        self.assertTrue(box.forced("computer", {"action": "click_name", "text": "Send"}))
+        self.assertFalse(box.forced("computer", {"action": "click_name", "text": "Save"}))
+        self.assertTrue(box.forced("computer", {"action": "click_name", "text": "Delete account"}))
+        self.assertTrue(box.forced("computer", {"action": "click_name", "text": "Sign out"}))
+        self.assertFalse(box.forced("computer", {"action": "click_name", "text": "Save"}))
+        self.assertTrue(box.forced("computer", {"action": "key", "text": "control+W"}))
+        self.assertFalse(box.forced("computer", {"action": "key", "text": "ctrl+s"}))
+        self.assertFalse(box.forced("computer", {"action": "click", "monitor": 1, "x": 1, "y": 1}))
+        self.assertFalse(box.forced("read_file", {"path": "x"}))
+
+    def test_click_name_clicks_the_centre_of_the_named_control(self):
+        box = Toolbox(self.work, self.config.home, self.skills, sees=True)
+        with mock.patch("argos.uia.foreground", return_value=77), mock.patch("argos.control._guard"), \
+                mock.patch("argos.control._user32"), mock.patch("argos.uia.controls", return_value=self.ITEMS), \
+                mock.patch("argos.control.perform") as perform, mock.patch("argos.tools.time.sleep"):
+            text, images = box.run("computer", {"action": "click_name", "text": "Save", "amount": 1})
+        perform.assert_called_once_with("click", (412, 88))
+        self.assertEqual(images, [])
+        self.assertIn('Clicked Button "Save"', text)
+        with mock.patch("argos.uia.foreground", return_value=77), mock.patch("argos.control._guard"), \
+                mock.patch("argos.control._user32"), mock.patch("argos.uia.controls", return_value=self.ITEMS):
+            with self.assertRaisesRegex(ToolError, "2 controls named"):
+                box.run("computer", {"action": "click_name", "text": "Save"})
+
+    def test_the_argos_window_is_never_listed_or_clicked(self):
+        box = Toolbox(self.work, self.config.home, self.skills, sees=True)
+        with mock.patch("argos.uia.foreground", return_value=77), \
+                mock.patch("argos.control._guard", side_effect=ValueError("The Argos window is in the way")), \
+                mock.patch("argos.control._user32"), mock.patch("argos.uia.controls") as read:
+            with self.assertRaisesRegex(ToolError, "Argos window"):
+                box.run("computer", {"action": "controls"})
+        read.assert_not_called()
 
 
 class StopKey(unittest.TestCase):
