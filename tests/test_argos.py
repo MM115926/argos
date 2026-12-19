@@ -1468,6 +1468,8 @@ class NamedControls(Base):
         self.assertTrue(box.forced("computer", {"action": "click_name", "text": "Eliminar cuenta"}))
         self.assertTrue(box.forced("computer", {"action": "click_name", "text": "Cerrar sesión"}))
         self.assertFalse(box.forced("computer", {"action": "click_name", "text": "Guardar"}))
+        self.assertFalse(box.forced("computer", {"action": "click_name", "text": "Borrar formato (Ctrl+Espacio)"}))
+        self.assertTrue(box.forced("computer", {"action": "click_name", "text": "Borrar cuenta"}))
         self.assertTrue(box.forced("computer", {"action": "key", "text": "control+W"}))
         self.assertFalse(box.forced("computer", {"action": "key", "text": "ctrl+s"}))
         self.assertFalse(box.forced("computer", {"action": "click", "monitor": 1, "x": 1, "y": 1}))
