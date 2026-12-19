@@ -61,6 +61,17 @@ def parse_keys(text):
     return codes
 
 
+_ALIASES = {"control": "ctrl", "del": "delete", "return": "enter"}
+_MODIFIERS = ("ctrl", "shift", "alt", "win")
+
+
+def normal_combo(text):
+    """One spelling per combo, so the risky-key check sees 'control+W' and 'w+ctrl' as 'ctrl+w'."""
+    names = [_ALIASES.get(k.strip().lower(), k.strip().lower()) for k in str(text or "").split("+") if k.strip()]
+    mods = sorted((k for k in names if k in _MODIFIERS), key=_MODIFIERS.index)
+    return "+".join(mods + [k for k in names if k not in _MODIFIERS])
+
+
 def is_own_window(title):
     """Argos never operates itself: it could approve its own permission requests."""
     return title == "Argos" or title.startswith(("Argos - ", "Argos — "))
@@ -197,12 +208,16 @@ class Guard:
 def act(action, monitor, x, y, text="", amount=0):
     """One action at a point of a monitor. Typing and keys click there first to take the focus.
     Esc twice, or moving the mouse by hand, stops it (Stopped). Half a second passes afterwards."""
+    perform(action, real_point(screen.monitors(), int(monitor), int(x), int(y)), text, amount)
+
+
+def perform(action, point, text="", amount=0):
+    """The same, at a point already in real desktop pixels (UI Automation reports those)."""
     if action not in ACTIONS:
         raise ValueError(f"action must be one of: {', '.join(ACTIONS)}")
     codes = parse_keys(text) if action == "key" else []
     if action == "type" and not text:
         raise ValueError("type needs text")
-    point = real_point(screen.monitors(), int(monitor), int(x), int(y))
     user32 = _user32()
     with _real_pixels(user32):
         _guard(user32, user32.GetAncestor(user32.WindowFromPoint(wintypes.POINT(*point)), 2))

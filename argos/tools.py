@@ -10,7 +10,16 @@ import time
 import uuid
 from pathlib import Path
 
-from . import control, documents, sandbox, screen, web_tools
+from . import control, documents, sandbox, screen, uia, web_tools
+
+# Actions that need a yes every time, even in free mode: a control whose name says it deletes,
+# sends, buys or signs out, and key combos that close, delete or quit.
+RISKY_NAME = re.compile(  # Windows may run in Spanish: the names on screen are in that language
+    r"\b(delete|remove|erase|format|uninstall|install|send|post|publish|submit|buy|pay|purchase|order|"
+    r"transfer|empty|reset|sign out|log out|shut down|restart|turn off|allow|grant|accept|agree|"
+    r"eliminar|borrar|quitar|desinstalar|instalar|enviar|publicar|comprar|pagar|pago|transferir|vaciar|"
+    r"restablecer|cerrar sesi[oó]n|apagar|reiniciar|permitir|conceder|aceptar|acuerdo)\b", re.I)
+RISKY_KEYS = {"alt+f4", "ctrl+w", "ctrl+shift+w", "shift+delete", "delete", "ctrl+shift+delete", "ctrl+alt+delete"}
 
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "target", "dist", "build", ".godot"}
 
@@ -60,7 +69,9 @@ SPECS = [
     _spec("web_search", "Search the web.", ["query"], query=_S),
     _spec("web_fetch", "Read a web page or a PDF from a public address.", ["url"], url=_S),
     _spec("computer", "Use the mouse and keyboard. Take a screenshot of the monitor first: x and y are pixels "
-          "of that screenshot. action: screenshot, click, double_click, right_click, move, type, key or scroll. "
+          "of that screenshot. action: screenshot, controls, click_name, click, double_click, right_click, move, "
+          "type, key or scroll. controls lists the named buttons, links and menus of the active window. "
+          "click_name clicks the control with that exact name (text); amount picks which one if several share it. "
           "screenshot needs no x or y; the others need monitor, x and y. type and key click at x,y first. text "
           "is what to type or a shortcut such as ctrl+s. amount scrolls (negative: down).",
           ["action"], action=_S, monitor=_I, x=_I, y=_I, text=_S, amount=_I),
@@ -209,6 +220,16 @@ class Toolbox:
             raise ToolError("The sandbox only allows files inside the working folder")
         return path
 
+    def forced(self, name, args):
+        """Needs the user's yes even in free mode, and "always" does not skip it."""
+        if name != "computer":
+            return False
+        if args.get("action") == "click_name":
+            return bool(RISKY_NAME.search(str(args.get("text") or "")))
+        if args.get("action") == "key":
+            return control.normal_combo(args.get("text")) in RISKY_KEYS
+        return False
+
     def needs_permission(self, name, args):
         """Writing, running and screenshots always; the camera only if it is off; reading only outside
         the working folder."""
@@ -236,6 +257,8 @@ class Toolbox:
             return str(args.get("query") or args.get("url"))
         if name == "computer" and args.get("action") == "screenshot":
             name = "screen"
+        if name == "computer" and args.get("action") == "click_name":
+            return f"click the control named \"{args.get('text', '')}\" in the active window"
         if name == "computer":
             return (f"{args.get('action')} at monitor {args.get('monitor')}, x={args.get('x')}, y={args.get('y')}"
                     f"\n{args.get('text', '')}")
@@ -538,6 +561,8 @@ class Toolbox:
             raise ToolError("The model cannot see and local vision is disabled")
         if args["action"] == "screenshot":  # models ask for it here as often as with the screen tool
             return self._screen(args)
+        if args["action"] in ("controls", "click_name"):
+            return self._named(args)
         missing = [k for k in ("monitor", "x", "y") if k not in args]
         if missing:
             raise ToolError(f"Missing arguments: {', '.join(missing)}")
@@ -554,6 +579,27 @@ class Toolbox:
         if not self.sees:  # no picture for it: the text on the screen and where it is
             return "Done. What the monitor shows now:\n" + self._describe(image), []
         return "Done. The image shows the monitor afterwards.", [screen.encode(image)]
+
+    def _named(self, args):
+        """The named controls of the window in front, and a click on one by its name: no coordinates to guess."""
+        try:
+            hwnd = uia.foreground()
+            control._guard(control._user32(), hwnd)
+            items = uia.controls(hwnd)
+            if args["action"] == "controls":
+                return uia.listing(items), []
+            if not args.get("text"):
+                raise ToolError("click_name needs text: the exact name of the control, as the controls action lists it")
+            target = uia.find(items, str(args["text"]), args.get("amount") or None)
+            control.perform("click", (target["x"], target["y"]))
+        except control.Stopped as stop:
+            if self.cancel:
+                self.cancel.set()
+            raise ToolError(str(stop)) from None
+        except (ValueError, OSError) as error:
+            raise ToolError(str(error)) from None
+        time.sleep(0.5)
+        return f"Clicked {target['type']} \"{target['name']}\". Take a screenshot or list the controls to check.", []
 
     def _look(self, args):
         if not self.vision:
