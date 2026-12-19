@@ -19,6 +19,9 @@ RISKY_NAME = re.compile(
     r"transfer|empty|reset|sign out|log out|shut down|restart|turn off|allow|grant|accept|agree)\b", re.I)
 RISKY_KEYS = {"alt+f4", "ctrl+w", "ctrl+shift+w", "shift+delete", "delete", "ctrl+shift+delete", "ctrl+alt+delete"}
 
+# Editors' "clear formatting" buttons contain a risky word but delete nothing the user keeps.
+FORMAT_BUTTON = re.compile(r"\b(clear|remove) formatting\b", re.I)
+
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "target", "dist", "build", ".godot"}
 
 
@@ -223,7 +226,8 @@ class Toolbox:
         if name != "computer":
             return False
         if args.get("action") == "click_name":
-            return bool(RISKY_NAME.search(str(args.get("text") or "")))
+            text = str(args.get("text") or "")
+            return bool(RISKY_NAME.search(text)) and not FORMAT_BUTTON.search(text)
         if args.get("action") == "key":
             return control.normal_combo(args.get("text")) in RISKY_KEYS
         return False
