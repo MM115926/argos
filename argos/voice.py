@@ -235,6 +235,14 @@ class Voice:
         threading.Thread(target=self.instant.apps.list, daemon=True).start()
         self._touch()
 
+    def resume(self):
+        """As it was left when Argos was closed."""
+        if self.settings["enabled"]:
+            try:
+                self.start()
+            except ValueError as error:
+                log.warning("The voice was on and cannot start: %s", error)
+
     def stop(self):
         with self.lock:
             worker, self.worker = self.worker, None
@@ -363,9 +371,7 @@ class Voice:
         """Voice mode: no name and no button, and talking over Argos interrupts it."""
         if on and not self.worker:
             self.save({"enabled": True})
-        if on:
-            self._need()
-        elif self.conversation:
+        if not on and self.conversation:
             self.hush()
         self.settings["conversation"], self.awake_until = on, 0.0
         self.app.config.save()

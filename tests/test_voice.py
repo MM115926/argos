@@ -78,6 +78,27 @@ class Talking(Base):
             self.voice._event("saying", number, text)
             self.voice._event("said", number)
 
+    def test_it_comes_back_as_it_was_left(self):
+        self.voice.converse(True)
+        self.app.close()
+        again = App(self.config)
+        self.addCleanup(again.close)
+        self.assertEqual(again.voice.turn(), "off")
+        again.voice.resume()
+        self.assertTrue(again.voice.conversation)
+        self.assertIn(("listen", True), again.voice.worker.orders)
+        again.voice.save({"enabled": False})
+        again.voice.resume()
+        self.assertIsNone(again.voice.worker)
+
+    def test_voice_mode_can_be_asked_for_while_the_models_load(self):
+        self.voice.ready = self.voice.microphone = False
+        self.worker.orders.clear()
+        self.voice.converse(True)
+        self.assertNotIn(("listen", True), self.worker.orders)
+        self.voice._event("ready", 0.1)
+        self.assertIn(("listen", True), self.worker.orders)
+
     def test_only_what_is_said_to_it_counts(self):
         with mock.patch.object(self.app, "enqueue") as asked:
             self.hear("We should delete the old project tomorrow.")
