@@ -263,6 +263,10 @@ const Core = (() => {
 
   return {
     pick, sphere, MOODS,
+    named(name) { // the one the model asked for
+      const kind = ["sphere", "knot", "galaxy", "helix", "ring", "orbits", "ribbon"].indexOf(name);
+      return kind < 0 ? null : { kind, at: FAMILIES[kind](Math.random(), Math.random(), Math.random()) };
+    },
     add(canvas, count) {
       const swarm = new Swarm(canvas, count);
       cores.push(swarm);

@@ -271,7 +271,7 @@ class Agent:
         self.always = set()
         self.cancel = threading.Event()
         self.steering = deque()
-        self.reminders = self.overlay = None  # for the remind and point tools
+        self.reminders = self.overlay = self.orb = None  # for the remind, point and orb tools
         self.gap = lambda: None  # called between commands, to take in what is queued
         self.detach, self.announce = threading.Event(), set()
 
@@ -294,7 +294,7 @@ class Agent:
                        sees=bool(self.config.profile().get("vision")),
                        sandboxed=bool(data.get("sandbox")), processes=self.processes)
         box.detach, box.announce = self.detach, self.announce
-        box.reminders, box.overlay = self.reminders, self.overlay
+        box.reminders, box.overlay, box.orb = self.reminders, self.overlay, self.orb
         box.rings = data["voice"]["overlay"]
         return box
 
@@ -344,6 +344,7 @@ class Agent:
                 text = f"{box.run('skill', {'name': name})[0]}\n\n# Request\n{rest or 'Follow the skill.'}"
 
         available = {"look": self.vision, "screen": self.vision or box.sees, "skill": active, "remind": self.reminders,
+                     "orb": self.orb and self.config.data["voice"]["enabled"],
                      "point": self.overlay and (self.vision or box.sees)}
         available["computer"] = box.sees or bool(self.vision)  # without sight, the text on the screen gives the places
         available["task"] = available["memory"] = not self.helper

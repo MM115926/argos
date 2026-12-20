@@ -81,6 +81,16 @@ SPECS = [
           "active window; or monitor, x and y in screenshot pixels, with width and height to frame an area. "
           "text is a short label. Repeat it for more steps; clear=true removes the marks first.", [],
           name=_S, monitor=_I, x=_I, y=_I, width=_I, height=_I, text=_S, clear=_B),
+    _spec("orb", "Choose what the particles of voice mode, your body while you talk, look like for a moment. form is "
+          "sphere, knot, galaxy, helix, ring, orbits, ribbon, one emoji, or up to 8 letters or digits; auto lets them "
+          "move on their own again. These move: dog, cat, horse, elephant, bird, fish, butterfly, person, with action "
+          "walk, run, jump, stand, or for the person also wave or dance. To animate anything else, draw it with parts: "
+          "up to 32 rounded bars {name, from: [x,y,z], to: [x,y,z], size, size_to, wide, on, swing, phase, rest, rate, turn}. "
+          "x goes forwards, y up, z to the side, from -1 to 1; size is the radius; wide flattens it, like a wing; on is the part it "
+          "hangs from, earlier in the list; it swings that many degrees around from, about the axis turn (z by default; x to "
+          "flap, y to wag), phase is 0-1 of the cycle. speed is cycles per second, 1 by default. color is red, orange, gold, yellow, green, cyan, blue, purple, pink, white or #rrggbb. "
+          "seconds: 30 by default. Call it before you answer, when it adds something or the user asks, not every time.",
+          [], form=_S, action=_S, color=_S, seconds=_I, speed=_N, parts={"type": "array", "items": {"type": "object"}}),
     _spec("remind", "Remind the user of something later, even if Argos was closed meanwhile. minutes from now "
           "and text; or action list, or action remove with the id.", [], minutes=_N, text=_S, action=_S, id=_S),
     _spec("task", "Give a self-contained job to a helper agent with an empty memory; it returns only its "
@@ -214,7 +224,7 @@ class Toolbox:
         self.processes = {} if processes is None else processes  # id: [process, log, bytes read]
         self.backups = Backups(self.home / "backups")
         self.phrases = Phrases(self.home)
-        self.reminders = self.overlay = None
+        self.reminders = self.overlay = self.orb = None
         self.rings = True  # show where a click is going
         self.under = ""  # name of what the last click checked by forced() would hit
 
@@ -699,6 +709,15 @@ class Toolbox:
         except (ValueError, OSError) as error:
             raise ToolError(str(error)) from None
         return f"Mark {number} is on the user's screen for a while. Screenshots do not show it."
+
+    def _orb(self, args):
+        if not self.orb:
+            raise ToolError("The voice is off")
+        try:
+            return self.orb(str(args.get("form") or ""), str(args.get("color") or ""), int(args.get("seconds") or 30),
+                            str(args.get("action") or ""), args.get("parts"), args.get("speed") or 1)
+        except ValueError as error:
+            raise ToolError(str(error)) from None
 
     def _remind(self, args):
         if not self.reminders:

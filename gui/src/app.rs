@@ -805,8 +805,27 @@ fn stats_line(stats: &Value) -> String {
     parts.join("  ·  ")
 }
 
+/// Some drivers show the picture while it is being made, above all with the window maximized, and eframe starts each one
+/// by clearing it: the whole window went dark for an instant. So nothing is cleared, every frame is painted over
+/// the one before, and it is handed over only when the graphics card has finished it.
+fn whole_frames(ctx: &egui::Context, frame: &eframe::Frame) {
+    use eframe::glow::{self, HasContext};
+
+    let Some(gl) = frame.gl() else { return };
+    unsafe { gl.draw_buffer(glow::BACK) };
+    let last = egui::LayerId::new(egui::Order::Debug, egui::Id::new("whole frames"));
+    ctx.layer_painter(last).add(egui::PaintCallback {
+        rect: ctx.screen_rect(),
+        callback: std::sync::Arc::new(eframe::egui_glow::CallbackFn::new(|_, painter| unsafe {
+            painter.gl().finish();
+            painter.gl().draw_buffer(glow::NONE); // until the next one begins, after eframe has tried to clear
+        })),
+    });
+}
+
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        whole_frames(ctx, frame);
         while let Ok(job) = self.jobs.try_recv() {
             job(self);
         }

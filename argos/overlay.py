@@ -240,9 +240,12 @@ def companion(swarm, turn, level, text, seconds, scale, fonts):
 def in_argos(user):
     """Whether the user is in the Argos window, which already shows all this. By its program as well as its
     title: a folder may be called Argos too."""
+    return is_argos(user, user.GetForegroundWindow())
+
+
+def is_argos(user, window):
     from . import control
 
-    window = user.GetForegroundWindow()
     if not window:
         return False
     process = wintypes.DWORD()
@@ -256,7 +259,7 @@ def in_argos(user):
     kernel.QueryFullProcessImageNameW(ctypes.c_void_p(handle), 0, path, ctypes.byref(size))
     kernel.CloseHandle(ctypes.c_void_p(handle))
     program = os.path.basename(path.value).lower()
-    return program == "argos-gui.exe" or program in BROWSERS and control.is_own_window(control._title(user, window))
+    return program.startswith("argos-gui") or program in BROWSERS and control.is_own_window(control._title(user, window))
 
 
 def _pill(color, text, scale, font):
@@ -431,7 +434,9 @@ def serve(pipe):
             width, height = int(WIDTH * scale), int(HEIGHT * scale)
             place = (left + right - width) // 2, bottom - height - int(64 * scale)
             if began - looked > 0.1:
-                looked, own = began, in_argos(desktop)
+                middle = wintypes.POINT(place[0] + width // 2, place[1] + height // 2)  # clicks go through the pill
+                under = desktop.GetAncestor(desktop.WindowFromPoint(middle), 2)
+                looked, own = began, in_argos(desktop) or is_argos(desktop, under)
             x, y = control._cursor(desktop)
             if place[0] <= x < place[0] + width and place[1] <= y < place[1] + height:
                 near = began  # the pointer is there: it gets out of the way

@@ -63,6 +63,7 @@ impl App {
             swarm.voice(&turn, level, react);
         }
         self.voice.stage.voice(&turn, level, text(&now["form"]), react);
+        self.voice.stage.look(text(&now["shape"]), text(&now["tint"]));
         let error = text(&now["error"]);
         if !error.is_empty() && error != text(&self.voice.live["error"]) {
             self.say(error.to_owned(), true);
@@ -158,6 +159,9 @@ impl App {
             let path: String = form.bytes().map(|b| format!("%{b:02X}")).collect();
             self.api.call(format!("/api/voice/shape?text={path}"), None, move |app, result| {
                 let Ok(points) = result else { return app.voice.stage.forget(&form) };
+                if points.is_object() {
+                    return app.voice.stage.learn_figure(form, &points);
+                }
                 let numbers: Vec<f32> = list(&points).iter().map(|v| v.as_f64().unwrap_or(0.0) as f32).collect();
                 app.voice.stage.learn(form, numbers.chunks_exact(6).map(|at| [0, 1, 2, 3, 4, 5].map(|n| at[n])).collect());
             });
@@ -174,8 +178,12 @@ impl App {
                     ui.add(egui::Label::new(RichText::new(words).size(size).color(TEXT)).wrap().selectable(false));
                 });
                 let buttons = if on { "Turn off voice mode" } else { "Turn on voice mode" };
-                ui.allocate_ui(egui::vec2(300.0, 34.0), |ui| {
+                let stops = matches!(self.voice_turn(), "speaking" | "thinking");
+                ui.allocate_ui(egui::vec2(if stops { 370.0 } else { 300.0 }, 34.0), |ui| {
                     ui.horizontal(|ui| {
+                        if stops && ui.add(egui::Button::new(RichText::new("Stop").color(ON_ACCENT)).fill(ACCENT)).clicked() {
+                            self.voice_call("/stop", json!({}));
+                        }
                         if ghost(ui, "Back to the chat").clicked() {
                             self.voice.open = false;
                         }

@@ -9,7 +9,7 @@ from unittest import mock
 
 import numpy as np
 
-from argos import echo, ears, instant, overlay, speech, voice
+from argos import echo, ears, figures, instant, overlay, speech, voice
 from argos.phrases import Phrases
 from argos.server import App
 from argos.sound import BLOCK, RATE
@@ -190,6 +190,44 @@ class Talking(Base):
         until(lambda: self.model.requests)
         self.assertIn("look at something else", str(self.model.requests[-1]))
 
+    def test_an_order_silences_it_however_much_it_has_said(self):
+        self.voice.converse(True)
+        for sentence in ("I can open programs, look for files and write them.", "Argos also reads the screen and looks at the time.",
+                         "It tells you what it finds in each folder.", "There is something else I should say about it."):
+            self.voice._say(sentence)
+        for number, text in list(self.voice.speaking.items()):
+            self.voice._event("saying", number, text)
+        for number in list(self.voice.speaking)[:2]:
+            self.voice._event("said", number)
+        for sentence in self.voice.spoken:
+            sentence[0] -= 60  # they ended long ago
+        self.voice._event("partial", "Look for the time at the screen")
+        self.assertFalse(self.voice.speaking)
+        # Its name is in what it is saying: nothing tells the order from the echo until the sentence ends
+        self.voice._say("Argos can do it.")
+        self.voice._event("saying", *next(iter(self.voice.speaking.items())))
+        with mock.patch.object(self.app, "enqueue") as asked:
+            self.hear("Argos, do the sum.")
+            asked.assert_called_once()
+        self.assertFalse(self.voice.speaking)
+
+    def test_what_is_said_over_a_task_reaches_it_at_once_and_its_answer_is_read(self):
+        self.app.busy.acquire()
+        self.voice.save({"wake": False})
+        self.voice.converse(True)
+        self.hear("Do it in blue instead.")
+        number, text, _ = self.app.agent.steering[0]
+        self.assertEqual((text, self.app.queue), ("Do it in blue instead.", []))
+        run = self.app.feed.begin(0)
+        self.voice.muted.add(run)
+        self.app.feed.put({"type": "text", "text": "The old reply goes on. "})
+        self.app.feed.put({"type": "steered", "id": number, "text": text})
+        self.app.feed.put({"type": "text", "text": "Now it is blue.\n"})
+        until(lambda: "Now it is blue." in self.spoken())
+        self.assertNotIn("The old reply goes on.", self.spoken())
+        self.app.agent.steering.clear()
+        self.app.busy.release()
+
     def test_the_rest_of_a_silenced_reply_is_not_read_and_the_next_one_is(self):
         self.model.openai("One. Two.")
         self.hear("Argos, count")
@@ -242,7 +280,7 @@ class Talking(Base):
         self.assertIsNone(self.voice._interrupts("the bus stop near my old house"))
 
     def test_its_own_words_are_taken_off_the_start(self):
-        self.voice.spoken.append([time.monotonic(), {"i", "could", "not", "do", "that"}])
+        self.voice.spoken.append([time.monotonic(), {"i", "could", "not", "do", "that"}, 0])
         with mock.patch.object(self.app, "enqueue") as asked:
             self.hear("I could not do that. Argos, try again with more memory.")
             asked.assert_called_once_with("try again with more memory.", voice=True)
@@ -286,6 +324,61 @@ class Talking(Base):
                 self.voice._event("partial", "Argos, press shift+delete and then go on")
             time.sleep(0.1)
             run.assert_not_called()
+
+    def test_the_model_chooses_what_the_particles_look_like(self):
+        box = self.app.agent.toolbox(32000)
+        box.run("orb", {"form": "Galaxy", "color": "red"})
+        live = self.voice.live()
+        self.assertEqual((live["shape"], live["form"], live["tint"]), ("galaxy", "", "#ff4a4a"))
+        box.run("orb", {"form": "\u2764", "color": "#00FF00", "seconds": 5})
+        live = self.voice.live()
+        self.assertEqual((live["shape"], live["form"], live["tint"]), ("", "\u2764", "#00ff00"))
+        for wrong in ({"form": "far too long for this"}, {"color": "reddish"}):
+            with self.assertRaises(ToolError):
+                box.run("orb", wrong)
+        box.run("orb", {"form": "auto"})
+        self.assertEqual([self.voice.live()[k] for k in ("shape", "form", "tint")], ["", "", ""])
+        self.hear("Argos, change the orb")
+        until(lambda: self.model.requests)
+        self.assertIn("orb", [tool["function"]["name"] for tool in self.model.requests[0][2]["tools"]])
+
+    def test_the_model_animates_figures(self):
+        box = self.app.agent.toolbox(32000)
+        for name in figures.ANIMALS:
+            for action in figures.ACTIONS:
+                box.run("orb", {"form": name, "action": action})
+                figure = self.voice.shape(self.voice.live()["form"])
+                self.assertEqual(len(figure["points"]), figures.POINTS * 7)
+                self.assertTrue(all(0 <= bone < len(figure["bones"]) for bone in figure["points"][::7]))
+                self.assertTrue(all(bone[0] < n for n, bone in enumerate(figure["bones"])))
+        parts = [{"name": "arm", "from": [0, 0, 0], "to": [0, 0.6, 0], "size": 0.1},
+                 {"name": "hand", "from": [0, 0.6, 0], "to": [0.2, 0.8, 0], "on": "arm", "swing": 30, "turn": "z"}]
+        box.run("orb", {"parts": parts, "speed": 2, "color": "green"})
+        live = self.voice.live()
+        figure = self.voice.shape(live["form"])
+        self.assertEqual((len(figure["bones"]), figure["bones"][2][0], figure["speed"], live["tint"]), (3, 1, 2, "#4ade80"))
+        self.assertLessEqual(len(self.voice.figures), 4)
+        for wrong in ({"form": "dog", "action": "fly to the moon"}, {"parts": "no"}, {"parts": [{"from": [0, 0]}]},
+                      {"parts": [{"from": [0, 0, 0], "to": [1, 0, "x"]}]}, {"parts": [{**parts[0], "on": "nothing"}]}, {"parts": parts * 2}):
+            with self.assertRaises(ToolError):
+                box.run("orb", wrong)
+
+    def test_stop_counts_whoever_it_sounds_like_and_so_does_the_button(self):
+        self.voice.settings["only_me"] = True
+        self.voice._say("There are three folders and everything works.")
+        self.hear("Wait, look at something else.", same=0.2)
+        self.assertTrue(self.voice.speaking)
+        self.hear("Stop.", same=0.2)
+        self.assertFalse(self.voice.speaking)
+        self.voice._say("There are three folders and everything works.")
+        self.app.action("/api/voice/stop", {})
+        self.assertFalse(self.voice.speaking)
+        with mock.patch.object(self.app, "stop") as stop, mock.patch.object(self.app, "busy") as busy:
+            busy.locked.return_value = True
+            self.hear("Stop.", same=0.2)
+            stop.assert_called_once()
+            self.app.action("/api/voice/stop", {})
+            self.assertEqual(stop.call_count, 2)
 
     def test_another_voice_is_ignored_when_it_knows_the_users(self):
         (self.config.home / "voice-print.json").write_text("[1.0]", encoding="utf-8")

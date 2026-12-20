@@ -117,6 +117,7 @@ class App:
         self.agent.chat_id = self.chat_id
         self.agent.gap = self.take_queued
         self.agent.reminders, self.agent.overlay = self.reminders, self.overlay
+        self.agent.orb = lambda *look: self.voice.show(*look)
 
     def loaded(self):
         """What Argos can take out of memory."""
@@ -387,6 +388,8 @@ class App:
             voice.listen()
         elif path == "/api/voice/hush":
             voice.hush()
+        elif path == "/api/voice/stop":
+            voice.interrupt()
         elif path == "/api/voice/conversation":
             voice.converse(body.get("on") is True)
         elif path == "/api/voice/dictate":
@@ -489,7 +492,8 @@ class App:
                     self.save_chat()
                 finally:
                     # Sent "now" but the task ended before reading it: it waits its turn again
-                    late = [{"id": n, "text": t} for n, t, _ in agent.steering if n.startswith("phone-")]
+                    late = [{"id": n, "text": t, "voice": n.startswith(voice_module.SPOKEN)} for n, t, _ in agent.steering
+                            if n.startswith("phone-")]
                     agent.steering.clear()
                     self.waiting.clear()  # the window still has them and sends them next
                     self.queue[:0] = late
@@ -510,9 +514,14 @@ class App:
             self.agent.steering.append((message["id"], message["text"], []))
 
     def enqueue(self, text, voice=False):
-        """A message from the phone or the microphone: now if nothing is running, else after it."""
-        self.queue.append({"id": f"phone-{uuid.uuid4().hex}", "text": text, "voice": voice})
-        self.next_queued()
+        """A message from the phone or the microphone: now if nothing is running, else after it. What is said
+        aloud does not wait: the running task reads it at once."""
+        number = (voice_module.SPOKEN if voice else "phone-") + uuid.uuid4().hex
+        self.queue.append({"id": number, "text": text, "voice": voice})
+        if voice and self.busy.locked():
+            self.queued(number, True)
+        else:
+            self.next_queued()
 
     def next_queued(self):
         if not self.queue or self.busy.locked():
@@ -689,7 +698,7 @@ def make_handler(app):
             if url.path == "/api/voice":
                 return self.reply(200, app.voice.status())
             if url.path == "/api/voice/shape":
-                return self.reply(200, shapes.points(parse_qs(url.query).get("text", [""])[0][:8]))
+                return self.reply(200, app.voice.shape(parse_qs(url.query).get("text", [""])[0]))
             if url.path == "/api/system":
                 return self.reply(200, app.system.read())
             if url.path == "/api/activity":

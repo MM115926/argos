@@ -18,6 +18,55 @@ fn noise(n: f32) -> f32 {
     ((n * 12.9898).sin() * 43758.547).rem_euclid(1.0)
 }
 
+/// A skeleton whose bones swing, with the particles fixed to them. The shape comes from the server.
+struct Figure {
+    name: String,
+    /// The bone of each point
+    owner: Vec<usize>,
+    /// The bone it hangs from, where, axis, rest, swing, phase and rate
+    bones: Vec<[f32; 9]>,
+    speed: f32,
+    bob: f32,
+    hop: f32,
+    float: f32,
+    tip: f32,
+    /// How each bone is turned now
+    turned: Vec<[[f32; 4]; 3]>,
+    up: f32,
+}
+
+impl Figure {
+    fn pose(&mut self, beat: f32) {
+        self.turned.clear();
+        for &[parent, px, py, pz, axis, rest, swing, phase, rate] in &self.bones {
+            let (s, c) = (rest + swing * ((beat * rate + phase) * TAU).sin()).sin_cos();
+            let r = match axis as i32 {
+                0 => [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]],
+                1 => [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]],
+                _ => [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]],
+            };
+            let own = [0, 1, 2].map(|i| [r[i][0], r[i][1], r[i][2], [px, py, pz][i] - r[i][0] * px - r[i][1] * py - r[i][2] * pz]);
+            let whole = match self.turned.get(parent.max(0.0) as usize) {
+                Some(up) if parent >= 0.0 => [0, 1, 2].map(|i| [0, 1, 2, 3].map(|j| {
+                    up[i][0] * own[0][j] + up[i][1] * own[1][j] + up[i][2] * own[2][j] + if j == 3 { up[i][3] } else { 0.0 }
+                })),
+                _ => own,
+            };
+            self.turned.push(whole);
+        }
+        self.up = -self.bob * (beat * 2.0 * TAU).sin() - self.hop * (beat * TAU).sin().abs() - self.float * (beat * 0.35 * TAU).sin();
+    }
+
+    fn place(&self, i: usize, at: &Spot) -> Spot {
+        let Some(m) = self.owner.get(i).and_then(|bone| self.turned.get(*bone)) else { return *at };
+        let turn = |v: &[f32], w: f32| [0, 1, 2].map(|n| m[n][0] * v[0] + m[n][1] * v[1] + m[n][2] * v[2] + m[n][3] * w);
+        let (sin, cos) = self.tip.sin_cos();
+        let lean = |[x, y, z]: [f32; 3]| [x, y * cos - z * sin, y * sin + z * cos];
+        let ([x, y, z], [nx, ny, nz]) = (lean(turn(&at[..3], 1.0)), lean(turn(&at[3..], 0.0)));
+        [x, y + self.up, z, nx, ny, nz]
+    }
+}
+
 /// A place and where its surface faces.
 type Spot = [f32; 6];
 
@@ -32,6 +81,8 @@ pub struct Stage {
     react: f32,
     before: [usize; 2],
     left: f32,
+    /// The shape the model asked for
+    asked: String,
     mood: &'static [usize],
     random: Random,
     angle: f32,
@@ -42,6 +93,10 @@ pub struct Stage {
     said: String,
     act: Vec<(&'static str, f32)>,
     now: String,
+    figure: Option<Figure>,
+    /// The moment of its cycle, and how settled the particles are in it
+    beat: f32,
+    steady: f32,
     held: f32,
     /// 0 for the orb, 1 for a form
     flat: f32,
@@ -63,7 +118,8 @@ impl Stage {
             [seed, other, 0.05 + noise(n + 0.9) * 0.12, noise(n + 0.5), 0.75 + seed * 0.4 + other.powi(12) * 1.3]
         }).collect();
         Stage { places: vec![[0.0; 6]; POINTS], traits, core: sphere.clone(), next: sphere, mix: 1.0, react: 0.4, before: [0, 0],
-                left: 5.0, mood: &[], random: Random::new(7), angle: 0.0, tinted: 0.0, forms: HashMap::new(), said: String::new(), act: vec![], now: String::new(),
+                left: 5.0, asked: String::new(), mood: &[], random: Random::new(7), angle: 0.0, tinted: 0.0, forms: HashMap::new(),
+            said: String::new(), act: vec![], now: String::new(), figure: None, beat: 0.0, steady: 0.0,
                 held: 0.0, flat: 0.0, color: IDLE, wanted: IDLE, loud: 0.0, sound: 0.0, energy: 0.0, clock: 0.0,
                 last: 0.0, glow: None }
     }
@@ -92,6 +148,36 @@ impl Stage {
         self.loud = if self.wanted == IDLE { 0.0 } else { (level * react * 2.0).min(1.3) };
     }
 
+    /// What the model chose: a shape and a colour, or nothing.
+    pub fn look(&mut self, shape: &str, tint: &str) {
+        let part = |n: usize| tint.get(n..n + 2).and_then(|hex| u8::from_str_radix(hex, 16).ok()).map(f32::from);
+        if let (Some(red), Some(green), Some(blue)) = (part(1), part(3), part(5)) {
+            self.wanted = [red, green, blue];
+        }
+        if shape != self.asked {
+            self.asked = shape.to_owned();
+            if let Some(form) = Form::named(shape, &mut self.random) {
+                self.turn_into(form);
+            }
+        }
+    }
+
+    fn turn_into(&mut self, form: Form) {
+        self.core = (0..POINTS).map(|i| self.between(i)).collect();
+        self.next = (0..POINTS).map(|i| form.at(i, POINTS)).collect();
+        self.before = [self.before[1], form.kind];
+        self.left = 8.0 + self.random.next() * 6.0;
+        self.mix = 0.0;
+    }
+
+    /// It changes little by little: each particle leaves a moment after the one before.
+    fn between(&self, i: usize) -> Spot {
+        let gone = ((self.mix - i as f32 / POINTS as f32 * 0.45) / 0.55).clamp(0.0, 1.0);
+        let k = gone * gone * (3.0 - 2.0 * gone);
+        let (from, to) = (self.core[i], self.next[i]);
+        [0, 1, 2, 3, 4, 5].map(|c| from[c] + (to[c] - from[c]) * k)
+    }
+
     /// A face that winks.
     pub fn greet(&mut self) {
         self.act = vec![("\u{1F642}", 1.1), ("\u{1F609}", 0.9), ("\u{1F642}", 0.6)];
@@ -106,6 +192,25 @@ impl Stage {
 
     pub fn learn(&mut self, form: String, points: Vec<Spot>) {
         self.forms.insert(form, Some(points));
+    }
+
+    /// A figure that moves; the one before is forgotten.
+    pub fn learn_figure(&mut self, name: String, data: &serde_json::Value) {
+        let numbers = |value: &serde_json::Value| -> Vec<f32> {
+            value.as_array().map(|list| list.iter().map(|v| v.as_f64().unwrap_or(0.0) as f32).collect()).unwrap_or_default()
+        };
+        let points = numbers(&data["points"]);
+        let number = |key: &str| data[key].as_f64().unwrap_or(0.0) as f32;
+        if let Some(old) = &self.figure {
+            self.forms.remove(&old.name);
+        }
+        self.figure = Some(Figure {
+            owner: points.chunks_exact(7).map(|p| p[0] as usize).collect(),
+            bones: data["bones"].as_array().into_iter().flatten().filter_map(|bone| numbers(bone).try_into().ok()).collect(),
+            speed: number("speed"), bob: number("bob"), hop: number("hop"), float: number("float"), tip: number("tip"),
+            turned: vec![], up: 0.0, name: name.clone(),
+        });
+        self.learn(name, points.chunks_exact(7).map(|p| [1, 2, 3, 4, 5, 6].map(|n| p[n])).collect());
     }
 
     /// It did not arrive: to be asked for again when it is needed.
@@ -139,16 +244,18 @@ impl Stage {
         let [seed, other, ..] = self.traits[i];
         let t = self.clock;
         if let Some(Some(points)) = self.forms.get(&self.now).filter(|_| !self.now.is_empty()) {
-            let at = points[i * points.len() / POINTS];
+            let k = i * points.len() / POINTS;
+            let at = points[k];
+            if let Some(figure) = self.figure.as_ref().filter(|f| f.name == self.now) {
+                let [x, y, z, nx, ny, nz] = figure.place(k, &at);
+                let shake = |k: f32| (t * (0.8 + seed) + n * k).sin() * 0.004;
+                return [x * 0.78 + shake(1.0), y * 0.78 + shake(1.7), z * 0.78, nx, ny, nz];
+            }
             let wave = (at[0] * 6.0 - t * 5.0).sin() * self.sound * 0.02;
             let shake = |k: f32| (t * (0.8 + seed) + n * k).sin() * 0.006;
             return [at[0] * 0.74 + shake(1.0), at[1] * 0.74 + wave + shake(1.7), at[2] * 0.95 + shake(2.3), at[3], at[4], at[5]];
         }
-        // It changes little by little: each particle leaves a moment after the one before
-        let gone = ((self.mix - n / POINTS as f32 * 0.45) / 0.55).clamp(0.0, 1.0);
-        let k = gone * gone * (3.0 - 2.0 * gone);
-        let (from, to) = (self.core[i], self.next[i]);
-        let [x, y, z, nx, ny, nz] = [0, 1, 2, 3, 4, 5].map(|c| from[c] + (to[c] - from[c]) * k);
+        let [x, y, z, nx, ny, nz] = self.between(i);
         let (sin, cos) = self.angle.sin_cos();
         let (dip, level) = (0.58 + (t * 0.4).sin() * 0.24).sin_cos();
         let turn = |x: f32, y: f32, z: f32| {
@@ -171,28 +278,31 @@ impl Stage {
         self.angle += dt * (0.3 + self.energy * 0.6 + self.sound * 0.5);
         self.tinted += (if self.wanted == IDLE { 0.0 } else { 0.8 } - self.tinted) * follow(0.08);
         self.left -= dt * (1.0 + self.energy * 0.6);
-        self.mix = (self.mix + dt / 6.5).min(1.0);
-        if self.left <= 0.0 && self.mix >= 1.0 {
+        self.mix = (self.mix + dt / if self.asked.is_empty() { 6.5 } else { 3.5 }).min(1.0);
+        if self.left <= 0.0 && self.mix >= 1.0 && self.asked.is_empty() {
             let form = Form::pick(&mut self.random, self.before, self.mood);
-            self.before = [self.before[1], form.kind];
-            self.left = 8.0 + self.random.next() * 6.0;
-            self.mix = 0.0;
-            self.core = std::mem::take(&mut self.next);
-            self.next = (0..POINTS).map(|i| form.at(i, POINTS)).collect();
+            self.turn_into(form);
         }
         self.energy += (if busy { 1.0 } else { 0.0 } - self.energy) * follow(0.04);
         for (now, to) in self.color.iter_mut().zip(self.wanted) {
             *now += (to - *now) * follow(0.07);
         }
-        self.change_form(dt);
+        match self.figure.as_mut().filter(|f| f.name == self.now) {
+            Some(figure) => {
+                self.beat += dt * figure.speed;
+                self.steady = (self.steady + dt / 1.5).min(1.0);
+                figure.pose(self.beat);
+            }
+            None => (self.beat, self.steady) = (0.0, 0.0),
+        }
         self.flat += (if self.now.is_empty() { 0.0 } else { 1.0 } - self.flat) * follow(0.10);
         for i in 0..POINTS {
             let home = self.home(i);
             let at = &mut self.places[i];
             let way = [0, 1, 2, 3, 4, 5].map(|c| home[c] - at[c]);
-            let pull = follow(self.traits[i][2]);
+            let pull = follow(self.traits[i][2] + (0.55 - self.traits[i][2]) * self.steady);
             // They arrive in a curve, not in a straight line
-            let swirl = pull * 0.5;
+            let swirl = pull * 0.5 * (1.0 - self.steady);
             *at = [at[0] + way[0] * pull - way[1] * swirl, at[1] + way[1] * pull + way[0] * swirl, at[2] + way[2] * pull,
                    at[3] + way[3] * pull, at[4] + way[4] * pull, at[5] + way[5] * pull];
         }
@@ -222,6 +332,8 @@ impl Stage {
         } else {
             let (step, pace) = if mode == "calm" { (0.066, 0.4) } else { (0.025, 1.0) };
             if now - self.last >= step - 0.004 {
+                // However slowly it is drawn, a form lasts what it should
+                self.change_form(((now - self.last) as f32).min(1.0));
                 let dt = ((now - self.last) as f32).min(0.08) * pace;
                 self.last = now;
                 self.step(dt, busy);

@@ -6,6 +6,7 @@ use eframe::egui::{self, pos2, vec2, Color32, Pos2, Rect, Sense, Shape, Stroke, 
 const TAU: f32 = std::f32::consts::TAU;
 const COLORS: [[u8; 3]; 4] = [[255, 184, 76], [255, 92, 138], [164, 108, 255], [72, 214, 255]];
 const KINDS: usize = 7;
+const NAMES: [&str; KINDS] = ["sphere", "knot", "galaxy", "helix", "ring", "orbits", "ribbon"];
 /// What suits each moment: round and calm to listen, busy to think.
 pub const CALM: &[usize] = &[0, 4, 5];
 pub const BUSY: &[usize] = &[1, 2, 3, 6];
@@ -29,6 +30,12 @@ impl Form {
                 return Form { kind, a: random.next(), b: random.next(), c: random.next() };
             }
         }
+    }
+
+    /// The one with this name.
+    pub fn named(name: &str, random: &mut Random) -> Option<Form> {
+        let kind = NAMES.iter().position(|n| *n == name)?;
+        Some(Form { kind, a: random.next(), b: random.next(), c: random.next() })
     }
 
     pub fn sphere() -> Form {

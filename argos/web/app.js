@@ -1416,7 +1416,7 @@ function voiceLive(now) {
   voiceNow = now;
   const reactivity = (state?.app.reactivity ?? 40) / 100;
   Core.voice(now.turn, now.level, reactivity);
-  Stage.voice(now.turn, now.level, now.form, reactivity);
+  Stage.voice(now.turn, now.level, now.form, reactivity, now.shape, now.tint);
   $("#mic").classList.toggle("on", now.turn === "listening");
   $("#mic").classList.toggle("off", now.turn === "off" || now.turn === "loading");
   const words = now.turn === "speaking" || now.turn === "asking" ? now.said : now.turn === "listening" ? now.partial : now.last;
@@ -1436,6 +1436,7 @@ function voiceLive(now) {
   $("#figure-text").textContent = now.conversation && title ? words || "" : "";
   $("#figure-text").classList.toggle("long", (words || "").length > 150);
   $("#voice-hush").hidden = now.turn !== "speaking";
+  $("#voice-stop").hidden = !["speaking", "thinking"].includes(now.turn);
   $("#voice-dictate").textContent = now.dictating ? "Stop" : "Start";
   $("#voice-enrolling").textContent = now.enrolling ? `Listening: ${now.enrolling[0]} of ${now.enrolling[1]}`
     : "Say four normal sentences, one after another";
@@ -1449,6 +1450,7 @@ for (const field of document.querySelectorAll("[data-voice]")) {
 $("#voice-on").onchange = (e) => voiceCall("", { enabled: e.target.checked });
 $("#voice-test").onclick = () => voiceCall("/test");
 $("#voice-hush").onclick = () => voiceCall("/hush");
+$("#voice-stop").onclick = () => voiceCall("/stop");
 $("#voice-enroll").onclick = () => voiceCall("/enroll", { on: !voiceNow.enrolling });
 $("#voice-forget").onclick = () => voiceCall("/forget");
 $("#voice-dictate").onclick = () => voiceCall("/dictate", { on: !voiceNow.dictating });

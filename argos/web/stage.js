@@ -30,17 +30,46 @@ const Stage = (() => {
   const canvas = document.querySelector("#stage"), g = canvas.getContext("2d");
   let wanted = IDLE, color = [...IDLE], loud = 0, sound = 0, clock = 0, last = 0, mode = "full";
   const forms = new Map(); // clouds of points by the emoji or the letters they draw
+  let figure = null, beat = 0, steady = 0; // one that moves, the moment of its cycle and how settled the particles are in it
   let said = "", act = [], now = "", held = 0, flat = 0; // flat: 0 for the orb, 1 for a form
   // The shape of the core now, the families of the last two and the seconds it has left
-  let core = spots.map((_, i) => Core.sphere(i, POINTS)), next = core, mix = 1, react = 0.4, before = [0, 0], left = 5, turn = "", angle = 0, tinted = 0;
+  let core = spots.map((_, i) => Core.sphere(i, POINTS)), next = core, mix = 1, asked = "", react = 0.4, before = [0, 0], left = 5, turn = "", angle = 0, tinted = 0;
   let own = sprite(color), drawn = color;
 
   function known(form) {
     if (!forms.has(form)) {
       forms.set(form, null);
-      api(`/api/voice/shape?text=${encodeURIComponent(form)}`).then((points) => forms.set(form, points), () => setTimeout(() => forms.delete(form), 1000));
+      api(`/api/voice/shape?text=${encodeURIComponent(form)}`).then((data) => {
+        if (Array.isArray(data)) return forms.set(form, data);
+        // A figure that moves, the one before is forgotten: the particles are fixed to bones that swing
+        if (figure) forms.delete(figure.name);
+        const rest = [], owner = [];
+        for (let n = 0; n < data.points.length; n += 7) {
+          owner.push(data.points[n]);
+          for (let c = 1; c < 7; c++) rest.push(data.points[n + c]);
+        }
+        figure = { ...data, name: form, owner, turned: [], up: 0 };
+        forms.set(form, rest);
+      }, () => setTimeout(() => forms.delete(form), 1000));
     }
     return forms.get(form);
+  }
+  function pose(beat) {
+    figure.turned = [];
+    for (const [parent, px, py, pz, axis, rest, swing, phase, rate] of figure.bones) {
+      const turn = rest + swing * Math.sin((beat * rate + phase) * TAU), s = Math.sin(turn), c = Math.cos(turn);
+      const r = axis === 0 ? [1, 0, 0, 0, c, -s, 0, s, c] : axis === 1 ? [c, 0, s, 0, 1, 0, -s, 0, c] : [c, -s, 0, s, c, 0, 0, 0, 1];
+      const at = [px, py, pz], own = [0, 1, 2].map((i) => [r[i * 3], r[i * 3 + 1], r[i * 3 + 2], at[i] - r[i * 3] * px - r[i * 3 + 1] * py - r[i * 3 + 2] * pz]);
+      const up = figure.turned[parent];
+      figure.turned.push(up ? up.map((row) => [0, 1, 2, 3].map((j) => row[0] * own[0][j] + row[1] * own[1][j] + row[2] * own[2][j] + (j === 3 ? row[3] : 0))) : own);
+    }
+    figure.up = -figure.bob * Math.sin(beat * 2 * TAU) - figure.hop * Math.abs(Math.sin(beat * TAU)) - figure.float * Math.sin(beat * 0.35 * TAU);
+  }
+  function place(n, p, at) {
+    const m = figure.turned[figure.owner[n]], sin = Math.sin(figure.tip), cos = Math.cos(figure.tip);
+    const [x, y, z] = m.map((r) => r[0] * p[at] + r[1] * p[at + 1] + r[2] * p[at + 2] + r[3]);
+    const [nx, ny, nz] = m.map((r) => r[0] * p[at + 3] + r[1] * p[at + 4] + r[2] * p[at + 5]);
+    return [x, y * cos - z * sin + figure.up, y * sin + z * cos, nx, ny * cos - nz * sin, ny * sin + nz * cos];
   }
   function changeForm(dt) {
     act.forEach(([form]) => known(form));
@@ -58,13 +87,14 @@ const Stage = (() => {
     const { seed, other } = spot, t = clock, points = now && forms.get(now);
     if (points) {
       const at = Math.floor((n * points.length) / 6 / POINTS) * 6, shake = (k) => Math.sin(t * (0.8 + seed) + n * k) * 0.006;
+      if (figure?.name === now && figure.turned.length) {
+        const [x, y, z, nx, ny, nz] = place(at / 6, points, at);
+        return [x * 0.78 + shake(0.7) * 0.7, y * 0.78 + shake(1.7) * 0.7, z * 0.78, nx, ny, nz];
+      }
       return [points[at] * 0.74 + shake(1), points[at + 1] * 0.74 + Math.sin(points[at] * 6 - t * 5) * sound * 0.02 + shake(1.7), points[at + 2] * 0.95 + shake(2.3),
         points[at + 3], points[at + 4], points[at + 5]];
     }
-    const from = core[n], to = next[n];
-    // It changes little by little: each particle leaves a moment after the one before
-    const gone = Math.min(1, Math.max(0, (mix - (n / POINTS) * 0.45) / 0.55)), k = gone * gone * (3 - 2 * gone);
-    const [x, y, z, nx, ny, nz] = k === 0 ? from : k === 1 ? to : from.map((v, c) => v + (to[c] - v) * k), sin = Math.sin(angle), cos = Math.cos(angle);
+    const [x, y, z, nx, ny, nz] = between(n), sin = Math.sin(angle), cos = Math.cos(angle);
     const lean = 0.58 + Math.sin(t * 0.4) * 0.24, dip = Math.sin(lean), level = Math.cos(lean);
     const back = x * sin + z * cos, behind = nx * sin + nz * cos, ox = x * cos - z * sin, oy = y * level - back * dip;
     // Each word runs through it as a wave, from the centre out
@@ -74,30 +104,43 @@ const Stage = (() => {
       nx * cos - nz * sin, ny * level - behind * dip, ny * dip + behind * level];
   }
 
+  // It changes little by little: each particle leaves a moment after the one before
+  function between(n) {
+    const from = core[n], to = next[n];
+    const gone = Math.min(1, Math.max(0, (mix - (n / POINTS) * 0.45) / 0.55)), k = gone * gone * (3 - 2 * gone);
+    return k === 0 ? from : k === 1 ? to : from.map((v, c) => v + (to[c] - v) * k);
+  }
+  function turnInto(form) {
+    core = spots.map((_, n) => between(n));
+    next = spots.map((_, n) => form.at(n, POINTS));
+    before = [before[1], form.kind];
+    left = 8 + Math.random() * 6;
+    mix = 0;
+  }
+
   function step(dt) {
     clock += dt;
     const follow = (speed) => 1 - (1 - speed) ** (dt / 0.025);
     sound += (loud - sound) * follow(loud > sound ? 0.06 + 0.34 * react : 0.04 + 0.1 * react);
     angle += dt * (0.3 + sound * 0.5);
     tinted += ((wanted === IDLE ? 0 : 0.8) - tinted) * follow(0.08); // how many particles wear the colour of the voice
-    mix = Math.min(1, mix + dt / 6.5);
+    mix = Math.min(1, mix + dt / (asked ? 3.5 : 6.5));
     left -= dt;
-    if (left <= 0 && mix === 1) {
-      const form = Core.pick(before, turn);
-      before = [before[1], form.kind];
-      left = 8 + Math.random() * 6;
-      [core, mix] = [next, 0];
-      next = spots.map((_, i) => form.at(i, POINTS));
-    }
+    if (left <= 0 && mix === 1 && !asked) turnInto(Core.pick(before, turn));
     color = color.map((v, n) => v + (wanted[n] - v) * follow(0.07));
     changeForm(dt);
+    if (figure?.name === now) {
+      beat += dt * figure.speed;
+      steady = Math.min(1, steady + dt / 1.5);
+      pose(beat);
+    } else beat = steady = 0;
     flat += ((now ? 1 : 0) - flat) * follow(0.1);
     spots.forEach((spot, n) => {
-      const to = home(spot, n), at = spot.at, pull = follow(spot.pull), dx = to[0] - at[0], dy = to[1] - at[1];
+      const to = home(spot, n), at = spot.at, pull = follow(spot.pull + (0.55 - spot.pull) * steady), swirl = pull * 0.5 * (1 - steady), dx = to[0] - at[0], dy = to[1] - at[1];
       for (let c = 0; c < 6; c++) at[c] += (to[c] - at[c]) * pull;
       // They arrive in a curve, not in a straight line
-      at[0] -= dy * pull * 0.5;
-      at[1] += dx * pull * 0.5;
+      at[0] -= dy * swirl;
+      at[1] += dx * swirl;
     });
   }
 
@@ -209,15 +252,20 @@ const Stage = (() => {
       act = [["\u{1F642}", 1.1], ["\u{1F609}", 0.9], ["\u{1F642}", 0.6]];
       still();
     },
-    voice(whose, level, form, reactivity) {
+    voice(whose, level, form, reactivity, shape = "", tint = "") {
       react = reactivity;
       said = form || "";
       if (whose !== turn && Core.MOODS[whose] && !Core.MOODS[whose].includes(before[1])) left = Math.min(left, 0.6);
       turn = whose;
       const colour = wanted;
-      wanted = TURNS[turn] || IDLE;
+      wanted = tint ? [1, 3, 5].map((n) => parseInt(tint.slice(n, n + 2), 16)) : TURNS[turn] || IDLE;
       loud = turn in TURNS ? Math.min(level * react * 2, 1.3) : 0;
-      if (wanted !== colour) still();
+      if (shape !== asked) { // what the model chose
+        asked = shape;
+        const form = Core.named(shape);
+        if (form) turnInto(form);
+      }
+      if (String(wanted) !== String(colour)) still();
     },
     mode(value) { mode = value; still(); },
   };
