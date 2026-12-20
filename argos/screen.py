@@ -47,6 +47,12 @@ def grab(number, found):
     return ImageGrab.grab(bbox=found[number - 1] if number else None, all_screens=True).convert("RGB")
 
 
+def holding(x, y):
+    """Number of the monitor that shows a point of the desktop."""
+    return next((n for n, (left, top, right, bottom) in enumerate(monitors(), 1)
+                 if left <= x < right and top <= y < bottom), 1)
+
+
 def encode(image):
     small = image.copy()
     small.thumbnail((MAX_SIDE, MAX_SIDE))

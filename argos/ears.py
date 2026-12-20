@@ -27,6 +27,8 @@ SHORT, NORMAL, LONG = 0.3, 0.7, 1.2  # silence that ends a command, a finished s
 LONGEST = 30  # seconds of one sentence
 QUIET = 0.05  # a voice weaker than this is amplified for the recognizer
 REMAINS = 0.35  # weaker than this part of the echo, it is echo
+HURRY = 1.35  # how much faster it goes when what it tells has already happened
+FASTEST = 2.0  # with the speed the user chose
 VOICE_SAMPLES = 4  # sentences that make a voice print
 
 
@@ -167,6 +169,7 @@ class Ears:
         self.profile, self.samples = None, None  # the user's voice print, and the one being made
         self.meter, self.metered = 0.0, 0.0
         self.said, self.turn = queue.Queue(), 0
+        self.sounds, self.late, self.dropped = {}, set(), set()  # by the number of the sentence
         self.echo = Echo()
         self.speaker = Speaker(lambda level: self.send("level", "argos", level), lambda e: self.send("error", e),
                                self.echo)
@@ -311,8 +314,33 @@ class Ears:
     def say(self, number, text):
         self.said.put((self.turn, number, text))
 
+    def skip(self, numbers):
+        """Sentences that have not started and no longer matter."""
+        self.dropped.update(numbers)
+        for number in numbers:
+            if number in self.sounds:
+                self.sounds[number].skip = True
+
+    def hurry(self, number):
+        """What it is telling has already happened: the rest of the sentence goes faster."""
+        self.late.add(number)
+        if number in self.sounds:
+            self.sounds[number].pace = self._hurried()
+
+    def _hurried(self):
+        return max(min(HURRY, FASTEST / float(self.settings.get("speed", 1.0))), 1.0)
+
+    def _ended(self, number):
+        self.sounds.pop(number, None)
+        self.late.discard(number)
+        if number in self.dropped:
+            self.dropped.discard(number)
+        else:
+            self.send("said", number)
+
     def hush(self):
         self.turn += 1
+        self.sounds, self.late, self.dropped = {}, set(), set()
         self.speaker.stop()
 
     def _speak(self):
@@ -320,20 +348,30 @@ class Ears:
             turn, number, text = self.said.get()
             if turn != self.turn:
                 continue
+            if number in self.dropped:
+                self.dropped.discard(number)
+                continue
             try:
                 import sherpa_onnx as sherpa
 
                 how = sherpa.GenerationConfig()
                 how.sid, how.num_steps = int(self.settings.get("voice", 0)), 5
-                how.speed = float(self.settings.get("speed", 1.0))
+                hurried = self._hurried() if number in self.late else 1.0
+                how.speed = float(self.settings.get("speed", 1.0)) * hurried
                 how.extra = {"lang": self.settings.get("language") or "en"}
-                sound = self._tts().generate(text, how, lambda samples, progress: int(turn == self.turn))
-                if turn != self.turn:
+                sound = self._tts().generate(text, how, lambda samples, progress: int(turn == self.turn and number not in self.dropped))
+                if turn != self.turn or number in self.dropped:
+                    self.dropped.discard(number)
                     continue
                 samples = np.asarray(sound.samples, np.float32) * float(self.settings.get("volume", 1.0))
                 self.send("saying", number, text)
-                self.speaker.play(samples, sound.sample_rate, copy=resample(samples, sound.sample_rate))
-                self.speaker.mark(lambda n=number: self.send("said", n))
+                playing = self.speaker.play(samples, sound.sample_rate, resample(samples, sound.sample_rate),
+                                            lambda n=number: self.send("sounding", n))
+                self.sounds[number] = playing
+                if number in self.late and hurried == 1.0:  # it became late while it was being made
+                    playing.pace = self._hurried()
+                playing.skip = number in self.dropped
+                self.speaker.mark(lambda n=number: self._ended(n))
             except Exception as error:
                 log.exception("Speech failed")
                 self.send("error", f"Speech failed: {error}")

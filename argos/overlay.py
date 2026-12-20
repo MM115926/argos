@@ -16,6 +16,8 @@ COLORS = {"listening": (72, 214, 255), "thinking": (164, 108, 255), "speaking": 
 WIDTH, HEIGHT = 460, 84  # of the companion, at 100 % scaling
 FRAME = 1 / 30
 MARKS, MARK_SECONDS = 12, 45
+LINGERS = 10  # seconds the drawings stay after the explanation
+TRAVEL = 0.18  # seconds the pointer takes to the beginning of each drawing
 LINGER = 1.2  # the companion waits before it goes: between one turn and the next it must not blink
 TARGET_SECONDS = 0.9
 HAND = (0.25, 0.8, 1800)  # seconds the pointer takes at least and at most, and its speed in pixels a second
@@ -331,9 +333,10 @@ class Hand:
 
     def __init__(self, place, now):
         self.start = self.goal = place
-        self.began, self.seconds = now, 0.0
+        self.began, self.seconds, self.stays = now, 0.0, HAND_STAYS
 
-    def go(self, x, y, now):
+    def go(self, x, y, now, stays=None):
+        self.stays = HAND_STAYS if stays is None else stays
         self.start, self.goal, self.began = self.at(now), (x, y), now
         far = math.hypot(x - self.start[0], y - self.start[1])
         self.seconds = min(HAND[0] + far / HAND[2], HAND[1]) if far > 2 else 0.0
@@ -351,27 +354,40 @@ class Hand:
         return now - self.began >= self.seconds
 
     def light(self, now):
-        return min(max((self.began + self.seconds + HAND_STAYS - now) / 0.4, 0), 1)
+        return min(max((self.began + self.seconds + self.stays - now) / 0.4, 0), 1)
 
 
-def mark(width, height, text, number, scale, fonts, above):
-    """A frame around something, or a dot when it has no size, with a numbered label."""
-    from PIL import Image, ImageDraw
+class Mark:
+    """A drawing on the screen. It goes by itself when what it was drawn over moves or is covered."""
 
-    font, pad = fonts["text"], int(8 * scale)
-    label = f"{number}  {text}" if number else text
-    wide, tall = int(font.getlength(label)) + 3 * pad, int(30 * scale)
-    frame_w, frame_h = max(width, int(26 * scale)) + 2 * pad, max(height, int(26 * scale)) + 2 * pad
-    image = Image.new("RGBA", (max(wide, frame_w), frame_h + (tall + pad if label else 0)), (0, 0, 0, 0))
-    pen, top = ImageDraw.Draw(image), tall + pad if above and label else 0
-    for grow, alpha in ((0, 70), (int(3 * scale), 255)):
-        pen.rounded_rectangle((grow, top + grow, frame_w - 1 - grow, top + frame_h - 1 - grow), pad, None,
-                              (255, 184, 76, alpha), max(int(3 * scale), 2))
-    if label:
-        at = 0 if above else frame_h + pad
-        pen.rounded_rectangle((0, at, wide - 1, at + tall - 1), tall // 2, (13, 14, 22, 240), (255, 184, 76, 255), 1)
-        pen.text((int(1.5 * pad), at + tall / 2), label, (255, 240, 214, 255), font, anchor="lm")
-    return image, pad, top + pad
+    def __init__(self, drawing, box, until, desktop):
+        self.drawing, self.until, self.layer = drawing, until, Layer()
+        self.light, self.drawn = 1.0, None
+        self.middle = wintypes.POINT(int(box[0] + box[2] / 2), int(box[1] + box[3] / 2))
+        self.window = desktop.GetAncestor(desktop.WindowFromPoint(self.middle), 2)
+        self.place, self.lost = self._place(desktop), 0
+
+    def _place(self, desktop):
+        rect = wintypes.RECT()
+        desktop.GetWindowRect(wintypes.HWND(self.window), ctypes.byref(rect))
+        return rect.left, rect.top, rect.right, rect.bottom, bool(desktop.IsWindowVisible(wintypes.HWND(self.window)))
+
+    def check(self, desktop, now):
+        under = desktop.GetAncestor(desktop.WindowFromPoint(self.middle), 2)
+        # A hint or a menu that opens over it is not another window in front
+        covered = under != self.window and under == desktop.GetForegroundWindow()
+        self.lost = self.lost + 1 if covered or self._place(desktop) != self.place else 0
+        if self.lost > 1:
+            self.until = min(self.until, now)
+
+    def draw(self, now):
+        if now < self.drawing.began:
+            return
+        light = self.light * min(max((self.until + 0.3 - now) / 0.3, 0), 1)
+        state = self.drawing.progress(now), light
+        if state != self.drawn:  # finished drawings cost nothing
+            self.drawn = state
+            self.layer.draw(self.drawing.frame(now), self.drawing.left, self.drawing.top, 255 * light)
 
 
 def serve(pipe):
@@ -379,13 +395,13 @@ def serve(pipe):
     user = ctypes.WinDLL("user32")
     user.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
     user.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
-    from . import control, screen
+    from . import control, screen, sketch
 
     desktop = control._user32()
     scale = max(user.GetDpiForSystem() / 96, 1)
     fonts = {"text": _font(15 * scale)}
     pill = ring = pointer = own_hand = None
-    marks, state = [], {"turn": "", "level": 0.0, "text": ""}
+    marks, drawing, checked, state = [], None, 0.0, {"turn": "", "level": 0.0, "text": ""}
     shown, level, aim, message = 0.0, 0.0, None, wintypes.MSG()
     swarm, last, looked, own, near, heard = Swarm(), 0.0, 0.0, False, 0.0, 0.0
     while True:
@@ -410,16 +426,27 @@ def serve(pipe):
                     aim = (*values, now + own_hand.go(*values, now))
                     pipe.send(aim[2] - now)
                 elif kind == "clear":
-                    for layer, _ in marks:
-                        layer.close()
-                    marks = []
-                elif kind == "mark" and len(marks) < MARKS:
-                    left, top, width, height, text, number = values
-                    above = top > 60 * scale
-                    image, dx, dy = mark(width, height, text, number, scale, fonts, above)
-                    layer = Layer()
-                    layer.draw(image, left - dx, top - dy)
-                    marks.append((layer, time.monotonic() + MARK_SECONDS))
+                    for mark in marks:
+                        mark.until = min(mark.until, time.monotonic())
+                    drawing = None
+                elif kind == "linger":
+                    for mark in marks:
+                        mark.until = min(mark.until, time.monotonic() + values[0])
+                elif kind == "dim":
+                    for mark in marks:
+                        mark.light = 0.45
+                elif kind == "mark" and len(marks) < MARKS * 2:
+                    now, spec = time.monotonic(), values[0]
+                    monitor = screen.monitors()[screen.holding(spec["box"][0] + spec["box"][2] // 2, spec["box"][1] + spec["box"][3] // 2) - 1]
+                    # One pen: each drawing begins when the one before is done and the pointer has got there
+                    begins = max(now, drawing.began + drawing.seconds if drawing else 0) + TRAVEL
+                    drawing = sketch.Drawing(spec, monitor, scale, fonts["text"], begins)
+                    marks.append(Mark(drawing, spec["box"], begins + MARK_SECONDS, desktop))
+                    if not own_hand:
+                        x, y = drawing.tip(now)
+                        own_hand = Hand((x + 90 * scale, y + 110 * scale), now)
+                        arrow, tip = hand(scale, _font(11 * scale))
+                        pointer = pointer or Layer()
         except (EOFError, OSError):
             return
         began = time.monotonic()
@@ -464,6 +491,17 @@ def serve(pipe):
                 if ring:
                     ring.hide()
                 aim = None
+        if drawing and own_hand:
+            now = next((m.drawing for m in marks if m.drawing.began + m.drawing.seconds > began), None)
+            if not now:
+                own_hand.go(*own_hand.at(began), began, stays=1.0)
+                drawing = None
+            elif began >= now.began:
+                own_hand.start = own_hand.goal = now.tip(began)
+                own_hand.began, own_hand.seconds = began, 0.0
+            elif own_hand.goal != now.tip(began):
+                own_hand.go(*now.tip(began), began)
+                own_hand.seconds = max(now.began - began, 0.01)
         if own_hand:
             light = own_hand.light(began)
             if light:
@@ -472,11 +510,16 @@ def serve(pipe):
             else:
                 pointer.hide()
                 own_hand = None
-        for layer, until in marks:
-            if began > until:
-                layer.close()
-        marks = [m for m in marks if began <= m[1]]
-        moving = own_hand and not own_hand.arrived(began)
+        if marks and began - checked > 0.3:
+            checked = began
+            for mark in marks:
+                mark.check(desktop, began)
+        for mark in marks:
+            mark.draw(began)
+            if began > mark.until + 0.3:
+                mark.layer.close()
+        marks = [m for m in marks if began <= m.until + 0.3]
+        moving = own_hand and not own_hand.arrived(began) or drawing
         time.sleep(max((FRAME / 3 if moving else FRAME) - (time.monotonic() - began), 0.004))
 
 
@@ -484,7 +527,8 @@ class Overlay:
     """The app's side. Nothing starts until there is something to draw; a failure only means no drawing."""
 
     def __init__(self):
-        self.lock, self.process, self.pipe, self.before, self.steps = threading.Lock(), None, None, None, 0
+        self.lock, self.process, self.pipe, self.before = threading.Lock(), None, None, None
+        self.steps, self.marked, self.turn = 0, 0.0, 0  # turn: changes when the drawings so far no longer count
 
     def _send(self, *order):
         if os.name != "nt":
@@ -521,18 +565,33 @@ class Overlay:
         except (EOFError, OSError):
             pass
 
-    def mark(self, left, top, width, height, text):
-        self.steps += 1
-        if self.steps > MARKS:
-            raise ValueError("There are too many marks: clear them first")
-        if not self._send("mark", left, top, width, height, text[:120], self.steps):
+    def mark(self, spec, numbered=True):
+        """spec: a drawing as guide.py describes it."""
+        now = time.monotonic()
+        if now > self.marked + MARK_SECONDS:
+            self.steps = 0
+        self.steps, self.marked = self.steps + 1, now
+        if self.steps > MARKS and numbered:
+            raise ValueError("There are too many drawings: clear them first")
+        if not self._send("mark", {**spec, "number": self.steps if numbered else 0}):
             raise OSError("The screen cannot be drawn on")
         return self.steps
 
-    def clear(self):
+    def dim(self):
+        self._send("dim")
+
+    def linger(self):
+        self._send("linger", LINGERS)
+
+    def wipe(self):
+        """Removes the drawings; what is being explained goes on."""
         self.steps = 0
         if self.process:
             self._send("clear")
+
+    def clear(self):
+        self.turn += 1
+        self.wipe()
 
     def close(self):
         with self.lock:

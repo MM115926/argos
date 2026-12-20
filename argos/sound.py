@@ -143,6 +143,41 @@ class Microphone:
             self.thread.join(3)
 
 
+def stretch(samples, rate, pace):
+    """The same voice, pace times as fast and with its own pitch: short pieces laid closer together, each where
+    it goes on best from the one before."""
+    size, reach = rate // 25 // 2 * 2, rate // 100
+    hop, window = size // 2, np.hanning(size + 1)[:-1].astype(np.float32)
+    if pace <= 1 or len(samples) < 3 * size:
+        return samples
+    out = np.zeros(int(len(samples) / pace) + 3 * size, np.float32)
+    out[:hop], at, count = samples[:hop], 0, 0  # it begins as it was: nobody hears the change
+    out[hop:size] += samples[hop:size] * window[hop:]
+    while True:
+        count += 1
+        start = max(int(count * hop * pace) - reach, 0)
+        if max(start + 2 * reach, at + hop) + size > len(samples):
+            break
+        follows = samples[at + hop:at + hop + size:4]
+        at = start + 4 * int(np.correlate(samples[start:start + 2 * reach + size:4], follows, "valid").argmax())
+        out[count * hop:count * hop + size] += samples[at:at + size] * window
+    rest = samples[at + hop:].copy()
+    rest[:hop] *= window[:hop]
+    end = count * hop + len(rest)
+    if end > len(out):
+        out = np.concatenate([out, np.zeros(end - len(out), np.float32)])
+    out[count * hop:end] += rest
+    return out[:end]
+
+
+class Sound:
+    """A sentence in the speaker. pace and skip can change while it waits, and pace also while it sounds."""
+
+    def __init__(self, turn, samples, rate, copy, begins):
+        self.turn, self.samples, self.rate, self.copy, self.begins = turn, samples, rate, copy, begins
+        self.pace, self.skip = 1.0, False
+
+
 class Speaker:
     """Plays what is put in, in order. The device is open only while there is something to play."""
 
@@ -152,13 +187,15 @@ class Speaker:
         self.name, self.queue, self.turn = "", queue.Queue(), 0
         threading.Thread(target=self._run, daemon=True).start()
 
-    def play(self, samples, rate, done=None, copy=None):
-        """copy: the same sound at RATE, for the echo."""
-        self.queue.put((self.turn, np.asarray(samples, np.float32), rate, done, copy))
+    def play(self, samples, rate, copy=None, begins=None):
+        """copy: the same sound at RATE, for the echo. begins() is called when it starts to sound."""
+        sound = Sound(self.turn, np.asarray(samples, np.float32), rate, copy, begins)
+        self.queue.put(sound)
+        return sound
 
     def mark(self, done):
         """done() is called when everything before it has sounded."""
-        self.queue.put((self.turn, None, 0, done, None))
+        self.queue.put((self.turn, done))
 
     def stop(self):
         self.turn += 1
@@ -169,27 +206,29 @@ class Speaker:
     def _run(self):
         while True:
             item = self.queue.get()
-            if item[1] is None:
+            if not isinstance(item, Sound):
                 self._finish(item)
                 continue
             try:
                 self._session(item)
-            except OSError as error:
-                self.failed(str(error))
+            except Exception as error:  # this thread has to survive: without it Argos is mute until it is restarted
+                self.failed(str(error) or type(error).__name__)
 
     def _finish(self, item):
-        if item[3] and item[0] == self.turn:
-            item[3]()
+        if item[0] == self.turn:
+            item[1]()
 
     def _session(self, item):
-        rate = item[2]
+        from .echo import resample  # it needs this module first
+
+        rate = item.rate
         size = rate // 25  # 40 ms: a stop is heard at once
         stream = _Stream("out", self.name, rate, size, 5)
-        waiting, at = [], 0  # what each buffer in the device carries: (header, level, turn, done)
+        waiting, at = [], 0  # what each buffer in the device carries: (header, level, turn, begins)
 
         def collect(wait):
             while waiting and (waiting[0][0].flags & _DONE or wait):
-                header, loud, turn, done = waiting[0]
+                header, loud, turn, begins = waiting[0]
                 while not header.flags & _DONE:
                     if turn != self.turn:
                         stream.do("Reset")
@@ -197,28 +236,29 @@ class Speaker:
                 waiting.pop(0)
                 if turn == self.turn:
                     self.level(loud)
-                    if done:
-                        done()
+                    if begins:
+                        begins()
                 if not wait or len(waiting) < len(stream.headers):
                     break
 
         try:
             while item:
-                turn, samples, item_rate, done, copy = item
-                if samples is None:
+                if not isinstance(item, Sound):
                     while waiting:
                         collect(True)
                     self._finish(item)
-                elif item_rate != rate:
+                elif item.rate != rate:
                     while waiting:
                         collect(True)
                     stream.close()
                     stream = None
                     return self._session(item)
                 else:
-                    for start in range(0, max(len(samples), 1), size):
-                        if turn != self.turn:
-                            break
+                    samples, copy, pace, start, first = item.samples, item.copy, 1.0, 0, True
+                    while start < len(samples) and item.turn == self.turn and not (first and item.skip):
+                        if item.pace > pace:  # hurried, perhaps in the middle of a word
+                            samples, start, pace = stretch(samples[start:], rate, item.pace / pace), 0, item.pace
+                            copy = None if copy is None else resample(samples, rate)
                         while len(waiting) == len(stream.headers):
                             collect(True)
                         piece = np.zeros(size, np.float32)
@@ -236,9 +276,8 @@ class Speaker:
                         if self.echo and copy is not None:
                             place = start // size * (RATE // 25)
                             self.echo.play(copy[place:place + RATE // 25], begins)
-                        last = start + size >= len(samples)
-                        waiting.append((header, loud, turn, done if last else None))
-                        at = (at + 1) % len(stream.headers)
+                        waiting.append((header, loud, item.turn, item.begins if first else None))
+                        at, start, first = (at + 1) % len(stream.headers), start + size, False
                 # Keep the device open between sentences: reopening it changes the delay the echo has
                 idle = time.monotonic() + OPEN
                 while True:

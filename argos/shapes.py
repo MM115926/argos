@@ -5,6 +5,8 @@ import random
 import re
 
 POINTS, SIZE, DEEP = 3600, 300, 15
+COLORS = {"red": "#ff4a4a", "orange": "#ff8c3c", "gold": "#ffc24a", "yellow": "#ffe14a", "green": "#4ade80", "cyan": "#40d8ff",
+          "blue": "#4a8cff", "purple": "#9664ff", "pink": "#ff5c9e", "white": "#e6ecff"}
 EMOJI = re.compile("[\U0001F300-\U0001FAFF\u2600-\u27BF\u231A\u231B\u23E9-\u23FA\u2B50]")
 JOINTS = re.compile("[\uFE0F\u200D\U0001F3FB-\U0001F3FF]")
 FIGURE = re.compile(r"\b\d{1,2}:\d{2}\b|\b\d{1,4}(?:[.,]\d)?\s?(?:%|°C?)")

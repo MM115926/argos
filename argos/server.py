@@ -117,6 +117,7 @@ class App:
         self.agent.chat_id = self.chat_id
         self.agent.gap = self.take_queued
         self.agent.reminders, self.agent.overlay = self.reminders, self.overlay
+        self.agent.narrator = lambda: self.voice
         self.agent.orb = lambda *look: self.voice.show(*look)
 
     def loaded(self):

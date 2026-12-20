@@ -8,8 +8,9 @@ import unittest
 from unittest import mock
 
 import numpy as np
+from PIL import Image
 
-from argos import echo, ears, figures, instant, overlay, speech, voice
+from argos import echo, ears, figures, guide, instant, overlay, sketch, sound, speech, voice
 from argos.phrases import Phrases
 from argos.server import App
 from argos.sound import BLOCK, RATE
@@ -363,6 +364,65 @@ class Talking(Base):
             with self.assertRaises(ToolError):
                 box.run("orb", wrong)
 
+    def follow(self, *events):
+        run = self.app.feed.begin(0)
+        self.app.feed.put({"type": "user", "text": "x", "voice": True})
+        for event in events:
+            self.app.feed.put(event)
+        until(lambda: self.voice.caught == (run, len(events) + 1))
+
+    def test_the_voice_catches_up_with_the_actions(self):
+        self.app.busy.acquire()
+        self.follow({"type": "text", "text": "I looked at the folder. Opening the photo.\n"},
+                    {"type": "message_end", "content": "", "calls": 1}, {"type": "tool", "id": "a", "name": "run_command"})
+        self.assertEqual(list(self.voice.speaking.values()), ["I looked at the folder.", "Opening the photo."])
+        self.assertNotIn("hurry", [order[0] for order in self.worker.orders])
+        self.app.feed.put({"type": "tool_result", "id": "a"})  # the photo is open: the rest of it is old news
+        until(lambda: ("hurry", 1) in self.worker.orders)
+        self.assertIn(("skip", [2]), self.worker.orders)
+        self.assertEqual(list(self.voice.speaking.values()), ["I looked at the folder."])
+        self.app.feed.put({"type": "text", "text": "There it is. It was taken in May.\n"})
+        self.app.feed.put({"type": "message_end", "content": "", "calls": 0})
+        until(lambda: len(self.voice.speaking) == 3)  # the answer is said whole
+        self.app.busy.release()
+
+    def test_the_words_before_an_action_do_not_wait_for_its_order_to_be_written(self):
+        self.app.busy.acquire()
+        self.follow({"type": "text", "text": "Opening the photo."})
+        self.assertEqual(self.spoken(), [])  # it may go on
+        self.app.feed.put({"type": "call", "text": {"index": 0, "name": "run_command", "delta": "{"}})
+        until(lambda: self.spoken() == ["Opening the photo."])
+        self.app.busy.release()
+
+    def test_what_tells_the_action_still_to_come_is_kept(self):
+        self.app.busy.acquire()
+        self.follow({"type": "text", "text": "Here I go now. First I open it. Then I cut it.\n"},
+                    {"type": "message_end", "content": "", "calls": 2}, {"type": "tool", "id": "a", "name": "computer"},
+                    {"type": "tool_result", "id": "a"})
+        self.assertEqual(list(self.voice.speaking.values()), ["Here I go now.", "Then I cut it."])
+        self.assertNotIn("hurry", [order[0] for order in self.worker.orders])
+        self.app.busy.release()
+
+    def test_each_drawing_appears_when_its_words_start_to_sound(self):
+        drawn, ends = [], []
+        steps = [("Look at this. It is the button.", lambda: drawn.append("circle")), ("And this.", lambda: drawn.append("arrow"))]
+        self.assertFalse(self.voice.tell(steps, ends.append))  # nobody asked aloud: it is only shown
+        self.app.busy.acquire()
+        self.follow({"type": "text", "text": "I show it to you.\n"}, {"type": "message_end", "content": "", "calls": 1})
+        self.assertTrue(self.voice.tell(steps, ends.append))
+        self.assertEqual(self.spoken(), ["I show it to you.", "Look at this.", "It is the button.", "And this."])
+        self.assertTrue(self.voice.telling())
+        for number, seen in ((1, []), (2, ["circle"]), (3, ["circle"]), (4, ["circle", "arrow"])):
+            self.voice._event("sounding", number)
+            self.assertEqual(drawn, seen)
+            self.voice._event("said", number)
+        self.assertEqual(ends, [True])
+        self.assertFalse(self.voice.telling())
+        self.voice.tell(steps, ends.append)
+        self.voice.hush()
+        self.assertEqual((ends, self.voice.cues), ([True, False], {}))  # silenced: the drawings go too
+        self.app.busy.release()
+
     def test_stop_counts_whoever_it_sounds_like_and_so_does_the_button(self):
         self.voice.settings["only_me"] = True
         self.voice._say("There are three folders and everything works.")
@@ -538,6 +598,55 @@ class Sounds(unittest.TestCase):
         self.assertLess(power(out[alone]), power(heard[alone]) / 30)
         self.assertLess(power(out[both] - user[both]), power(user[both]) / 5)
 
+    def test_the_speaker_goes_faster_skips_and_survives(self):
+        played, events = [], []
+
+        class Stream:
+            def __init__(self, kind, name, rate, samples, count):
+                self.memory = [(sound.ctypes.c_int16 * samples)() for _ in range(count)]
+                self.headers = [sound._Header() for _ in range(count)]
+
+            def do(self, name, header=None):
+                if name == "Write":
+                    played.append(1)
+                    header.flags |= 1
+
+            def wait(self, milliseconds):
+                pass
+
+            def close(self):
+                pass
+
+        with mock.patch("argos.sound._Stream", Stream):
+            speaker = sound.Speaker(lambda level: None, events.append, mock.Mock())
+            tone = np.sin(np.arange(44100) * 0.03).astype(np.float32)
+
+            def say(name, pace=1.0, skip=False):
+                played.clear()
+                one = sound.Sound(speaker.turn, tone, 44100, echo.resample(tone, 44100), lambda: events.append(f"{name} starts"))
+                one.pace, one.skip = pace, skip
+                speaker.queue.put(one)
+                speaker.mark(lambda: events.append(f"{name} ends"))
+                until(lambda: f"{name} ends" in events)
+                return len(played)
+
+            self.assertEqual(say("a"), 25)
+            self.assertAlmostEqual(say("b", pace=1.35), 19, delta=1)
+            self.assertEqual(say("c", skip=True), 0)
+            speaker.queue.put(sound.Sound(speaker.turn, None, 44100, None, None))  # something that cannot be played
+            self.assertEqual(say("d"), 25)
+        self.assertEqual([e for e in events if "starts" in e], ["a starts", "b starts", "d starts"])
+
+    def test_hurried_speech_is_shorter_and_keeps_its_pitch(self):
+        rate = 44100
+        tone = np.sin(np.arange(rate * 2) * 2 * np.pi * 180 / rate).astype(np.float32) * 0.5
+        fast = sound.stretch(tone, rate, 1.35)
+        self.assertAlmostEqual(len(fast) / len(tone), 1 / 1.35, delta=0.03)
+        spectrum = np.abs(np.fft.rfft(fast))
+        self.assertAlmostEqual(spectrum.argmax() * rate / len(fast), 180, delta=2)
+        self.assertLess(np.abs(np.diff(fast)).max(), 0.03)  # no clicks where the pieces meet
+        self.assertIs(sound.stretch(tone, rate, 1.0), tone)
+
     def test_nothing_is_changed_while_it_is_silent(self):
         block = np.random.default_rng(1).normal(size=BLOCK).astype(np.float32)
         out, loud = echo.Echo().clean(block)
@@ -662,14 +771,82 @@ class Guide(Base):
                 mock.patch("argos.hands.perform") as touched:
             self.toolbox.run("point", {"monitor": 1, "x": 100, "y": 50, "width": 40, "height": 10, "text": "Here"})
             touched.assert_not_called()
-        self.assertEqual(self.sent, [("mark", 200, 100, 80, 20, "Here", 1)])
+        self.assertEqual((self.sent[0][0], self.sent[0][1]["box"], self.sent[0][1]["text"], self.sent[0][1]["number"]),
+                         ("mark", (200, 100, 80, 20), "Here", 1))
         item = {"name": "Save", "type": "Button", "x": 5, "y": 5, "box": (1, 2, 30, 10)}
         with mock.patch("argos.uia.foreground"), mock.patch("argos.uia.controls", return_value=[item]):
-            self.toolbox.run("point", {"name": "save"})
-        self.assertEqual(self.sent[-1], ("mark", 1, 2, 30, 10, "Save", 2))
+            self.toolbox.run("point", {"name": "save", "shape": "box"})
+        self.assertEqual((self.sent[-1][1]["box"], self.sent[-1][1]["shape"], self.sent[-1][1]["number"]), ((1, 2, 30, 10), "box", 2))
         self.assertFalse(self.toolbox.needs_permission("point", {}))
         with self.assertRaises(ToolError):
             self.toolbox.run("point", {"text": "nowhere"})
+
+    def test_an_explanation_goes_with_the_voice_or_with_the_eyes(self):
+        steps = [{"say": "This button", "name": "Run"}, {"say": "starts this.", "shape": "arrow", "from": {"name": "Run"},
+                                                        "x": 10, "y": 20, "width": 30, "height": 40, "color": "pink"},
+                 {"shape": "draw", "points": [[1, 2], [30, 40]]}]
+        run = {"name": "Run", "type": "Button", "x": 5, "y": 5, "box": (1, 2, 30, 10)}
+        told = []
+
+        class Narrator:
+            def tell(self, steps, ended):
+                told.append((steps, ended))
+                return True
+
+            def telling(self):
+                return False
+
+        self.toolbox.narrator = Narrator()
+        with mock.patch("argos.screen.monitors", return_value=[(0, 0, 1920, 1080)]), \
+                mock.patch("argos.uia.foreground"), mock.patch("argos.uia.controls", return_value=[run]):
+            self.assertIn("do not repeat", self.toolbox.run("point", {"steps": steps})[0])
+            (first, second), ended = told[0]
+            self.assertEqual((first[0], self.sent), ("This button", []))  # nothing before its words sound
+            first[1]()
+            second[1]()
+            marks = [order[1] for order in self.sent if order[0] == "mark"]
+            self.assertEqual([m["shape"] for m in marks], ["circle", "arrow", "draw"])
+            self.assertEqual((marks[1]["source"], marks[1]["box"], marks[1]["color"]), ((1, 2, 30, 10), (10, 20, 30, 40), (255, 92, 158)))
+            ended(True)
+            self.assertEqual(self.sent[-1], ("linger", overlay.LINGERS))
+            count = len(self.sent)
+            ended(False)  # silenced
+            first[1]()
+            self.assertEqual(len(self.sent), count)
+            # Without voice each step has its words written, and they come at the pace of reading
+            self.toolbox.narrator, self.sent[:] = None, []
+            with mock.patch.object(guide, "READ", (0.01, 10000)):
+                self.toolbox.run("point", {"steps": steps})
+                until(lambda: len([o for o in self.sent if o[0] == "mark"]) == 3)
+            self.assertEqual(next(o for o in self.sent if o[0] == "mark")[1]["text"], "This button")
+            for wrong in ([{"say": "x", "x": 5}], [{"x": 1, "y": 1, "shape": "star"}], "steps", [{"points": [[1, 1]]}]):
+                with self.assertRaises(ToolError):
+                    self.toolbox.run("point", {"steps": wrong})
+
+    def test_it_waits_for_the_click_of_the_user(self):
+        where = {"x": 100, "y": 100, "width": 50, "height": 20, "wait": True}
+        with mock.patch("argos.screen.monitors", return_value=[(0, 0, 1920, 1080)]), \
+                mock.patch("argos.guide.control") as control, mock.patch("argos.screen.grab") as grab:
+            control.real_point.return_value = (100, 100)
+            control._user32.return_value.GetAsyncKeyState.side_effect = [0, 0x8000, 0, 0x8000]
+            control._cursor.side_effect = [(5, 5), (120, 110)]  # the first click is somewhere else
+            self.assertIn("The user clicked", self.toolbox.run("point", where)[0])
+            grab.assert_not_called()  # seeing the screen has its own permission
+            control._user32.return_value.GetAsyncKeyState.side_effect = None
+            control._user32.return_value.GetAsyncKeyState.return_value = 0
+            self.toolbox.called = lambda: True
+            self.assertIn("said something else", self.toolbox.run("point", where)[0])
+            with self.assertRaises(ToolError):
+                self.toolbox.run("point", {"say": "Press it", "wait": True})
+
+    def test_a_bare_point_takes_the_control_under_it(self):
+        items = [{"name": n, "box": box} for n, box in (("All", (0, 0, 1900, 1000)), ("Bar", (90, 90, 300, 60)), ("Ok", (100, 100, 40, 20)))]
+        with mock.patch("argos.screen.monitors", return_value=[(0, 0, 1920, 1080)]), \
+                mock.patch("argos.guide._window_at"), mock.patch("argos.uia.controls", return_value=items):
+            places = guide.Places()
+            self.assertEqual(places.box({"x": 110, "y": 105}, 1), (100, 100, 40, 20))
+            self.assertEqual(places.box({"x": 300, "y": 105}, 1), (90, 90, 300, 60))
+            self.assertEqual(places.box({"x": 900, "y": 700}, 1), (886, 686, 28, 28))
 
     def test_the_ring_before_a_click_can_be_turned_off(self):
         self.toolbox._aim(5, 6)
@@ -682,8 +859,20 @@ class Guide(Base):
         for turn in overlay.COLORS:
             drawn = overlay.companion(swarm, turn, 0.5, "hello", 0.03, 1, fonts)
             self.assertEqual(drawn.size, (overlay.WIDTH, overlay.HEIGHT))
-        image, dx, dy = overlay.mark(200, 40, "Press", 1, 1, fonts, above=True)
-        self.assertEqual(image.getpixel((dx + 100, dy + 20))[3], 0)  # what it frames stays visible
+        box, monitor = (300, 300, 200, 40), (0, 0, 1920, 1080)
+        for shape in sketch.SHAPES:
+            mark = {"shape": shape, "box": box, "text": "Press", "number": 1, "path": [(300, 300), (400, 340), (500, 300)]}
+            drawing = sketch.Drawing(mark, monitor, 1, fonts["text"], 10)
+            half, whole = drawing.frame(10 + drawing.seconds / 4), drawing.frame(99)
+            self.assertLess(np.count_nonzero(np.asarray(half)[:, :, 3]), np.count_nonzero(np.asarray(whole)[:, :, 3]))
+            if shape in ("circle", "box", "arrow", "underline"):  # what it shows stays visible
+                page = Image.new("L", (1920, 1080))
+                page.paste(whole.getchannel("A"), (drawing.left, drawing.top))
+                self.assertEqual(page.crop((310, 305, 490, 330)).getextrema(), (0, 0), shape)
+        # At the edge of the screen it stays inside
+        corner = sketch.Drawing({"shape": "circle", "box": (1900, 0, 20, 20), "text": "A long label here"}, monitor, 1, fonts["text"], 0)
+        self.assertGreaterEqual(corner.top, 0)
+        self.assertLessEqual(corner.left + corner.frame(99).width, 1920)
 
     def test_reminders_from_the_model(self):
         from argos.reminders import Reminders

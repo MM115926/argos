@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 from . import control, ears, figures, shapes, sound, speech
 from .instant import EARLY, Instant, NotHere
 from .phrases import Phrases, fold
+from .shapes import COLORS
 
 log = logging.getLogger("argos")
 AWAKE = 8  # seconds it keeps listening without its name after being called or answering
@@ -26,8 +27,6 @@ SPOKEN = "phone-voice-"  # how the numbers of the messages said aloud begin
 ANSWER = 20  # seconds a question waits for its yes or no
 ECHO = 10  # seconds what it has just said can still come back through the microphone
 SHAPES = ("sphere", "knot", "galaxy", "helix", "ring", "orbits", "ribbon")  # the families of swarm.rs and core.js
-COLORS = {"red": "#ff4a4a", "orange": "#ff8c3c", "gold": "#ffc24a", "yellow": "#ffe14a", "green": "#4ade80", "cyan": "#40d8ff",
-          "blue": "#4a8cff", "purple": "#9664ff", "pink": "#ff5c9e", "white": "#e6ecff"}
 SAME_VOICE = 0.5  # likeness to the user's voice print
 SENTENCES, LETTERS = 5, 500  # of each reply read aloud; the rest is on the screen
 HOLD = 0.35  # seconds: a shorter press of the shortcut is a tap
@@ -126,6 +125,9 @@ class Voice:
         self.speaking = collections.OrderedDict()  # number: text of what is waiting to sound or sounding
         self.spoken = collections.deque(maxlen=12)  # [when it ended, words, number] lately said, to know its own echo
         self.numbers = 0
+        self.cues, self.ending = {}, {}  # by sentence: what to do when it starts, and after the last of an explanation
+        self.tour, self.told_run = [], 0  # sentences of the explanation, and the run it belongs to
+        self.caught = None  # (run, events) already read from the feed
         self.question = None  # (what to do with a yes, with a no, until when)
         self.permission = None  # the same for the agent's requests: (id, until)
         self.over = False  # the sentence being heard began while Argos was talking
@@ -534,8 +536,24 @@ class Voice:
     def _on_saying(self, number, text):
         self.spoken.append([time.monotonic(), set(re.findall(r"\w+", fold(text))), number])
 
+    def _on_sounding(self, number):
+        cue = self.cues.pop(number, None)
+        if cue:
+            self._do(cue)
+
+    @staticmethod
+    def _do(work, *args):
+        try:
+            work(*args)
+        except (OSError, ValueError) as error:
+            log.warning("The screen could not be drawn on: %s", error)
+
     def _on_said(self, number):
+        self._on_sounding(number)  # it could not be spoken: what goes with it is still shown
         self.speaking.pop(number, None)
+        ended = self.ending.pop(number, None)
+        if ended:
+            self._do(ended, True)
         for sentence in self.spoken:
             if sentence[2] == number:
                 sentence[0] = time.monotonic()
@@ -810,14 +828,68 @@ class Voice:
         for sentence in re.split(r"(?<=[.!?…])\s+", text):
             self._say(sentence, form)
 
-    def _say(self, sentence, form=""):
+    def _say(self, sentence, form="", cue=None):
         form, sentence = form or shapes.of(sentence), shapes.without_emoji(sentence)
         with self.lock:
             self.numbers += 1
             number = self.numbers
             self.speaking[number] = sentence
+            if cue:
+                self.cues[number] = cue
             self.forms = {**{n: f for n, f in self.forms.items() if n in self.speaking}, number: form}
         self._call("say", number, sentence)
+        self._touch()
+        return number
+
+    def tell(self, steps, ended):
+        """An explanation of the model: [(words, what to do when they start to sound)]. ended(whole) is called at
+        its end. False, and nothing happens, if this reply is not read aloud."""
+        aloud = self.settings["speak"] == "always" or self.runs - self.muted
+        if not self.worker or not self.ready or self.settings["speak"] == "never" or not aloud:
+            return False
+        run, _, at, _ = self.app.feed.read(-1, 0)
+        end = time.monotonic() + 1
+        while self.caught != (run, at) and time.monotonic() < end:  # what the model wrote before goes first
+            time.sleep(0.01)
+            run, _, at, _ = self.app.feed.read(-1, 0)
+        numbers = []
+        for say, cue in steps:
+            for sentence in re.split(r"(?<=[.!?…])\s+", say) if say else ["\u2026"]:
+                numbers.append(self._say(sentence, cue=cue))
+                cue = None
+        self.tour, self.told_run = numbers, run
+        self.said = " ".join(say for say, _ in steps)
+        self.ending[numbers[-1]] = ended
+        return True
+
+    def telling(self):
+        return bool(self.ending)
+
+    def told(self):
+        """The user has already done it: no need to finish explaining it."""
+        self.ending.clear()
+        for number in self.tour:
+            self.cues.pop(number, None)
+        self._overtaken(self.tour)
+
+    def _overtaken(self, numbers, left=0):
+        """The actions these sentences tell about are done, all but `left`: those that wait their turn are not
+        said and the one sounding goes faster. The actions never wait for the voice."""
+        with self.lock:
+            waiting = [n for n in self.speaking if n in numbers]
+            if not waiting:
+                return
+            first = next(iter(self.speaking))
+            late = [n for n in waiting if n != first]
+            late = late[:max(len(late) - left, 0)]
+            for number in late:
+                self.speaking.pop(number, None)
+            for sentence in [s for s in self.spoken if s[2] in late]:
+                self.spoken.remove(sentence)
+        if late:
+            self._call("skip", late)
+        if first in numbers and not left:
+            self._call("hurry", first)
         self._touch()
 
     def hush(self):
@@ -828,6 +900,9 @@ class Voice:
             elif sentence[2] in sounding:
                 sentence[0] = time.monotonic()
         self.speaking.clear()
+        self.cues.clear()
+        while self.ending:
+            self._do(self.ending.popitem()[1], False)
         self.muted |= self.runs
         self._call("hush")
         self._touch()
@@ -844,10 +919,12 @@ class Voice:
     def _follow(self):
         """Reads aloud the replies that were asked for aloud, whichever window is watching."""
         feed, run, at, reader, read, talked = self.app.feed, 0, 0, Reader(), "", False
+        mine, telling, left, names = [], [], 0, {}  # sentences of this message, of the one whose tools run, tools to go
         while not self.closed:
             current, events, at, done = feed.read(run, at, 0.5)
             if current != run:
                 run, reader, read, talked = current, Reader(), "", False
+                mine, telling, left, names = [], [], 0, {}
             for event in events:
                 if not self.worker:
                     continue
@@ -865,9 +942,18 @@ class Voice:
                 elif kind == "permission_done" and self.permission and self.permission[0] == event["id"]:
                     self.permission = None
                     self._touch()
+                if kind == "tool":
+                    names[event["id"]] = event["name"]
+                    if event["name"] == "point":
+                        telling = []  # it leads to the explanation, which waits for it
+                if kind == "tool_result" and names.get(event["id"]) != "point":  # that one explains, it does not act
+                    left = max(left - 1, 0)
+                    self._overtaken(telling, left)
                 if run not in self.runs:
                     continue
-                if kind in ("text", "message_end", "error"):
+                # It begins to write the order for a tool: what it has said before is whole. Waiting for the end of
+                # the order, the action and its words would start at the same time, and the voice takes longer
+                if kind in ("text", "message_end", "error") or kind == "call" and reader.rest:
                     sentences = reader.add(event["text"]) if kind == "text" else reader.add("", end=True)
                     if kind == "error":
                         sentences = ["\u26A0 " + self.phrases.reply("failed")]
@@ -875,14 +961,20 @@ class Voice:
                         read, talked = f"{read} {shapes.without_emoji(sentence)}".strip(), True
                         self.said = read
                         if run not in self.muted:
-                            self._say(sentence)
+                            if not mine:
+                                self._overtaken(telling)
+                            mine.append(self._say(sentence))
                     if kind == "message_end":
+                        if event.get("calls"):
+                            telling, left = mine, event["calls"]
+                        mine = []
                         skipped, reader = reader.skipped, Reader()
                         if skipped and run not in self.muted:
                             self._say(self.phrases.reply("finished"))
                         read = ""
+            self.caught = (run, at)
             if done and not events and run in self.runs:
-                if not talked and run not in self.muted:
+                if not talked and self.told_run != run and run not in self.muted:
                     self._say(self.phrases.reply("done"), "\u2714")
                     talked = True
                 time.sleep(0.2)

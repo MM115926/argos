@@ -172,9 +172,14 @@ def system_prompt(workspace, context, skills, tools, custom="", spoken=False):
     if spoken:
         text += "The user may be speaking: guess what was meant when a word looks misheard. Your replies may be " \
                 "read aloud, so begin them with one or two short plain sentences and leave the details for after. " \
+                "When you are going to use a tool say it in the same reply, in one sentence of a few words and in the " \
+                "present (\"Opening the photo\"): it is heard while it happens. " \
                 "Start one with an emoji when it fits what it says: it is not read, the orb on the screen takes its shape.\n"
     if "screen" in tools:
         text += "Use the screen tool when you need to see the user's monitors.\n"
+    if "point" in tools:
+        text += "To explain something that is on the screen, or how to do it there, look at it and use the point tool: it " \
+                "draws over it while your words are said. Put the explanation in it and do not repeat it in your reply.\n"
     for name in ("ARGOS.md", "AGENTS.md", "CLAUDE.md"):
         path = workspace / name
         if path.is_file():
@@ -271,7 +276,7 @@ class Agent:
         self.always = set()
         self.cancel = threading.Event()
         self.steering = deque()
-        self.reminders = self.overlay = self.orb = None  # for the remind, point and orb tools
+        self.reminders = self.overlay = self.orb = self.narrator = None  # for the remind, point and orb tools
         self.gap = lambda: None  # called between commands, to take in what is queued
         self.detach, self.announce = threading.Event(), set()
 
@@ -294,7 +299,10 @@ class Agent:
                        sees=bool(self.config.profile().get("vision")),
                        sandboxed=bool(data.get("sandbox")), processes=self.processes)
         box.detach, box.announce = self.detach, self.announce
-        box.reminders, box.overlay, box.orb = self.reminders, self.overlay, self.orb
+        box.reminders, box.overlay, box.orb, box.narrator = self.reminders, self.overlay, self.orb, \
+            self.narrator and self.narrator()
+        box.called = lambda: bool(self.steering)
+        box.may_look = lambda: data["free_mode"] or "screen" in self.always
         box.rings = data["voice"]["overlay"]
         return box
 
@@ -468,7 +476,7 @@ class Agent:
             emit({"type": "usage", "used": used + usage.get("output", 0), "context": context})
             calls = reply["tool_calls"]
             self.messages.append({"role": "assistant", "content": reply["content"], "tool_calls": calls})
-            emit({"type": "message_end", "content": reply["content"]})
+            emit({"type": "message_end", "content": reply["content"], "calls": len(calls)})
             if reply["truncated"]:
                 more = not calls and continued < 3
                 emit({"type": "notice", "text": "The reply hit the length limit: continuing" if more
