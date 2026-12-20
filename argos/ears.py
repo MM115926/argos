@@ -15,6 +15,7 @@ from pathlib import Path
 
 import numpy as np
 
+from . import aloud
 from .echo import Echo, resample
 from .phrases import Phrases
 from .sound import BLOCK, RATE, Microphone, Speaker
@@ -165,7 +166,7 @@ class Ears:
         self.folder, self.send = Path(folder), send
         self.phrases = Phrases(home)
         self.settings, self.microphone, self.listener = {}, None, None
-        self.recognizer = self.voice = self.prints = None
+        self.recognizer = self.voice = self.prints = self.aloud = None
         self.profile, self.samples = None, None  # the user's voice print, and the one being made
         self.meter, self.metered = 0.0, 0.0
         self.said, self.turn = queue.Queue(), 0
@@ -238,6 +239,8 @@ class Ears:
     def configure(self, settings, profile):
         changed = settings.get("microphone") != self.settings.get("microphone")
         self.settings, self.profile = settings, profile
+        words = aloud.table(self.phrases, settings.get("language") or "en")
+        self.aloud = None if words is None else aloud.Aloud(words)
         self.speaker.name = settings.get("speaker", "")
         if changed and self.microphone:
             self.listen(False)
@@ -314,6 +317,13 @@ class Ears:
     def say(self, number, text):
         self.said.put((self.turn, number, text))
 
+    def _words(self, text):
+        try:
+            return self.aloud.say(text) if self.aloud else text
+        except (LookupError, TypeError, ValueError, AttributeError, re.error) as error:  # the table is the user's
+            log.warning("The figures are said as they are written: %r", error)
+            return text
+
     def skip(self, numbers):
         """Sentences that have not started and no longer matter."""
         self.dropped.update(numbers)
@@ -359,12 +369,13 @@ class Ears:
                 hurried = self._hurried() if number in self.late else 1.0
                 how.speed = float(self.settings.get("speed", 1.0)) * hurried
                 how.extra = {"lang": self.settings.get("language") or "en"}
-                sound = self._tts().generate(text, how, lambda samples, progress: int(turn == self.turn and number not in self.dropped))
+                words = self._words(text)
+                sound = self._tts().generate(words, how, lambda samples, progress: int(turn == self.turn and number not in self.dropped))
                 if turn != self.turn or number in self.dropped:
                     self.dropped.discard(number)
                     continue
                 samples = np.asarray(sound.samples, np.float32) * float(self.settings.get("volume", 1.0))
-                self.send("saying", number, text)
+                self.send("saying", number, text if words == text else f"{text} {words}")  # its echo may come back either way
                 playing = self.speaker.play(samples, sound.sample_rate, resample(samples, sound.sample_rate),
                                             lambda n=number: self.send("sounding", n))
                 self.sounds[number] = playing

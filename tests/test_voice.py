@@ -10,7 +10,7 @@ from unittest import mock
 import numpy as np
 from PIL import Image
 
-from argos import echo, ears, figures, guide, instant, overlay, sketch, sound, speech, voice
+from argos import aloud, echo, ears, figures, guide, instant, overlay, sketch, sound, speech, voice
 from argos.phrases import Phrases
 from argos.server import App
 from argos.sound import BLOCK, RATE
@@ -636,6 +636,26 @@ class Sounds(unittest.TestCase):
             speaker.queue.put(sound.Sound(speaker.turn, None, 44100, None, None))  # something that cannot be played
             self.assertEqual(say("d"), 25)
         self.assertEqual([e for e in events if "starts" in e], ["a starts", "b starts", "d starts"])
+
+    def test_figures_are_said_in_words(self):
+        say = aloud.Aloud({}).say
+        for text, words in (
+                ("It is 11:14, not 9:05 or 12:00.", "It is eleven fourteen, not nine oh five or twelve o'clock."),
+                ("3.5 GB of 1,250 MB, 82%", "three point five gigabytes of one thousand two hundred fifty megabytes, eighty-two percent"),
+                ("Version 0.13.0 on 2026-12-20.", "Version zero point thirteen point zero on December twenty, two thousand twenty-six."),
+                ("180/180 tests, 1920x1080", "one hundred eighty of one hundred eighty tests, one thousand nine hundred twenty by one thousand eighty"),
+                ("-5 \u00b0C, $1 and 1 h", "minus five degrees, one dollar and one hour"), ("MP3 and 2nd", "MP three and 2nd"),
+                ("2,000,001", "two million one"), ("612345678", "six one two three four five six seven eight"),
+                ("0.05", "zero point zero five"), ("No figures", "No figures")):
+            self.assertEqual(say(text), words)
+        # Another language: its own separators, words that agree with the next one and numbers with no rule
+        table = {"decimal": ",", "decimals": 2, "agree": [["[a-z]*as", [["one$", "ona"]]]]}
+        say = aloud.Aloud(table).say
+        self.assertEqual(say("1.250 and 3,25 and 1 casas"), "one thousand two hundred fifty and three point twenty-five and ona casas")
+        phrases = Phrases("no-such-folder")
+        self.assertIsNone(aloud.table(phrases, "fr"))
+        phrases.data = {"language": "fr", "aloud": table}
+        self.assertEqual((aloud.table(phrases, "fr"), aloud.table(phrases, "en")), (table, {}))
 
     def test_hurried_speech_is_shorter_and_keeps_its_pitch(self):
         rate = 44100

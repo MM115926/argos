@@ -74,7 +74,7 @@ Turn on **Talk with Argos** in Settings. The first time, **Download** fetches th
 
 They were chosen by measuring several on a processor with four threads, on 48 spoken orders in Spanish made with Windows voices: 2.2 % of words wrong in clean audio, 5.6 % with loud noise, and 133 ms per order (median). Your voice, language and microphone will give other figures.
 
-The orders understood without the model are in English. To add those of your language, write them in `%LOCALAPPDATA%\argos\phrases.json`.
+The orders understood without the model are in English. To add those of your language, write them in `%LOCALAPPDATA%\argos\phrases.json`. The same file takes the words for the figures (`aloud`, with the keys of `argos/aloud.py`): the voice reads them much better than the figures themselves.
 
 ## Native window
 
