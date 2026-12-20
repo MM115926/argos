@@ -157,7 +157,7 @@ class Voice:
         if self.speaking:
             return "speaking"
         if self.held or self.dictating or time.monotonic() < self.awake_until \
-                or self.conversation and not self.app.busy.locked() or (self.speech and self.open) \
+                or self.open_ear and not self.app.busy.locked() or (self.speech and self.open) \
                 or (self.speech and self.phrases.called(self.partial) is not None):
             return "listening"
         if self.app.busy.locked():
@@ -212,7 +212,7 @@ class Voice:
             now = self.live()
             turn = now["turn"] if now["turn"] in ("listening", "speaking", "asking") else \
                 "thinking" if now["turn"] == "thinking" and self.runs else ""
-            if self.conversation and turn == "listening" and not self.speech:
+            if self.open_ear and turn == "listening" and not self.speech:
                 turn = ""  # it always listens: only while somebody talks
             text = now["said"] if turn in ("speaking", "asking") else now["partial"] if turn == "listening" else now["last"]
             self.app.overlay.show(turn if self.settings["overlay"] else "", now["level"], text)
@@ -364,11 +364,16 @@ class Voice:
 
     @property
     def conversation(self):
-        """Voice mode: everything said is for Argos until it is turned off, also after starting it again."""
+        """Voice mode: it listens until it is turned off, also after starting it again."""
         return bool(self.worker and self.settings["conversation"])
 
+    @property
+    def open_ear(self):
+        """Everything said is for Argos: in voice mode, unless the user wants to call it by its name."""
+        return self.conversation and not self.settings["wake"]
+
     def converse(self, on):
-        """Voice mode: no name and no button, and talking over Argos interrupts it."""
+        """Voice mode: no button, and no name unless the user wants it; talking over Argos interrupts it."""
         if on and not self.worker:
             self.save({"enabled": True})
         if not on and self.conversation:
@@ -466,7 +471,7 @@ class Voice:
     def _on_speech(self, on):
         self.speech = on
         if on:
-            self.open = self.conversation or time.monotonic() < self.awake_until
+            self.open = self.open_ear or time.monotonic() < self.awake_until
             self.over = bool(self.speaking)
             self.partial, self.error = "", ""
             self.early = self.candidate = 0
@@ -566,7 +571,7 @@ class Voice:
             self._background(self._run, [command], text)
 
     def _addressed(self, text):
-        return self.held or self.conversation or time.monotonic() < self.awake_until or self.phrases.called(text) is not None
+        return self.held or self.open_ear or time.monotonic() < self.awake_until or self.phrases.called(text) is not None
 
     def _background(self, function, *args):
         """Orders take time (apps, the screen): the events keep flowing meanwhile. One at a time and in the
@@ -598,7 +603,7 @@ class Voice:
         if not self._interrupts(text) and self._over(text):
             self.hush()
             self.open = True
-        opened, self.open = self.open or self.conversation or now < self.awake_until + 1.5, False
+        opened, self.open = self.open or self.open_ear or now < self.awake_until + 1.5, False
         invited, self.invited = held or self.invited and opened, False
         if self.settings["only_me"] and same is not None and same < SAME_VOICE and not invited:
             log.info("Another voice was ignored (%.2f)", same)
@@ -634,7 +639,7 @@ class Voice:
             return self._background(control.keyboard, "type", text + " ")
         if not (held or rest is not None or opened):
             return
-        if self.conversation and rest is None and not invited and not command and len(said.strip(" .,!?…")) < 4:
+        if self.open_ear and rest is None and not invited and not command and len(said.strip(" .,!?…")) < 4:
             return  # a cough or a noise taken for a word
         self.last = said or text
         if not any(c.isalnum() for c in said):

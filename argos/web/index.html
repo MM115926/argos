@@ -110,7 +110,7 @@
     </div>
     <button id="undo" class="icon-button" title="Undo the agent's last edit"><svg class="icon"><use href="#i-undo"/></svg></button>
     <button id="toggle-system" class="ghost" title="CPU, GPU, temperatures, memory and model">System</button>
-    <button id="toggle-voice" class="ghost" title="Voice mode: just talk, with no name and no button"><svg class="icon"><use href="#i-mic"/></svg><span>Voice</span></button>
+    <button id="toggle-voice" class="ghost" title="Voice mode: just talk, with no button"><svg class="icon"><use href="#i-mic"/></svg><span>Voice</span></button>
     <button id="toggle-vision" class="ghost"><svg class="icon"><use href="#i-eye"/></svg>Vision</button>
   </header>
 
@@ -305,7 +305,7 @@
   <label class="toggle"><span><strong>Talk with Argos</strong><small id="voice-about">Everything is recognized and spoken on this PC, without the GPU</small></span><input type="checkbox" id="voice-on"><i></i></label>
   <div id="voice-get" class="setting" hidden><span><strong>Voice models</strong><small id="voice-progress"></small></span><button type="button" id="voice-download" class="ghost">Download</button></div>
   <div id="voice-options" hidden>
-    <label class="toggle"><span><strong>Listen for its name</strong><small>Say "Argos" and what you need. Off: only with the button or the shortcut</small></span><input type="checkbox" data-voice="wake"><i></i></label>
+    <label class="toggle"><span><strong>Listen for its name</strong><small>Say "Argos" and what you need, also in voice mode. Off: voice mode answers everything</small></span><input type="checkbox" data-voice="wake"><i></i></label>
     <label class="toggle"><span><strong>Keep the conversation open</strong><small>After answering it listens a few seconds without its name</small></span><input type="checkbox" data-voice="follow_up"><i></i></label>
     <div class="setting"><span><strong>Read replies aloud</strong></span><select data-voice="speak" aria-label="Read replies aloud"><option value="voice">When I ask by voice</option><option value="always">Always</option><option value="never">Never</option></select></div>
     <div class="setting"><span><strong>Microphone</strong></span><select data-voice="microphone" aria-label="Microphone"></select></div>

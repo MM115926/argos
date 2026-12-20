@@ -163,7 +163,21 @@ class Talking(Base):
         self.voice.question[1] = 0
         until(lambda: self.voice.question is None)
 
+    def test_voice_mode_waits_for_its_name_if_the_user_wants_it(self):
+        self.voice.save({"follow_up": False})
+        self.voice.converse(True)
+        self.assertEqual(self.voice.turn(), "waiting")
+        with mock.patch.object(self.app, "enqueue") as asked:
+            self.hear("Explain this project to me.")
+            asked.assert_not_called()
+            self.hear("Argos, explain this project to me.")
+            asked.assert_called_once_with("explain this project to me.", voice=True)
+            self.voice.save({"wake": False})
+            self.hear("Explain this project to me.")
+            self.assertEqual(asked.call_count, 2)
+
     def test_talking_over_a_reply_silences_it_and_its_own_echo_does_not(self):
+        self.voice.save({"wake": False})
         self.voice.converse(True)
         self.voice._say("The tests pass and I changed two files in the project.")
         self.voice._event("saying", *next(iter(self.voice.speaking.items())))

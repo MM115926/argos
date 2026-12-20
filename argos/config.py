@@ -43,7 +43,7 @@ DEFAULTS = {
     },
     "voice": {
         "enabled": False,
-        "wake": True,  # always listening for its name; off: only with the button or the shortcut
+        "wake": True,  # always listening for its name; off: only with the button, the shortcut or voice mode
         "follow_up": True,  # after answering it listens a moment without its name
         "speak": "voice",  # replies read aloud: to spoken requests, always or never
         "microphone": "",  # empty: the one chosen in Windows
@@ -54,7 +54,7 @@ DEFAULTS = {
         "language": "",  # of the voice; empty: the one Windows is in
         "shortcut": "ctrl+alt+v",
         "only_me": False,
-        "conversation": False,  # voice mode, with no name and no button
+        "conversation": False,  # voice mode, with no button; the name is needed only with "wake"
         "overlay": True,  # the small companion on the screen
     },
     "vision": {

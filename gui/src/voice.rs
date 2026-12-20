@@ -134,7 +134,7 @@ impl App {
         let color = if on { ON_ACCENT } else { TEXT };
         let button = egui::Button::new(RichText::new(if on { "Voice on" } else { "Voice" }).color(color))
             .fill(if on { ACCENT } else { egui::Color32::TRANSPARENT });
-        if ui.add(button).on_hover_text("Voice mode: just talk, with no name and no button").clicked() {
+        if ui.add(button).on_hover_text("Voice mode: just talk, with no button").clicked() {
             self.open_voice();
         }
     }
@@ -144,7 +144,7 @@ impl App {
         let on = self.voice.live["conversation"] == true;
         let mode = text(self.option("animations")).to_owned();
         let (title, words) = if on {
-            self.voice_words().unwrap_or_else(|| ("Getting ready".into(), String::new()))
+            self.voice_words().unwrap_or_else(|| (if self.voice_turn() == "waiting" { "Say \"Argos\"" } else { "Getting ready" }.into(), String::new()))
         } else {
             ("Voice mode is off".into(), String::new())
         };
@@ -334,7 +334,7 @@ impl App {
             return;
         }
         self.voice_switch(ui, "wake", "Listen for its name",
-                          "Say \"Argos\" and what you need. Off: only with the button or the shortcut");
+                          "Say \"Argos\" and what you need, also in voice mode. Off: voice mode answers everything");
         self.voice_switch(ui, "follow_up", "Keep the conversation open",
                           "After answering it listens a few seconds without its name");
         let named = |pairs: &[(&str, &str)]| pairs.iter().map(|(v, l)| (json!(v), (*l).to_owned())).collect::<Vec<_>>();

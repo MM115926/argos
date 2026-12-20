@@ -1432,8 +1432,8 @@ function voiceLive(now) {
   $("#toggle-voice").classList.toggle("on", !!now.conversation);
   $("#toggle-voice span").textContent = now.conversation ? "Voice on" : "Voice";
   $("#voice-mode-switch").textContent = now.conversation ? "Turn off voice mode" : "Turn on voice mode";
-  $("#figure-turn").textContent = now.conversation ? title || "Getting ready" : "Voice mode is off";
-  $("#figure-text").textContent = now.conversation ? words || "" : "";
+  $("#figure-turn").textContent = now.conversation ? title || (now.turn === "waiting" ? 'Say "Argos"' : "Getting ready") : "Voice mode is off";
+  $("#figure-text").textContent = now.conversation && title ? words || "" : "";
   $("#figure-text").classList.toggle("long", (words || "").length > 150);
   $("#voice-hush").hidden = now.turn !== "speaking";
   $("#voice-dictate").textContent = now.dictating ? "Stop" : "Start";
