@@ -101,8 +101,9 @@ const TOOLS = {
   list_dir: ["List folder", "folder"], glob: ["Find files", "search"], grep: ["Search code", "search"],
   run_command: ["Run command", "term"], look: ["Look", "eye"], screen: ["Screenshot", "image"], process: ["Background command", "term"],
   web_search: ["Search the web", "search"], web_fetch: ["Read web page", "file"], computer: ["Mouse and keyboard", "bolt"],
-  task: ["Helper agent", "book"], skill: ["Load skill", "book"],
+  task: ["Helper agent", "book"], skill: ["Load skill", "book"], todo: ["Plan", "check"], clipboard: ["Clipboard", "copy"],
 };
+const TODO_MARKS = { pending: "☐ ", active: "▶ ", done: "☑ " };
 const toolCards = {};
 const openTools = () => state?.app.open_tools !== false;
 
@@ -124,9 +125,12 @@ function fillCard(entry, name, args) {
   const [verb, symbol] = TOOLS[name] || [name, "bolt"];
   entry.symbol.replaceChildren(icon(symbol));
   entry.verb.textContent = verb;
-  entry.target.textContent = args.path || args.pattern || args.name || args.question || args.query || args.url
+  const items = name === "todo" && Array.isArray(args.items) ? args.items.filter((i) => i && i.text) : null;
+  entry.target.textContent = items ? `${items.filter((i) => i.status === "done").length}/${items.length} done`
+    : args.path || args.pattern || args.name || args.question || args.query || args.url
     || args.command || args.prompt || args.action || (args.monitor ? `monitor ${args.monitor}` : "");
-  const blocks = name === "write_file" ? [["", "", args.content]]
+  const blocks = items ? items.map((i) => [i.status === "done" ? "add" : "", TODO_MARKS[i.status] || TODO_MARKS.pending, i.text])
+    : name === "write_file" ? [["", "", args.content]]
     : name === "edit_file" ? [["del", "- ", args.old], ["add", "+ ", args.new]]
     : name === "run_command" ? [["", "", args.command]]
     : Object.entries(args).map(([key, value]) => ["", `${key}: `, typeof value === "object" ? JSON.stringify(value) : value]);
@@ -135,7 +139,7 @@ function fillCard(entry, name, args) {
     String(text).replace(/\n$/, "").split("\n").map((line) => el("span", { class: kind, text: mark + line }))));
   if (atEnd) entry.source.scrollTop = entry.source.scrollHeight;
   // What changes files or runs is shown without having to ask; once, so it can be folded again
-  if (!entry.opened && openTools() && ["write_file", "edit_file", "run_command", "memory"].includes(name))
+  if (!entry.opened && openTools() && ["write_file", "edit_file", "run_command", "memory", "todo"].includes(name))
     entry.card.open = entry.opened = true;
 }
 

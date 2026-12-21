@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 import requests
 
-from . import memory, providers, skills as skills_module
+from . import memory, providers, redact, skills as skills_module
 from .tools import OUTSIDE, SPECS, ToolError, Toolbox
 
 log = logging.getLogger("argos")
@@ -355,7 +355,7 @@ class Agent:
                      "orb": self.orb and self.config.data["voice"]["enabled"],
                      "point": self.overlay and (self.vision or box.sees)}
         available["computer"] = box.sees or bool(self.vision)  # without sight, the text on the screen gives the places
-        available["task"] = available["memory"] = not self.helper
+        available["task"] = available["memory"] = available["todo"] = not self.helper
         if box.sandboxed:
             available.update(dict.fromkeys(OUTSIDE, False))
         specs = [s for s in SPECS if available.get(s["name"], True)]
@@ -416,7 +416,9 @@ class Agent:
                 # Never ask for more than is left: servers refuse the whole request
                 room = context - int(estimate * self.ratio) - 512
                 limit = max(256, min(32000 if local else max_tokens, room))
-                stream = providers.stream(profile, system, history, specs, limit)
+                sent = redact.messages(history) if self._hides(profile) else history
+                stream = providers.stream(profile, redact.hide(system) if sent is not history else system,
+                                          sent, specs, limit)
                 speed = _Speed()
                 try:
                     for kind, value in stream:
@@ -525,6 +527,8 @@ class Agent:
                             for m in self.messages[self.summarized:omitted])
             request = (f"{SUMMARY}\n\nEarlier summary:\n{self.summary or '(none)'}\n\n"
                        f"Session:\n{old[-profile['context']:]}")
+            if self._hides(profile):
+                request = redact.hide(request)
             try:
                 for kind, value in providers.stream(profile, "You summarize accurately.",
                                                     [{"role": "user", "content": request}], (), 2048):
@@ -536,6 +540,9 @@ class Agent:
             history[0]["content"] = (f"[Summary of the earlier conversation; recall searches all of it]\n"
                                      f"{self.summary}\n\n"
                                      f"{history[0]['content']}")
+
+    def _hides(self, profile):
+        return self.config.data["app"].get("hide_secrets", True) and redact.remote(profile["url"])
 
     def _task(self, prompt, emit, ask):
         helper = Agent(self.config, self.skills, self.vision, self.server, self.mcp, self.processes, helper=True)
@@ -559,6 +566,11 @@ class Agent:
             return "Cancelled by the user", [], False
         emit({"type": "tool", "id": call["id"], "name": name, "args": _short(args)})
         try:
+            if name in ("write_file", "edit_file"):  # only into files on this PC, never out of it
+                args = redact.restore(args)
+                if any(isinstance(v, str) and redact.MARK.search(v) for v in args.values()):
+                    raise ToolError("Not done: the text holds a secret mark from an earlier session, which "
+                                    "can no longer be undone. Ask the user for the value or leave that part out.")
             forced = "_invalid" not in args and box.forced(name, args)  # risky: asked even in free mode
             if "_invalid" not in args and (forced or box.needs_permission(name, args)
                                            and not self.config.data["free_mode"] and name not in self.always):

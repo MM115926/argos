@@ -329,6 +329,7 @@
   <label class="toggle"><span><strong>Enter sends</strong><small>Otherwise Ctrl+Enter sends</small></span><input type="checkbox" data-app="enter_sends"><i></i></label>
   <h3>Agent</h3>
   <div class="setting"><span><strong>Maximum steps</strong><small>Tool rounds before the agent pauses; 0 = no limit</small></span><input type="number" data-app="step_limit" min="0" max="100000" aria-label="Maximum steps"></div>
+  <label class="toggle"><span><strong>Hide secrets from cloud models</strong><small>API keys, tokens, private keys and card numbers are masked before they leave this PC; files still get the real value</small></span><input type="checkbox" data-app="hide_secrets"><i></i></label>
   <div class="custom">
     <span><strong>Custom instructions</strong><small>Markdown added to every chat, in any folder</small></span>
     <textarea id="instructions" rows="7" maxlength="20000" aria-label="Custom instructions" placeholder="# How I want you to work"></textarea>

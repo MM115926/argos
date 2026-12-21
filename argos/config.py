@@ -40,6 +40,7 @@ DEFAULTS = {
         # A new name: the old max_steps saved 50 for everyone, chosen or not
         "phone": False,  # access from a phone on the same network
         "step_limit": 0,  # tool rounds before the agent pauses; 0 = no limit
+        "hide_secrets": True,  # keys, tokens and card numbers never go to a model on another computer
     },
     "voice": {
         "enabled": False,

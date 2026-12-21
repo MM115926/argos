@@ -19,7 +19,7 @@ from pathlib import Path
 from unittest import mock
 
 from argos import memory, applog, control, desktop, documents, hub, local, mcp, providers, sandbox, screen, skills, uia, vision
-from argos import remote, web_tools
+from argos import redact, remote, web_tools
 import requests
 from argos import agent as agent_module
 from argos.agent import Agent, fit
@@ -1923,6 +1923,85 @@ class Desktop(Base):
 
     def test_shortcut_is_created(self):
         self.assertTrue(Path(desktop.create_shortcut(self.work)).is_file())
+
+
+class HiddenSecrets(Base):
+    KEY = "sk-ant-" + "api03-" + "Zx9" * 12  # built here so no scanner takes the test for a leak
+
+    def setUp(self):
+        super().setUp()
+        self.fake = FakeModel()
+        self.addCleanup(self.fake.close)
+        self.config.save_profile({"name": "fake", "type": "openai", "url": self.fake.url, "context": 8000})
+        self.config.data["active"] = "fake"
+        self.events = []
+
+    def test_marks_keys_and_cards_but_not_plain_numbers(self):
+        text = f"key={self.KEY} card 4111 1111 1111 1111 order 1234 5678 9012 3456 id 4111111111111111"
+        hidden = redact.hide(text)
+        self.assertNotIn(self.KEY, hidden)
+        self.assertNotIn("4111 1111 1111 1111", hidden)
+        self.assertIn("1234 5678 9012 3456", hidden)  # fails the Luhn check: not a card
+        self.assertIn("4111111111111111", hidden)
+        self.assertEqual(redact.restore({"content": hidden})["content"], text)
+
+    def test_only_models_on_other_computers(self):
+        for url, far in (("http://localhost:8080", False), ("http://127.0.0.1:1234/v1", False),
+                         ("http://192.168.1.20:11434", False), ("https://api.anthropic.com", True),
+                         ("https://api.openai.com/v1", True)):
+            self.assertEqual(redact.remote(url), far, url)
+
+    def test_cloud_model_never_sees_the_key_and_the_file_gets_it(self):
+        (self.work / ".env").write_text(f"KEY={self.KEY}\n")
+        self.config.data["free_mode"] = True
+        self.fake.openai(calls=[("read_file", {"path": ".env"})])
+        self.fake.openai(calls=[("edit_file", {"path": ".env", "old": "KEY=", "new": "API_KEY="})])
+        self.fake.openai("Done.")
+        with mock.patch.object(redact, "remote", return_value=True):
+            agent = Agent(self.config, self.skills)
+            agent.run("rename the key", [], self.events.append, lambda *a: "allow")
+            seen = json.dumps([body for _, _, body in self.fake.requests])
+            self.assertNotIn(self.KEY, seen)
+            self.assertIn("[hidden secret", seen)
+            # The model copies the mark into a file: the real key is written
+            mark = redact.hide(self.KEY)
+            self.fake.openai(calls=[("write_file", {"path": "copy.txt", "content": f"K={mark}"})])
+            self.fake.openai("Done.")
+            agent.run("copy it", [], self.events.append, lambda *a: "allow")
+        self.assertEqual((self.work / ".env").read_text(), f"API_KEY={self.KEY}\n")
+        self.assertEqual((self.work / "copy.txt").read_text(), f"K={self.KEY}")
+
+    def test_off_sends_everything(self):
+        self.config.data["app"]["hide_secrets"] = False
+        self.fake.openai(f"Your key is {self.KEY}")
+        with mock.patch.object(redact, "remote", return_value=True):
+            Agent(self.config, self.skills).run(f"use {self.KEY}", [], self.events.append, lambda *a: "allow")
+        self.assertIn(self.KEY, json.dumps(self.fake.requests[0][2]))
+
+    def test_unknown_mark_is_not_written(self):
+        self.config.data["free_mode"] = True
+        self.fake.openai(calls=[("write_file", {"path": "x.txt", "content": "[hidden secret 0123456789]"})])
+        self.fake.openai("Done.")
+        agent = Agent(self.config, self.skills)
+        agent.run("write", [], self.events.append, lambda *a: "allow")
+        self.assertFalse((self.work / "x.txt").exists())
+        self.assertIn("earlier session", agent.messages[2]["content"])
+
+
+class TodoList(Base):
+    def test_checklist(self):
+        text = self.box.run("todo", {"items": [{"text": "Read", "status": "done"}, {"text": "Fix", "status": "active"},
+                                               {"text": "Test"}]})[0]
+        self.assertEqual(text, "1/3 done\n[x] Read\n[>] Fix\n[ ] Test")
+        self.assertFalse(self.box.needs_permission("todo", {}))
+        for bad in ([{"text": "a", "status": "active"}, {"text": "b", "status": "active"}],
+                    [{"text": "a", "status": "later"}], [{"status": "done"}], "a"):
+            with self.assertRaises(ToolError):
+                self.box.run("todo", {"items": bad})
+
+    def test_clipboard_asks_and_is_off_in_the_sandbox(self):
+        self.assertTrue(self.box.needs_permission("clipboard", {"action": "read"}))
+        self.assertIn("clipboard", agent_module.OUTSIDE)
 
 
 if __name__ == "__main__":
