@@ -62,6 +62,8 @@ class App:
         self.reminders = Reminders(config.home, self.remind)
         self.new_chat()
         self.voice = voice_module.Voice(self)
+        # The n8n of this PC, if it is the one set up, is ready by the time the model needs it
+        threading.Thread(target=n8n.ensure_running, args=(config.n8n(),), daemon=True).start()
 
     def remind(self, text):
         self.notices = [*self.notices[-19:], {"id": uuid.uuid4().hex[:8], "text": text, "time": time.time()}]

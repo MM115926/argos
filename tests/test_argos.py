@@ -2240,6 +2240,8 @@ class FakeN8n:
                 body = json.loads(self.rfile.read(size)) if size else None
                 fake.seen.append((self.command, self.path, body))
                 path = self.path.split("?")[0]
+                if path == "/healthz":
+                    return self.answer(200, {"status": "ok"})
                 if path.startswith("/webhook/"):
                     return self.answer(200, {"got": body, "path": path})
                 if self.headers.get("X-N8N-API-KEY") != key:
@@ -2413,6 +2415,33 @@ class N8nWorkflows(Base):
         with self.assertRaisesRegex(ToolError, "refused the API key"):
             wrong.run("n8n", {"action": "list"})
 
+    def test_starts_the_n8n_of_this_pc_when_closed(self):
+        from argos import n8n
+        install = Path(self.install)
+        (install / "node_modules" / "n8n" / "bin").mkdir(parents=True)
+        (install / "node_modules" / "n8n" / "bin" / "n8n").write_text("")
+        (install / "node_modules" / ".bin").mkdir()
+        (install / "node_modules" / ".bin" / "node.exe").write_text("")
+        closed = {**self.settings, "url": "http://localhost:5999"}
+        answers = iter([False, False, False, True])
+        with mock.patch.object(n8n, "alive", side_effect=lambda url, timeout=2: next(answers)), \
+                mock.patch.object(n8n.subprocess, "Popen") as start, mock.patch.object(n8n.time, "sleep"):
+            self.assertTrue(n8n.ensure_running(closed))
+        command, options = start.call_args
+        self.assertEqual(command[0][1:], [str(install / "node_modules" / "n8n" / "bin" / "n8n"), "start"])
+        self.assertTrue(command[0][0].endswith("node.exe"))  # its own Node, not the one on PATH
+        self.assertEqual(options["env"]["N8N_PORT"], "5999")
+        self.assertTrue(options["creationflags"] & subprocess.CREATE_NO_WINDOW)
+        with mock.patch.object(n8n.subprocess, "Popen") as start:
+            self.assertTrue(n8n.ensure_running({**closed, "url": "https://me.app.n8n.cloud"}))  # not ours
+            self.assertTrue(n8n.ensure_running(self.settings))  # already answering
+            with mock.patch.object(n8n, "installs", return_value=[]):
+                self.assertFalse(n8n.ensure_running(closed, wait=0))
+            start.assert_not_called()
+        box = Toolbox(self.work, self.config.home, self.skills, n8n_settings={**closed, "folder": ""})
+        with mock.patch.object(n8n, "installs", return_value=[]), self.assertRaisesRegex(ToolError, "not answering"):
+            box.run("n8n", {"action": "list"})
+
     def test_key_is_sealed_and_stays_with_its_address(self):
         self.config.save_n8n(self.fake.url, "secret-key")
         self.assertNotIn("secret-key", self.config.path.read_text(encoding="utf-8"))
@@ -2426,6 +2455,19 @@ class N8nWorkflows(Base):
         self.addCleanup(app.close)
         app.action("/api/settings", {"n8n": {"url": self.fake.url, "key": "secret-key"}})
         self.assertEqual(app.action("/api/n8n/check", {}), {"workflows": 0})
+
+
+class PointPlaces(unittest.TestCase):
+    def test_an_area_is_drawn_around_its_middle(self):
+        from argos import guide
+        with mock.patch.object(guide.screen, "monitors", return_value=[(0, 0, 1920, 1080), (-2560, -293, 0, 1307)]):
+            places = guide.Places()
+        # What a model gave for n8n's Execute button: the same point it clicks
+        self.assertEqual(places.box({"x": 1008, "y": 1008, "width": 200, "height": 60}, 1), (908, 978, 200, 60))
+        # Near an edge it stays on its monitor instead of spilling over
+        self.assertEqual(places.box({"x": 1900, "y": 1070, "width": 200, "height": 60}, 1), (1720, 1020, 200, 60))
+        # A bigger monitor's screenshot is scaled down to 1920: its pixels are scaled back up
+        self.assertEqual(places.box({"x": 960, "y": 600, "width": 300, "height": 90}, 2), (-1480, 447, 400, 120))
 
 
 class TodoList(Base):

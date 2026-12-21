@@ -792,7 +792,7 @@ class Guide(Base):
             self.toolbox.run("point", {"monitor": 1, "x": 100, "y": 50, "width": 40, "height": 10, "text": "Here"})
             touched.assert_not_called()
         self.assertEqual((self.sent[0][0], self.sent[0][1]["box"], self.sent[0][1]["text"], self.sent[0][1]["number"]),
-                         ("mark", (200, 100, 80, 20), "Here", 1))
+                         ("mark", (160, 90, 80, 20), "Here", 1))  # around its middle, at twice the size
         item = {"name": "Save", "type": "Button", "x": 5, "y": 5, "box": (1, 2, 30, 10)}
         with mock.patch("argos.uia.foreground"), mock.patch("argos.uia.controls", return_value=[item]):
             self.toolbox.run("point", {"name": "save", "shape": "box"})
@@ -826,7 +826,7 @@ class Guide(Base):
             second[1]()
             marks = [order[1] for order in self.sent if order[0] == "mark"]
             self.assertEqual([m["shape"] for m in marks], ["circle", "arrow", "draw"])
-            self.assertEqual((marks[1]["source"], marks[1]["box"], marks[1]["color"]), ((1, 2, 30, 10), (10, 20, 30, 40), (255, 92, 158)))
+            self.assertEqual((marks[1]["source"], marks[1]["box"], marks[1]["color"]), ((1, 2, 30, 10), (0, 0, 30, 40), (255, 92, 158)))  # its middle is near the corner: kept on the monitor
             ended(True)
             self.assertEqual(self.sent[-1], ("linger", overlay.LINGERS))
             count = len(self.sent)

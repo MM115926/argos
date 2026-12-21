@@ -37,11 +37,17 @@ class Places:
             return tuple(uia.find(self._controls(uia.foreground()), str(args["name"]), args.get("amount") or None)["box"])
         if "x" not in args or "y" not in args:
             raise ValueError("Say where: the name of a control, or monitor, x and y")
-        left, top = self.point(args, monitor)
+        x, y = self.point(args, monitor)
         edges = self.monitors[monitor - 1]
         scale = max(max(edges[2] - edges[0], edges[3] - edges[1]) / screen.MAX_SIDE, 1)
         width, height = round(int(args.get("width") or 0) * scale), round(int(args.get("height") or 0) * scale)
-        return (left, top, width, height) if width and height else self.snap(left, top, edges)
+        if not (width and height):
+            return self.snap(x, y, edges)
+        # x and y are the middle, as in a click: models give the same point for both. Kept on its monitor.
+        width, height = min(width, edges[2] - edges[0]), min(height, edges[3] - edges[1])
+        left = min(max(x - width // 2, edges[0]), edges[2] - width)
+        top = min(max(y - height // 2, edges[1]), edges[3] - height)
+        return left, top, width, height
 
     def snap(self, x, y, edges):
         """A bare point is meant for the control under it: the drawing goes around the whole of it."""

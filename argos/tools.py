@@ -88,7 +88,7 @@ SPECS = [
           "shape: arrow, from: {name: \"Run\"}, x: 300, y: 420, width: 500, height: 60}]. "
           "shape: circle, box, arrow (to the place, or from one thing to another), underline, cross, or draw with points. "
           "Where: name, the exact name of a control of the active window, or x and y in screenshot pixels with width "
-          "and height to surround an area (x and y are then its top left corner); without a size it surrounds the control at that point. "
+          "and height to surround an area (x and y are then its middle, the same point you would click); without a size it surrounds the control at that point. "
           "Earlier drawings stay, dimmed; clear: true in a step removes them. "
           "For something the user has to do, use wait: true with one thing to click: it ends when they have clicked "
           "there, and you can look at the screen and explain the next one. "

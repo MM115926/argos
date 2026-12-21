@@ -8,6 +8,9 @@ import json
 import os
 import re
 import shutil
+import subprocess
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -26,6 +29,8 @@ AI_KINDS = ("ai_languageModel", "ai_memory", "ai_tool", "ai_outputParser", "ai_e
             "ai_document", "ai_textSplitter", "ai_retriever")
 WIRE = re.compile(r"^\s*(.+?)(?::(\w+))?\s*-(?:\[(\w+)\])?>\s*(.+?)(?::(\d+))?\s*$")
 WRITES = {"create", "update", "activate", "deactivate", "delete", "run"}
+LOCAL = ("localhost", "127.0.0.1", "::1")
+_starting = threading.Lock()
 
 
 class N8nError(Exception):
@@ -70,6 +75,59 @@ def catalogue(home, folder=""):
     if known:  # not found yet: looked for again next time, once n8n may be installed
         _loaded[str(path)] = known
     return known
+
+
+def alive(url, timeout=2):
+    try:
+        with urllib.request.urlopen(f"{url.rstrip('/')}/healthz", timeout=timeout) as response:
+            return response.status == 200
+    except (urllib.error.URLError, OSError, ValueError):
+        return False
+
+
+def program(folder=""):
+    """(node, n8n's script, install folder) of an n8n on this PC, or None. Its own Node first: n8n 2 needs 24."""
+    for root in installs(folder):
+        script = root / "node_modules" / "n8n" / "bin" / "n8n"
+        if script.exists():
+            own = root / "node_modules" / ".bin" / "node.exe"
+            node = str(own) if own.exists() else shutil.which("node")
+            if node:
+                return node, script, root
+    return None
+
+
+def ensure_running(settings, wait=90):
+    """When n8n's address is on this PC and nothing answers there, start the installed n8n, without a
+    window, and wait for it. It keeps running after Argos closes. True once it answers."""
+    url = str(settings.get("url") or "")
+    address = urllib.parse.urlsplit(url)
+    if not url or address.hostname not in LOCAL:
+        return True  # another machine: nothing to start from here
+    if alive(url):
+        return True
+    with _starting:  # Argos starting and a tool call at once: one n8n
+        if alive(url):
+            return True
+        found = program(settings.get("folder", ""))
+        if not found:
+            return False
+        node, script, root = found
+        env = {**os.environ, "N8N_PORT": str(address.port or 5678), "N8N_DIAGNOSTICS_ENABLED": "false",
+               "N8N_VERSION_NOTIFICATIONS_ENABLED": "false", "N8N_SECURE_COOKIE": "false",
+               "PATH": str(Path(node).parent) + os.pathsep + os.environ.get("PATH", "")}
+        log = Path(settings["home"]) / "n8n.log" if settings.get("home") else None
+        with open(log, "ab") if log else open(os.devnull, "wb") as out:
+            subprocess.Popen([node, str(script), "start"], cwd=root, env=env, stdin=subprocess.DEVNULL,
+                             stdout=out, stderr=subprocess.STDOUT,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                             | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+        end = time.monotonic() + wait
+        while time.monotonic() < end:
+            if alive(url):
+                return True
+            time.sleep(1)
+        return False
 
 
 def _latest(entry):
@@ -416,6 +474,9 @@ def run_tool(settings, args):
         if action == "nodes":
             return find_nodes(known, args.get("query"))
         return node_help(known, args.get("type") or "", str(args.get("resource") or ""), str(args.get("operation") or ""))
+    if not ensure_running(settings):
+        raise N8nError(f"n8n is not answering at {settings.get('url')}, and no n8n installed on this PC was found to "
+                       "start (npm install -g n8n, or set its folder in config.json under n8n.folder)")
     client = Client(settings.get("url"), settings.get("key"))
     number = str(args.get("id") or "").strip()
     if action in ("get", "update", "activate", "deactivate", "delete", "run") and not number:
@@ -488,4 +549,6 @@ def _run(client, workflow, data):
 
 def check(settings):
     """For the Settings test: how many workflows the key can see."""
+    if not ensure_running(settings):
+        raise N8nError(f"n8n is not answering at {settings.get('url')} and no n8n was found on this PC to start")
     return len(Client(settings.get("url"), settings.get("key"), timeout=10).workflows())

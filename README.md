@@ -122,7 +122,7 @@ Then ask for what you want ("every morning, fetch these three feeds, keep what m
 
 Reading workflows and executions needs no permission. Creating, changing, activating, deleting and running a workflow asks first. Credentials are never filled in by Argos: pick them in the n8n editor, whose link Argos gives you.
 
-To run n8n on this PC: `npx n8n` (Node.js 24 or later for n8n 2.x), then open `http://localhost:5678` and create the owner account.
+To run n8n on this PC: `npm install -g n8n` (Node.js 24 or later for n8n 2.x), then open `http://localhost:5678` and create the owner account. When the address set in Argos is on this PC and n8n is closed, Argos starts it without a window, when Argos opens and before using it; it keeps running after Argos closes, and its log is `n8n.log` in the data folder.
 
 ## Tests
 
