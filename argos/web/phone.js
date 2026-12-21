@@ -116,6 +116,12 @@ function show(event) {
     if ((event.images || []).length) entry.node.open = true;
   } else if (event.type === "permission") {
     const answerWith = (decision) => () => api("/api/permission", { id: event.id, decision }).catch(fail);
+    if (event.tool === "ask_user") {
+      log.append(el("div", { class: "permission", "data-id": event.id }, el("strong", { text: event.preview }),
+        el("div", {}, ...(event.options || []).map((option) =>
+          el("button", { type: "button", text: option, onclick: answerWith(option) })))));
+      return;
+    }
     log.append(el("div", { class: "permission", "data-id": event.id },
       el("strong", { text: `Allow ${event.tool}?` }), el("pre", { text: event.preview }),
       el("div", {}, el("button", { type: "button", text: "Deny", onclick: answerWith("deny") }),

@@ -1,6 +1,7 @@
 //! The window's layout, the header, the empty screen and the composer.
 
 use eframe::egui::{self, Color32, Margin, RichText, Sense, Ui};
+use serde_json::json;
 
 use crate::app::{duration, text, texture, App, Rename};
 use crate::theme::*;
@@ -268,6 +269,7 @@ impl App {
             wanted && i.consume_key(if enter_sends { egui::Modifiers::NONE } else { egui::Modifiers::CTRL },
                                     egui::Key::Enter)
         });
+        let mut plan = focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab));
         self.draw_voice_bar(ui);
         frame(SURFACE, line, 16, 6).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -277,7 +279,8 @@ impl App {
                 let field = ui.add(egui::TextEdit::multiline(&mut self.input).id(id).frame(false).desired_rows(1)
                     .desired_width(f32::INFINITY).margin(Margin::symmetric(10, 8))
                     .font(egui::FontId::proportional(14.0))
-                    .hint_text("Ask anything, or type /skill…"));
+                    .hint_text(if self.planning { "Describe the task: Argos looks and proposes a plan first" }
+                               else { "Ask anything, or type /skill…" }));
                 if self.focus_input {
                     field.request_focus();
                     self.focus_input = false;
@@ -287,6 +290,11 @@ impl App {
                 if icon_button(ui, icon::IMAGE, "Attach images, video or documents").clicked() {
                     self.pick_files();
                 }
+                let (fill, color) = if self.planning { (soft_fill(ACCENT), ACCENT) } else { (Color32::TRANSPARENT, DIM) };
+                let button = egui::Button::new(RichText::new("Plan").size(12.0).color(color)).fill(fill)
+                    .stroke(egui::Stroke::new(1.0, if self.planning { ACCENT } else { LINE })).corner_radius(8);
+                plan |= ui.add(button).on_hover_text("Plan mode: it only looks and proposes a plan; nothing changes \
+                                                       until you approve it (Shift+Tab)").clicked();
                 if enter_sends && !narrow {
                     for (key, what) in [("Enter", "send"), ("Shift Enter", "new line")] {
                         kbd(ui, key);
@@ -312,6 +320,12 @@ impl App {
         });
         if send {
             self.submit();
+        }
+        if plan {
+            self.planning = !self.planning;
+            self.send_then("/api/plan", json!({"on": self.planning}), |app, reply| {
+                app.planning = reply["planning"] == true;
+            });
         }
     }
 

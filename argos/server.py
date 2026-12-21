@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from .remote import Feed, Remote
-from . import __version__, applog, desktop, documents, local, mcp, memory, overlay, providers, sandbox, shapes, system, vision as vision_module
+from . import __version__, applog, commands, desktop, hooks, documents, local, mcp, memory, overlay, providers, sandbox, shapes, system, vision as vision_module
 from . import voice as voice_module
 from .agent import Agent
 from .config import seal
@@ -226,6 +226,8 @@ class App:
             "vision": self.vision.status() if self.vision else None,
             "voice": self.voice.status(),
             "busy": self.busy.locked(),
+            "planning": self.agent.planning,
+            "commands": commands.listing(self.config.home, self.config.data["workspace"]),
             "app": {**self.config.data["app"], "start_with_windows": desktop.autostart_enabled(),
                     "version": __version__, "data_folder": str(self.config.home)},
         }
@@ -265,6 +267,19 @@ class App:
             desktop.edit_file(self.mcp.path)
         elif path == "/api/system/folder":
             desktop.open_folder(config.home)
+        elif path == "/api/system/hooks":
+            file = hooks.path(config.home)
+            if not file.exists():
+                file.write_text(hooks.EXAMPLE, encoding="utf-8")
+            desktop.edit_file(file)
+        elif path == "/api/system/commands":
+            folder = config.home / "commands"
+            if not folder.is_dir():
+                folder.mkdir()
+                (folder / "review.md").write_text(
+                    "---\ndescription: Review what changed for bugs\n---\nReview the uncommitted changes in this "
+                    "project (git diff) for real bugs. $ARGUMENTS\n", encoding="utf-8")
+            desktop.open_folder(folder)
         elif path == "/api/system/shortcut":
             return {"path": desktop.create_shortcut()}
         elif path == "/api/system/quit":
@@ -281,12 +296,42 @@ class App:
         elif path == "/api/permission":
             waiting = self.pending.get(body["id"])
             if waiting:
-                waiting[1] = body["decision"]
+                waiting[1] = str(body["decision"])[:2000]  # a word for permissions, the answer for ask_user
                 waiting[0].set()
+        elif path == "/api/plan":
+            self.agent.planning = body.get("on") is True
+            return {"planning": self.agent.planning}
+        elif path == "/api/rules/remove":
+            rules = config.data["allow_rules"]
+            config.data["allow_rules"] = [r for i, r in enumerate(rules) if i != int(body["index"])]
+            config.save()
         elif path == "/api/stop":
             self.stop()
         elif path == "/api/background":
             self.agent.detach.set()
+        elif path == "/api/chat/rewind":
+            if self.busy.locked():
+                raise ValueError("Wait for the reply to finish or stop it")
+            messages = self.agent.messages
+            mine = [i for i, m in enumerate(messages) if m["role"] == "user" and not m.get("auto")]
+            if "index" in body:
+                index = int(body["index"])
+            else:  # a window that drew the message itself knows its time only roughly: then by its words
+                index = next((i for i in mine if messages[i].get("time") == body.get("time")), None)
+                if index is None:
+                    index = next((i for i in reversed(mine) if messages[i]["content"] == body.get("text")), -1)
+            if not 0 <= index < len(messages) or messages[index]["role"] != "user" or messages[index].get("auto"):
+                raise ValueError("That is not one of your messages")
+            restored = 0
+            if body.get("files", True) and messages[index].get("time"):
+                restored = Backups(config.home / "backups").rewind(self.chat_id, messages[index]["time"])
+            text = messages[index]["content"]
+            del messages[index:]
+            self.agent.summary, self.agent.summarized = "", 0  # it summarized what is gone
+            self.save_chat()
+            if not messages:
+                (self.chats / f"{self.chat_id}.json").unlink(missing_ok=True)
+            return {"text": text, "restored": restored}
         elif path == "/api/undo":
             return {"message": Backups(config.home / "backups").undo()}
         elif path == "/api/chat/rename":
@@ -436,6 +481,10 @@ class App:
             data["sandbox"] = body["sandbox"] is True
             self.stop_processes()  # commands started outside must not survive into the sandbox
             self.agent.always.clear()
+        if "fallback" in body:
+            if body["fallback"] and body["fallback"] not in [p["name"] for p in data["profiles"]]:
+                raise ValueError("Unknown model")
+            data["fallback"] = str(body["fallback"] or "")
         if "free_mode" in body:
             data["free_mode"] = body["free_mode"] is True
             self.agent.always.clear()
@@ -467,10 +516,11 @@ class App:
         events.put({"type": "user", "run": run, "text": str(body.get("text", "")).strip()[:4000],
                     "time": time.time(), **({"voice": True} if body.get("voice") else {})})
 
-        def ask(call_id, tool, preview):
+        def ask(call_id, tool, preview, rule="", options=None):
             waiting = [threading.Event(), "deny"]
             self.pending[call_id] = waiting
-            events.put({"type": "permission", "id": call_id, "tool": tool, "preview": preview})
+            events.put({"type": "permission", "id": call_id, "tool": tool, "preview": preview,
+                        **({"rule": rule} if rule else {}), **({"options": options} if options is not None else {})})
             while not waiting[0].wait(0.2) and not agent.cancel.is_set():
                 pass
             self.pending.pop(call_id, None)

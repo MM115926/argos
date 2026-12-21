@@ -117,6 +117,9 @@ main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .badge .icon { width: 13px; height: 13px; }
 .badge.free { border-color: var(--bad); color: var(--bad); background: var(--bad-soft); }
 #worked { font-size: 11px; color: var(--soft); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.msg.user { position: relative; }
+.msg.user .rewind { position: absolute; left: -34px; top: 4px; opacity: 0; transition: opacity .15s; }
+.msg.user:hover .rewind, .msg.user .rewind:focus-visible { opacity: 1; }
 .msg.user .when { display: block; margin-top: 3px; font-size: 10px; color: var(--dim); text-align: right; }
 .custom { display: flex; flex-direction: column; gap: 6px; padding: 8px 0; }
 .custom > span { display: flex; flex-direction: column; }
@@ -190,6 +193,9 @@ pre:empty { display: none; }
 .permission .hunk { color: var(--dim); }
 .permission > footer { display: flex; gap: 8px; padding: 10px 14px; }
 .permission > footer .danger { margin-left: auto; }
+.permission > footer.choices { flex-wrap: wrap; padding-bottom: 0; }
+.permission > footer input { flex: 1; }
+.permission .plan-text { border-block: 1px solid var(--line); padding: 4px 14px; max-height: 50vh; overflow: auto; }
 
 .notice { margin-bottom: 12px; padding: 0 2px; color: var(--dim); font-size: 12px; white-space: pre-wrap; }
 .notice.error { padding: 10px 14px; border: 1px solid #ec6a7355; border-radius: var(--radius); background: var(--bad-soft); color: #f6a7ad; }
@@ -246,6 +252,8 @@ pre:empty { display: none; }
 #input { display: block; border: 0; background: none; box-shadow: none; resize: none; padding: 8px 10px; max-height: 220px; font-size: 14px; }
 .actions { display: flex; align-items: center; gap: 8px; padding: 0 2px; }
 .hint { flex: 1; font-size: 11px; color: var(--dim); }
+.plan { min-height: 28px; padding: 0 10px; font-size: 12px; color: var(--dim); border-radius: 8px; }
+.plan[aria-pressed="true"] { color: var(--accent); background: var(--accent-soft); border-color: var(--accent); }
 .hint kbd { margin-left: 6px; }
 #send, #stop { width: 32px; min-height: 32px; padding: 0; border-radius: 10px; border: 0; background: var(--accent); color: var(--on-accent); }
 #send svg { stroke-width: 2.3; }

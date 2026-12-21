@@ -47,6 +47,7 @@ pub mod icon {
     pub const SHIELD: &str = "\u{EA18}";
     pub const BOLT: &str = "\u{E945}";
     pub const MIC: &str = "\u{E720}";
+    pub const COPY: &str = "\u{E8C8}";
 }
 
 pub fn install(ctx: &egui::Context) {

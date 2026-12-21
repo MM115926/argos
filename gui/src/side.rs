@@ -55,7 +55,6 @@ impl App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if icon_button(ui, icon::COG, "Settings").clicked() {
                         self.settings.open = true;
-                        self.settings.editing_memory = [false; 2];
                         self.refresh();
                     }
                     let logs = icon_button(ui, icon::LOGS, "Logs");

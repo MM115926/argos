@@ -1,2 +1,2 @@
 """Argos: coding and vision agent for local or API models."""
-__version__ = "0.14.0"
+__version__ = "0.15.0"

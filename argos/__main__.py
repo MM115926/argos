@@ -49,9 +49,20 @@ def main():
     parser.add_argument("--no-window", action="store_true", help="do not open a window")
     parser.add_argument("--no-vision", action="store_true", help="no camera or detectors")
     parser.add_argument("--startup", action="store_true", help="launched by Windows at sign-in")
+    parser.add_argument("-p", "--prompt", help="answer this in the terminal and exit, without a window")
+    parser.add_argument("--allow", action="store_true", help="with -p: let it write, run and browse without asking")
+    parser.add_argument("--model", default="", help="with -p: the model to use, by its name in Argos")
+    parser.add_argument("--folder", default="", help="with -p: the working folder (default: the one in Settings)")
+    parser.add_argument("--quiet", action="store_true", help="with -p: only the answer, not the steps")
     args = parser.parse_args()
 
     config = Config()
+    if args.prompt is not None:
+        from . import headless
+
+        prompt = sys.stdin.read() if args.prompt == "-" else args.prompt
+        applog.setup(config.home)
+        sys.exit(headless.run(config, prompt, args.allow, args.model, args.folder, args.quiet))
     runtime = config.home / "runtime.json"
     existing = running_instance(runtime)
     if existing:

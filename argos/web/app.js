@@ -101,7 +101,13 @@ const TOOLS = {
   list_dir: ["List folder", "folder"], glob: ["Find files", "search"], grep: ["Search code", "search"],
   run_command: ["Run command", "term"], look: ["Look", "eye"], screen: ["Screenshot", "image"], process: ["Background command", "term"],
   web_search: ["Search the web", "search"], web_fetch: ["Read web page", "file"], computer: ["Mouse and keyboard", "bolt"],
-  task: ["Helper agent", "book"], skill: ["Load skill", "book"], todo: ["Plan", "check"], clipboard: ["Clipboard", "copy"],
+  task: ["Helper agent", "book"], skill: ["Load skill", "book"], todo: ["Checklist", "check"], propose_plan: ["Proposed plan", "check"], ask_user: ["Question", "book"], clipboard: ["Clipboard", "copy"],
+};
+const MD = {
+  instructions: { title: "Custom instructions", about: "Markdown added to every chat, in any folder", limit: 20000,
+    placeholder: "# How I want you to work" },
+  global: { title: "Memory", about: "What Argos keeps for every chat; it writes here by itself", limit: 6000, placeholder: "- " },
+  chat: { title: "Memory of this chat", about: "Only the open conversation", limit: 6000, placeholder: "- " },
 };
 const TODO_MARKS = { pending: "☐ ", active: "▶ ", done: "☑ " };
 const toolCards = {};
@@ -210,11 +216,49 @@ function permission(event) {
     process: "controlling this background command", web_search: "searching the web for this", web_fetch: "reading this web page",
     computer: "using the mouse and keyboard" }[event.tool]
     || (event.tool.startsWith("mcp__") ? "using this MCP tool" : "reading outside the working folder");
+  if (event.tool === "ask_user") {
+    const reply = (text) => safe(async () => {
+      if (!text.trim()) return;
+      await api("/api/permission", { id: event.id, decision: text.trim() });
+      box.remove();
+    });
+    const other = el("input", { type: "text", placeholder: "Or write your own answer", "aria-label": "Your answer" });
+    other.addEventListener("keydown", (e) => e.key === "Enter" && reply(other.value)());
+    const box = el("div", { class: "permission", "data-id": event.id },
+      el("header", {}, icon("book"), event.preview),
+      el("footer", { class: "choices" }, ...(event.options || []).map((option) =>
+        el("button", { text: option, onclick: reply(option) }))),
+      el("footer", {}, other, el("button", { class: "primary", text: "Answer", onclick: () => reply(other.value)() }),
+        el("button", { class: "ghost danger", text: "Skip", onclick: reply("deny") })));
+    add(box);
+    box.scrollIntoView({ block: "nearest" });
+    return;
+  }
+  if (event.tool === "propose_plan") {
+    const plan = el("div", { class: "plan-text" });
+    markdown(plan, event.preview);
+    const box = el("div", { class: "permission" },
+      el("header", {}, icon("check"), "Approve this plan?"), plan,
+      el("footer", {},
+        el("button", { class: "primary", text: "Approve and start", onclick: safe(async () => {
+          await api("/api/permission", { id: event.id, decision: "allow" });
+          box.remove();
+        }) }),
+        el("button", { class: "ghost", text: "Keep planning", onclick: safe(async () => {
+          await api("/api/permission", { id: event.id, decision: "deny" });
+          box.remove();
+        }) })));
+    add(box);
+    box.scrollIntoView({ block: "nearest" });
+    return;
+  }
   const box = el("div", { class: "permission" },
     el("header", {}, icon("shield"), `Allow ${what}?`), view,
     el("footer", {},
       el("button", { class: "primary", text: "Allow", onclick: answer("allow") }),
       el("button", { text: "Always in this chat", onclick: answer("always") }),
+      event.rule ? el("button", { text: "Always allow " + event.rule, title: "Saved for every chat; remove it in Settings → Agent",
+        onclick: answer("rule") }) : "",
       el("button", { class: "ghost danger", text: "Deny", onclick: answer("deny") })));
   add(box);
   box.scrollIntoView({ block: "nearest" });
@@ -247,8 +291,24 @@ function statsLine({ input, output, tps, exact, took, time }) {
 
 function userMessage(text, time) {
   const bubble = el("div", { class: "msg user", text });
-  if (time) bubble.append(el("small", { class: "when", text: clock(time) }));
+  if (time) bubble.append(el("small", { class: "when", text: clock(time) }),
+    el("button", { type: "button", class: "icon-button rewind", title: "Rewind here: back to before this message",
+      onclick: safe(() => rewind(time)) }, icon("undo")));
   return bubble;
+}
+
+/** The chat goes back to before the message sent at that time, and what Argos changed in files since is undone. */
+async function rewind(time) {
+  if (streaming) return toast("Wait for the reply to finish or stop it", true);
+  const fresh = await api("/api/state");
+  const index = fresh.chat.messages.findIndex((m) => m.role === "user" && !m.auto && m.time === time);
+  if (index < 0) return toast("That message is no longer in this chat", true);
+  if (!(await ask("Rewind here", "The chat goes back to before this message, and the files Argos changed since are restored. Commands run outside the working folder are not undone.", "Rewind"))) return;
+  const done = await api("/api/chat/rewind", { index });
+  await refresh(true);
+  $("#input").value = done.text;
+  $("#input").focus();
+  toast(done.restored ? `Rewound; ${done.restored} file(s) restored` : "Rewound");
 }
 
 function renderChat(messages) {
@@ -461,10 +521,9 @@ async function refresh(chat = false) {
   worked = state.chat.messages.reduce((total, m) => total + (m.stats?.took || 0), 0);
   started = state.chat.messages.find((m) => m.time)?.time;
   showWorked();
-  if (document.activeElement !== $("#instructions")) $("#instructions").value = state.instructions;
-  for (const scope of ["global", "chat"]) {
-    const field = $(`#memory-${scope}`);
-    if (document.activeElement !== field) field.value = state.memory[scope];
+  for (const [kind, text] of [["instructions", state.instructions], ["global", state.memory.global], ["chat", state.memory.chat]]) {
+    const lines = text.trim() ? text.trim().split("\n").length : 0;
+    $(`[data-md-size=${kind}]`).textContent = `${MD[kind].about} · ${lines ? `${lines} line${lines > 1 ? "s" : ""}` : "empty"}`;
   }
   renderVoice(state.voice);
   await renderPhone(state.phone);
@@ -615,6 +674,7 @@ async function send(text, attached, documents, elapsed = 0) {
           add(el("div", { class: "notice error", text: event.text }));
           $("#log-alert").hidden = false;
         }
+        else if (event.type === "plan_mode") showPlan(event.on);
         else if (event.type === "usage") usage(event.used, event.context);
         else if (event.type === "stats") add(statsLine(event));
         else if (event.type === "speed") {
@@ -1205,6 +1265,23 @@ $("#confidence").onchange = (e) => settings({ vision: { confidence: e.target.val
 for (const box of document.querySelectorAll("[data-vision]"))
   box.onchange = () => settings({ vision: { [box.dataset.vision]: box.checked } });
 
+// -- plan mode ---------------------------------------------------------------
+function showPlan(on) {
+  $("#plan").setAttribute("aria-pressed", String(!!on));
+  $("#input").placeholder = on ? "Describe the task: Argos looks and proposes a plan first" : "Ask anything, or type /skill…";
+}
+const togglePlan = safe(async () => {
+  const on = $("#plan").getAttribute("aria-pressed") !== "true";
+  showPlan((await api("/api/plan", { on })).planning);
+});
+$("#plan").onclick = togglePlan;
+$("#input").addEventListener("keydown", (e) => {
+  if (e.key === "Tab" && e.shiftKey) {
+    e.preventDefault();
+    togglePlan();
+  }
+});
+
 // -- app settings ------------------------------------------------------------
 function renderApp() {
   const app = state.app;
@@ -1221,6 +1298,22 @@ function renderApp() {
   Stage.mode(app.animations);
   document.body.classList.toggle("still", app.animations === "off");
   Core.still();
+  showPlan(state.planning);
+  $("#fallback").replaceChildren(el("option", { value: "", text: "None" }),
+    ...state.config.profiles.map((p) => el("option", { value: p.name, text: p.name })));
+  $("#fallback").value = state.config.fallback || "";
+  const names = (state.commands || []).map((c) => "/" + c.name);
+  $("#commands-info").textContent = names.length ? `Type ${names.join(", ")}. Markdown files; $ARGUMENTS takes what follows the name`
+    : "Saved prompts: type /name. Markdown files; $ARGUMENTS takes what follows the name";
+  const rules = state.config.allow_rules || [];
+  $("#rules").hidden = !rules.length;
+  $("#rule-list").replaceChildren(...rules.map((rule, index) => el("li", {},
+    el("span", { text: rule.tool === "run_command" ? `Commands starting with "${rule.match}"`
+      : rule.tool === "web_fetch" ? `Pages on ${rule.match}` : rule.tool === "web_search" ? "Web searches" : rule.tool }),
+    el("button", { type: "button", class: "icon-button", title: "Remove", onclick: safe(async () => {
+      await api("/api/rules/remove", { index });
+      await refresh();
+    }) }, icon("x")))));
 }
 for (const field of document.querySelectorAll("[data-app]")) {
   field.onchange = safe(async () => {
@@ -1273,23 +1366,55 @@ setInterval(sync, 2000);
 document.addEventListener("visibilitychange", () => !document.hidden && sync());
 window.addEventListener("focus", sync);
 $("#chat-title").ondblclick = (e) => renameChat(state.chat.id, e.currentTarget.textContent, e.currentTarget);
-$("#instructions-save").onclick = safe(async () => {
-  await api("/api/instructions", { text: $("#instructions").value });
-  await refresh();
-  toast("Instructions saved");
-});
-for (const button of document.querySelectorAll("[data-memory]")) {
+// The Markdown files of Settings, each edited in a window of its own
+let mdOpen = "";
+function mdCount() {
+  $("#md-count").textContent = `${$("#md-text").value.length.toLocaleString()} / ${$("#md-text").maxLength.toLocaleString()}`;
+}
+for (const button of document.querySelectorAll("[data-md]")) {
   button.onclick = safe(async () => {
-    const scope = button.dataset.memory;
-    await api("/api/memory", { scope, text: $(`#memory-${scope}`).value });
-    toast("Memory saved");
+    await refresh();  // Argos, or an editor, may have changed it
+    mdOpen = button.dataset.md;
+    const kind = MD[mdOpen];
+    $("#md-title").textContent = kind.title;
+    $("#md-about").textContent = kind.about;
+    $("#md-text").maxLength = kind.limit;
+    $("#md-text").placeholder = kind.placeholder;
+    $("#md-text").value = mdOpen === "instructions" ? state.instructions : state.memory[mdOpen];
+    $("#md-load").hidden = mdOpen !== "instructions";
+    mdCount();
+    $("#md-editor").showModal();
+    $("#md-text").focus();
   });
 }
-$("#instructions-load").onclick = () => $("#instructions-file").click();
-$("#instructions-file").onchange = safe(async (e) => {
+$("#md-text").oninput = mdCount;
+$("#open-commands").onclick = safe(() => api("/api/system/commands", {}));
+$("#edit-hooks").onclick = safe(() => api("/api/system/hooks", {}));
+$("#fallback").onchange = safe(async () => {
+  await api("/api/settings", { fallback: $("#fallback").value });
+  await refresh();
+});
+$("#md-close").onclick = $("#md-cancel").onclick = () => $("#md-editor").close();
+$("#md-save").onclick = safe(async () => {
+  const text = $("#md-text").value;
+  if (mdOpen === "instructions") await api("/api/instructions", { text });
+  else await api("/api/memory", { scope: mdOpen, text });
+  $("#md-editor").close();
+  await refresh();
+  toast(`${MD[mdOpen].title} saved`);
+});
+$("#md-text").addEventListener("keydown", (e) => {
+  if (e.key === "s" && e.ctrlKey) {
+    e.preventDefault();
+    $("#md-save").click();
+  }
+});
+$("#md-load").onclick = () => $("#md-file").click();
+$("#md-file").onchange = safe(async (e) => {
   const [file] = e.target.files;
-  if (file) $("#instructions").value = await file.text();
+  if (file) $("#md-text").value = await file.text();
   e.target.value = "";
+  mdCount();
   if (file) toast("Loaded: press Save to use it");
 });
 $("#open-settings").onclick = safe(async () => {

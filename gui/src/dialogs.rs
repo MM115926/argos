@@ -99,16 +99,20 @@ pub struct Hub {
 #[derive(Default)]
 pub struct SettingsDialog {
     pub open: bool,
-    pub instructions: String,
-    pub editing_instructions: bool,
-    /// Memory of every chat and of the open one
-    pub memory: [String; 2],
-    pub editing_memory: [bool; 2],
+    /// The Markdown file being edited in a window of its own: which one (MD) and its text
+    pub md: Option<(usize, String)>,
     pub step_limit: String,
     hf_token: String,
     phone_url: String,
     qr: Option<TextureHandle>,
 }
+
+/// The Markdown files of Settings: key, title, what it is, size limit
+const MD: [(&str, &str, &str, usize); 3] = [
+    ("instructions", "Custom instructions", "Markdown added to every chat, in any folder", 20000),
+    ("global", "Memory", "What Argos keeps for every chat; it writes here by itself", 6000),
+    ("chat", "Memory of this chat", "Only the open conversation", 6000),
+];
 
 const FORMATS: [(&str, &str); 6] = [("gguf", "GGUF"), ("", "All formats"), ("safetensors", "Safetensors"),
                                     ("mlx", "MLX"), ("onnx", "ONNX"), ("pytorch", "PyTorch")];
@@ -216,6 +220,7 @@ impl App {
         if self.settings.open {
             self.draw_settings(ctx);
         }
+        self.draw_md_editor(ctx);
         if self.hub.open {
             self.draw_hub(ctx);
         }
@@ -233,6 +238,72 @@ impl App {
             }
         }
         self.draw_confirm(ctx);
+    }
+
+    fn md_text(&self, i: usize) -> String {
+        let value = if i == 0 { &self.state["instructions"] } else { &self.state["memory"][MD[i].0] };
+        text(value).into()
+    }
+
+    /// A Markdown file of Settings, in a window big enough to write in
+    fn draw_md_editor(&mut self, ctx: &egui::Context) {
+        let Some((i, _)) = self.settings.md else { return };
+        let (key, title, about, limit) = MD[i];
+        let (mut close, mut save, mut load) = (false, false, false);
+        let height = ctx.screen_rect().height() * 0.6;
+        let md = &mut self.settings.md;
+        let closed = modal(ctx, "md-editor", 760.0, |ui| {
+            close = head(ui, title);
+            ui.label(dim(about));
+            ui.add_space(6.0);
+            let Some((_, value)) = md.as_mut() else { return };
+            egui::ScrollArea::vertical().id_salt("md-text").max_height(height).show(ui, |ui| {
+                ui.add(egui::TextEdit::multiline(value).code_editor().margin(FIELD).desired_rows(24)
+                    .char_limit(limit).desired_width(f32::INFINITY)
+                    .hint_text(if i == 0 { "# How I want you to work" } else { "- " }));
+            });
+            let count = value.chars().count();
+            ui.add_space(6.0);
+            buttons_row(ui, |ui| {
+                save = primary(ui, "Save").clicked();
+                close |= ghost(ui, "Cancel").clicked();
+                ui.label(dim(&format!("{count} / {limit}")));
+                load = i == 0 && ghost(ui, "Load .md file").clicked();
+            });
+            save |= ui.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::S));
+        });
+        if save {
+            let Some((_, value)) = self.settings.md.clone() else { return };
+            let (path, body) = if i == 0 {
+                ("/api/instructions", json!({"text": value}))
+            } else {
+                ("/api/memory", json!({"scope": key, "text": value}))
+            };
+            self.send_then(path, body, move |app, _| {
+                app.settings.md = None;
+                app.say(format!("{title} saved"), false);
+                app.refresh();
+            });
+        } else if close || closed {
+            self.settings.md = None;  // closing without Save keeps the file as it was
+        }
+        if load {
+            let api = self.api.clone();
+            std::thread::spawn(move || {
+                let chosen = rfd::FileDialog::new().add_filter("Markdown", &["md", "markdown", "txt"]).pick_file();
+                let Some(path) = chosen else { return };
+                let content = std::fs::read(path).map(|d| String::from_utf8_lossy(&d).into_owned());
+                api.post(move |app| match content {
+                    Ok(content) => {
+                        if let Some((0, value)) = app.settings.md.as_mut() {
+                            *value = content;
+                            app.say("Loaded: press Save to use it", false);
+                        }
+                    }
+                    Err(error) => app.say(error.to_string(), true),
+                });
+            });
+        }
     }
 
     fn draw_confirm(&mut self, ctx: &egui::Context) {
@@ -1019,65 +1090,62 @@ impl App {
                 }
             }
         });
-        ui.label("Custom instructions");
-        ui.label(dim("Markdown added to every chat, in any folder"));
-        let field = egui::ScrollArea::vertical().id_salt("instructions").max_height(150.0).show(ui, |ui| {
-            ui.add(egui::TextEdit::multiline(&mut self.settings.instructions).margin(FIELD).desired_rows(7).char_limit(20000)
-                .desired_width(f32::INFINITY).hint_text("# How I want you to work"))
-        }).inner;
-        if field.changed() {
-            self.settings.editing_instructions = true;
-        }
-        buttons_row(ui, |ui| {
-            if ghost(ui, "Save").clicked() {
-                let value = self.settings.instructions.clone();
-                self.send_then("/api/instructions", json!({"text": value}), |app, _| {
-                    app.settings.editing_instructions = false;
-                    app.say("Instructions saved", false);
-                    app.refresh();
-                });
-            }
-            if ghost(ui, "Load .md file").clicked() {
-                let api = self.api.clone();
-                std::thread::spawn(move || {
-                    let chosen = rfd::FileDialog::new().add_filter("Markdown", &["md", "markdown", "txt"]).pick_file();
-                    let Some(path) = chosen else { return };
-                    let content = std::fs::read(path).map(|d| String::from_utf8_lossy(&d).into_owned());
-                    api.post(move |app| match content {
-                        Ok(content) => {
-                            app.settings.instructions = content;
-                            app.settings.editing_instructions = true;
-                            app.say("Loaded: press Save to use it", false);
-                        }
-                        Err(error) => app.say(error.to_string(), true),
-                    });
-                });
-            }
+        let names: Vec<String> = list(&self.config()["profiles"]).iter().map(|p| text(&p["name"]).to_owned()).collect();
+        let current = text(&self.config()["fallback"]).to_owned();
+        setting(ui, "Backup model", "Goes on with the answer when the chosen model cannot be reached", |ui| {
+            let shown = if current.is_empty() { "None" } else { current.as_str() };
+            egui::ComboBox::from_id_salt("fallback").selected_text(shown).width(170.0).show_ui(ui, |ui| {
+                for name in std::iter::once("").chain(names.iter().map(String::as_str)) {
+                    let label = if name.is_empty() { "None" } else { name };
+                    if ui.selectable_label(current == name, label).clicked() {
+                        self.send_then("/api/settings", json!({"fallback": name}), |app, _| app.refresh());
+                    }
+                }
+            });
         });
-        for (i, scope, title, detail) in [
-            (0, "global", "Memory", "What Argos keeps for every chat; it writes here by itself"),
-            (1, "chat", "Memory of this chat", "Only the open conversation"),
-        ] {
-            ui.label(title);
-            ui.label(dim(detail));
-            let field = egui::ScrollArea::vertical().id_salt(scope).max_height(110.0).show(ui, |ui| {
-                ui.add(egui::TextEdit::multiline(&mut self.settings.memory[i]).margin(FIELD).desired_rows(5)
-                    .char_limit(6000).desired_width(f32::INFINITY))
-            }).inner;
-            if field.changed() {
-                self.settings.editing_memory[i] = true;
+        switch(self, ui, "hide_secrets", "Hide secrets from cloud models",
+               "API keys, tokens, private keys and card numbers are masked before they leave this PC; files still get the real value");
+        let rules = self.config()["allow_rules"].as_array().cloned().unwrap_or_default();
+        if !rules.is_empty() {
+            ui.label("Always allowed");
+            ui.label(dim("Given with \"Always allow\" in a permission request, for every chat"));
+            for (index, rule) in rules.iter().enumerate() {
+                let (tool, matched) = (text(&rule["tool"]), text(&rule["match"]));
+                let label = match tool {
+                    "run_command" => format!("Commands starting with \"{matched}\""),
+                    "web_fetch" => format!("Pages on {matched}"),
+                    "web_search" => "Web searches".to_owned(),
+                    other => other.to_owned(),
+                };
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(label).color(SOFT));
+                    if icon_button(ui, icon::X, "Remove").clicked() {
+                        self.send_then("/api/rules/remove", json!({"index": index}), |app, _| app.refresh());
+                    }
+                });
             }
-            buttons_row(ui, |ui| {
-                if ghost(ui, "Save").clicked() {
-                    let body = json!({"scope": scope, "text": self.settings.memory[i]});
-                    self.send_then("/api/memory", body, move |app, _| {
-                        app.settings.editing_memory[i] = false;
-                        app.say("Memory saved", false);
-                        app.refresh();
-                    });
+        }
+        for (i, (_, title, about, _)) in MD.iter().enumerate() {
+            let lines = self.md_text(i).trim().lines().count();
+            let size = match lines { 0 => "empty".to_owned(), 1 => "1 line".to_owned(), n => format!("{n} lines") };
+            setting(ui, title, &format!("{about} · {size}"), |ui| {
+                if ghost(ui, "Open").clicked() {
+                    self.settings.md = Some((i, self.md_text(i)));
                 }
             });
         }
+        let names: Vec<String> = list(&self.state["commands"]).iter().map(|c| format!("/{}", text(&c["name"]))).collect();
+        let about = if names.is_empty() { "Saved prompts: type /name".to_owned() } else { format!("Type {}", names.join(", ")) };
+        setting(ui, "Commands", &format!("{about}. Markdown files; $ARGUMENTS takes what follows the name"), |ui| {
+            if ghost(ui, "Open folder").clicked() {
+                self.send_then("/api/system/commands", json!({}), |_, _| {});
+            }
+        });
+        setting(ui, "Hooks", "Your own commands before or after its tools, in hooks.json. Before: exit code 2 stops the call", |ui| {
+            if ghost(ui, "Edit").clicked() {
+                self.send_then("/api/system/hooks", json!({}), |_, _| {});
+            }
+        });
         setting(ui, "MCP servers", "Extra tools, listed in mcp.json", |ui| {
             if ghost(ui, "Edit").clicked() {
                 self.send_then("/api/system/mcp", json!({}), |_, _| {});

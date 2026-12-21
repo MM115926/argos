@@ -9,6 +9,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from . import clipboard, control, documents, guide, hands, sandbox, screen, sketch, uia, web_tools, windows
 from .phrases import Phrases
@@ -107,7 +108,8 @@ SPECS = [
     _spec("remind", "Remind the user of something later, even if Argos was closed meanwhile. minutes from now "
           "and text; or action list, or action remove with the id.", [], minutes=_N, text=_S, action=_S, id=_S),
     _spec("task", "Give a self-contained job to a helper agent with an empty memory; it returns only its "
-          "conclusion. Use it for wide searches or separate subtasks, to keep your own context small.",
+          "conclusion. Use it for wide searches or separate subtasks, to keep your own context small. "
+          "Several task calls in one reply work at the same time.",
           ["prompt"], prompt=_S),
     _spec("look", "Take a picture with the camera (turning it on if needed) to see what is in front of it. "
           "frames (2-8) takes a sequence, half a second apart, to see movement.", [], question=_S, frames=_I),
@@ -133,6 +135,54 @@ ASK = {"write_file", "edit_file", "run_command", "process", "web_search", "web_f
 # Not offered in the sandbox: they would reach outside it
 OUTSIDE = ("web_search", "web_fetch", "computer", "screen", "look", "point", "clipboard")
 TODO_MARKS = {"pending": "[ ]", "active": "[>]", "done": "[x]"}
+# A rule for one command must not let another ride along: chains, pipes, redirection, and PowerShell's
+# subexpressions and script blocks, which run inside the arguments
+CHAINS = re.compile(r"[;&|`<>\n\r(){}]|\$\(")
+
+
+def rule_for(name, args):
+    """The lasting permission the user may give for calls like this one, or None."""
+    if name == "run_command":
+        command = str(args.get("command", ""))
+        words = command.split()
+        if not words or CHAINS.search(command):
+            return None
+        # "git status", "npm test": the program and its subcommand; never a path or an option
+        keep = words[:2] if len(words) > 1 and re.fullmatch(r"[A-Za-z][\w.-]*", words[1]) else words[:1]
+        return {"tool": name, "match": " ".join(keep)}
+    if name == "web_fetch":
+        host = urlsplit(str(args.get("url", ""))).hostname
+        return {"tool": name, "match": host} if host else None
+    if name == "web_search" or name.startswith("mcp__"):
+        return {"tool": name, "match": ""}
+    return None
+
+
+def rule_label(rule):
+    if rule["tool"] == "run_command":
+        return f"commands starting with \"{rule['match']}\""
+    if rule["tool"] == "web_fetch":
+        return f"pages on {rule['match']}"
+    return "web searches" if rule["tool"] == "web_search" else rule["tool"]
+
+
+def rule_allows(rules, name, args):
+    for rule in rules:
+        if not isinstance(rule, dict) or rule.get("tool") != name:
+            continue
+        match = str(rule.get("match", ""))
+        if name == "run_command":
+            raw = str(args.get("command", ""))
+            command = " ".join(raw.split())
+            if match and not CHAINS.search(raw) and (command == match or command.startswith(match + " ")):
+                return True
+        elif name == "web_fetch":
+            host = urlsplit(str(args.get("url", ""))).hostname or ""
+            if match and (host == match or host.endswith("." + match)):
+                return True
+        elif not match:
+            return True
+    return False
 SNAPSHOT_FILE, SNAPSHOT_TOTAL, SNAPSHOT_COUNT = 5_000_000, 100_000_000, 5000
 
 
@@ -173,9 +223,10 @@ def kill_tree(process):
 class Backups:
     """Copy of every file before the agent touches it, so changes can be undone."""
 
-    def __init__(self, folder):
+    def __init__(self, folder, chat=""):
         self.folder = Path(folder)
         self.folder.mkdir(parents=True, exist_ok=True)
+        self.chat = chat  # the conversation the changes belong to, so it can be rewound alone
 
     def save(self, path):
         key = f"{time.time_ns()}-{uuid.uuid4().hex[:6]}"
@@ -183,7 +234,7 @@ class Backups:
         if existed:
             (self.folder / (key + ".bak")).write_bytes(path.read_bytes())
         (self.folder / (key + ".json")).write_text(
-            json.dumps({"path": str(path), "existed": existed}), encoding="utf-8")
+            json.dumps({"path": str(path), "existed": existed, "chat": self.chat}), encoding="utf-8")
 
     def save_group(self, changes):
         """changes: (path, previous bytes or None when it did not exist). One undo restores all."""
@@ -193,13 +244,32 @@ class Backups:
             if data is not None:
                 (self.folder / f"{key}.{number}.bak").write_bytes(data)
             files.append({"path": str(path), "existed": data is not None})
-        (self.folder / (key + ".json")).write_text(json.dumps({"files": files}), encoding="utf-8")
+        (self.folder / (key + ".json")).write_text(json.dumps({"files": files, "chat": self.chat}), encoding="utf-8")
 
-    def undo(self):
+    def rewind(self, chat, since):
+        """Undo, newest first, every change of this chat made after since (a time in seconds)."""
+        restored = 0
+        for entry in sorted(self.folder.glob("*.json"), reverse=True):
+            try:
+                made = int(entry.stem.split("-")[0]) / 1e9
+                data = json.loads(entry.read_text(encoding="utf-8"))
+            except (ValueError, OSError):
+                continue
+            if made < since:
+                break
+            if chat and data.get("chat") == chat:
+                try:
+                    self.undo(entry)
+                    restored += len(data.get("files", [None]))
+                except (ToolError, OSError):
+                    continue  # now behind a link, or locked: the rest is still rewound
+        return restored
+
+    def undo(self, entry=None):
         entries = sorted(self.folder.glob("*.json"))
         if not entries:
             return "Nothing to undo"
-        entry = entries[-1]
+        entry = entry or entries[-1]
         data = json.loads(entry.read_text(encoding="utf-8"))
         if "files" in data:
             for number, item in enumerate(data["files"]):
@@ -231,7 +301,7 @@ class Backups:
 
 class Toolbox:
     def __init__(self, workspace, home, skills, vision=None, limit=12000, cancel=None, disabled=(), sees=False,
-                 sandboxed=False, processes=None):
+                 sandboxed=False, processes=None, chat=""):
         self.workspace = Path(workspace).resolve()
         self.home = Path(home).resolve()
         self.skills = skills
@@ -244,7 +314,7 @@ class Toolbox:
         self.announce = set()  # background commands whose end the model has not heard of
         self.sandboxed = sandboxed
         self.processes = {} if processes is None else processes  # id: [process, log, bytes read]
-        self.backups = Backups(self.home / "backups")
+        self.backups = Backups(self.home / "backups", chat)
         self.phrases = Phrases(self.home)
         self.reminders = self.overlay = self.orb = self.narrator = None
         self.may_look = lambda: False  # whether the user already lets it see the screen without asking

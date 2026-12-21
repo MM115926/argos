@@ -2,9 +2,10 @@
 
 use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::{self, Color32, FontId, Margin, RichText, Sense, TextureHandle, Ui};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::app::{clock, text, App};
+use crate::dialogs::Confirm;
 use crate::markdown::{self, Block};
 use crate::theme::*;
 
@@ -92,6 +93,20 @@ impl Tool {
                 blocks.push((Line::Add, "+ ".into(), words(&args["new"])));
             }
             "run_command" => blocks.push((Line::Plain, String::new(), words(&args["command"]))),
+            "todo" if args["items"].is_array() => {
+                let items: Vec<&Value> = args["items"].as_array().into_iter().flatten()
+                    .filter(|i| !words(&i["text"]).is_empty()).collect();
+                let done = items.iter().filter(|i| i["status"] == "done").count();
+                self.target = format!("{done}/{} done", items.len());
+                for item in items {
+                    let (kind, mark) = match item["status"].as_str() {
+                        Some("done") => (Line::Add, "☑ "),
+                        Some("active") => (Line::Plain, "▶ "),
+                        _ => (Line::Plain, "☐ "),
+                    };
+                    blocks.push((kind, mark.into(), words(&item["text"])));
+                }
+            }
             _ => {
                 for (key, value) in args.as_object().into_iter().flatten() {
                     blocks.push((Line::Plain, format!("{key}: "), words(value)));
@@ -133,24 +148,32 @@ impl Tool {
             "task" => ("Helper agent", icon::BOOK),
             "skill" => ("Load skill", icon::BOOK),
             "memory" => ("Memory", icon::BOOK),
+            "todo" => ("Checklist", icon::CHECK),
+            "propose_plan" => ("Proposed plan", icon::CHECK),
+            "ask_user" => ("Question", icon::BOOK),
+            "clipboard" => ("Clipboard", icon::COPY),
             other => (other, icon::BOLT),
         }
     }
 }
 
 pub enum Item {
-    User { value: String, when: String },
+    /// time: when it was sent, to rewind the chat to before it
+    User { value: String, when: String, time: Option<f64> },
     Assistant { value: String, blocks: Option<Vec<Block>> },
     Thinking { value: String, open: bool, blocks: Option<Vec<Block>> },
     Tool(Box<Tool>),
-    Permission { id: String, what: String, lines: Vec<(Line, String)>, seen: bool },
+    /// rule: the lasting permission it may be given; plan: a plan to approve, not an action;
+    /// options: a question of the model (ask_user), answered with one of them or with other
+    Permission { id: String, what: String, lines: Vec<(Line, String)>, seen: bool, rule: String, plan: bool,
+                 options: Option<Vec<String>>, other: String },
     Notice { value: String, error: bool },
     Stats(String),
 }
 
 impl Item {
     pub fn user(value: &str, time: Option<f64>) -> Item {
-        Item::User { value: value.to_owned(), when: time.map(clock).unwrap_or_default() }
+        Item::User { value: value.to_owned(), when: time.map(clock).unwrap_or_default(), time }
     }
 
     pub fn assistant(value: &str) -> Item {
@@ -183,7 +206,11 @@ impl Item {
             t if t.starts_with("mcp__") => "using this MCP tool",
             _ => "reading outside the working folder",
         };
-        Item::Permission { id: text(&event["id"]).to_owned(), what: what.to_owned(), lines, seen: false }
+        Item::Permission { id: text(&event["id"]).to_owned(), what: what.to_owned(), lines, seen: false,
+                           rule: text(&event["rule"]).to_owned(), plan: tool == "propose_plan",
+                           options: (tool == "ask_user").then(|| event["options"].as_array().into_iter().flatten()
+                               .map(|o| text(o).to_owned()).collect()),
+                           other: String::new() }
     }
 }
 
@@ -204,6 +231,10 @@ impl Entry {
 enum Action {
     Background,
     Answer(String, &'static str),
+    /// The text answered to a question of the model
+    Reply(String, String),
+    /// Back to before the message sent then, with these words
+    Rewind(f64, String),
     Enlarge(TextureHandle),
 }
 
@@ -242,7 +273,7 @@ fn separator(ui: &mut Ui) {
 }
 
 fn tool_card(ui: &mut Ui, key: u64, tool: &mut Tool, open_tools: bool, actions: &mut Vec<Action>) {
-    let changes = matches!(tool.name.as_str(), "write_file" | "edit_file" | "run_command" | "memory");
+    let changes = matches!(tool.name.as_str(), "write_file" | "edit_file" | "run_command" | "memory" | "todo");
     let open = tool.open.unwrap_or(open_tools && (changes || !tool.images.is_empty()));
     let line = if tool.ok == Some(false) { BAD.gamma_multiply(0.35) } else { LINE };
     frame(SURFACE, line, 10, 0).show(ui, |ui| {
@@ -332,9 +363,9 @@ impl App {
             let shown = ui.push_id(key, |ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
                 match &mut entry.item {
-                    Item::User { value, when } => {
+                    Item::User { value, when, time } => {
                         ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
-                            frame(RAISED, LINE, 14, 0).inner_margin(Margin::symmetric(14, 9)).show(ui, |ui| {
+                            let bubble = frame(RAISED, LINE, 14, 0).inner_margin(Margin::symmetric(14, 9)).show(ui, |ui| {
                                 ui.set_max_width(width * 0.82 - 28.0);
                                 ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                                     ui.add(egui::Label::new(value.as_str()).wrap());
@@ -343,6 +374,18 @@ impl App {
                                     }
                                 });
                             });
+                            // Shown while the pointer is on the message, at its left
+                            if let Some(time) = time {
+                                let near = ui.rect_contains_pointer(bubble.response.rect.expand2(egui::vec2(40.0, 0.0)));
+                                if near {
+                                    let place = egui::Rect::from_min_size(bubble.response.rect.left_top() + egui::vec2(-34.0, 2.0),
+                                                                          egui::vec2(28.0, 28.0));
+                                    let button = ui.put(place, egui::Button::new(glyph(icon::UNDO, 13.0, DIM)).frame(false));
+                                    if button.on_hover_text("Rewind here: back to before this message").clicked() {
+                                        actions.push(Action::Rewind(*time, value.clone()));
+                                    }
+                                }
+                            }
                         });
                         ui.add_space(18.0);
                     }
@@ -368,25 +411,76 @@ impl App {
                         tool_card(ui, key, tool, open_tools, &mut actions);
                         ui.add_space(8.0);
                     }
-                    Item::Permission { id, what, lines, seen } => {
+                    Item::Permission { id, lines, seen, options: Some(options), other, .. } => {
                         let shown = frame(SURFACE, ACCENT, 12, 0).show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             egui::Frame::new().inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    ui.label(glyph(icon::SHIELD, 15.0, ACCENT));
-                                    ui.label(bold(format!("Allow {what}?"), 13.5));
+                                    ui.label(glyph(icon::BOOK, 15.0, ACCENT));
+                                    let question = lines.iter().map(|l| l.1.as_str()).collect::<Vec<_>>().join("\n");
+                                    ui.add(egui::Label::new(bold(question, 13.5)).wrap());
+                                });
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    for option in options.iter() {
+                                        if ui.button(option.as_str()).clicked() {
+                                            actions.push(Action::Reply(id.clone(), option.clone()));
+                                        }
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    let field = ui.add(egui::TextEdit::singleline(other).hint_text("Or write your own answer")
+                                        .margin(Margin::symmetric(8, 5)).desired_width(ui.available_width() - 150.0));
+                                    let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                    if (primary(ui, "Answer").clicked() || entered) && !other.trim().is_empty() {
+                                        actions.push(Action::Reply(id.clone(), other.trim().to_owned()));
+                                    }
+                                    if danger(ui, "Skip").clicked() {
+                                        actions.push(Action::Answer(id.clone(), "deny"));
+                                    }
+                                });
+                            });
+                        });
+                        if !*seen {
+                            shown.response.scroll_to_me(None);
+                            *seen = true;
+                        }
+                        ui.add_space(16.0);
+                    }
+                    Item::Permission { id, what, lines, seen, rule, plan, .. } => {
+                        let shown = frame(SURFACE, ACCENT, 12, 0).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            egui::Frame::new().inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(glyph(if *plan { icon::CHECK } else { icon::SHIELD }, 15.0, ACCENT));
+                                    let title = if *plan { "Approve this plan?".to_owned() } else { format!("Allow {what}?") };
+                                    ui.label(bold(title, 13.5));
                                 });
                             });
                             egui::Frame::new().fill(CODE_BG).show(ui, |ui| {
-                                scroll_lines(ui, egui::Id::new(("preview", key)), lines, 340.0);
+                                scroll_lines(ui, egui::Id::new(("preview", key)), lines, if *plan { 480.0 } else { 340.0 });
                             });
                             egui::Frame::new().inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
                                 ui.horizontal(|ui| {
+                                    if *plan {
+                                        if primary(ui, "Approve and start").clicked() {
+                                            actions.push(Action::Answer(id.clone(), "allow"));
+                                        }
+                                        if ui.button("Keep planning").clicked() {
+                                            actions.push(Action::Answer(id.clone(), "deny"));
+                                        }
+                                        return;
+                                    }
                                     if primary(ui, "Allow").clicked() {
                                         actions.push(Action::Answer(id.clone(), "allow"));
                                     }
                                     if ui.button("Always in this chat").clicked() {
                                         actions.push(Action::Answer(id.clone(), "always"));
+                                    }
+                                    if !rule.is_empty() && ui.button(format!("Always allow {rule}"))
+                                        .on_hover_text("Saved for every chat; remove it in Settings → Agent").clicked() {
+                                        actions.push(Action::Answer(id.clone(), "rule"));
                                     }
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         if danger(ui, "Deny").clicked() {
@@ -432,6 +526,20 @@ impl App {
             match action {
                 Action::Background => self.background(),
                 Action::Answer(id, decision) => self.permission_answer(id, decision),
+                Action::Reply(id, answer) => self.permission_answer(id, &answer),
+                Action::Rewind(time, words) => {
+                    self.confirm = Some(Confirm::new("Rewind here",
+                        "The chat goes back to before this message, and the files Argos changed since are restored. \
+                         Commands run outside the working folder are not undone.".to_owned(), "Rewind", move |app| {
+                            app.send_then("/api/chat/rewind", json!({"time": time, "text": words}), |app, done| {
+                                app.input = text(&done["text"]).to_owned();
+                                app.focus_input = true;
+                                let restored = done["restored"].as_u64().unwrap_or(0);
+                                app.say(if restored > 0 { format!("Rewound; {restored} file(s) restored") } else { "Rewound".into() }, false);
+                                app.refresh_then(true, |_| {});
+                            });
+                        }));
+                }
                 Action::Enlarge(picture) => self.shot = Some(picture),
             }
         }

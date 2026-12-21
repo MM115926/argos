@@ -338,7 +338,8 @@ def _handler(remote):
                 elif self.path == "/api/queue":
                     app.queued(str(body.get("id", "")), body.get("action") == "now")
                 elif self.path == "/api/permission":
-                    decision = "allow" if body.get("decision") == "allow" else "deny"
+                    # allow or deny, or the text answered to ask_user
+                    decision = str(body.get("decision") or "deny")[:2000]
                     app.action("/api/permission", {"id": str(body.get("id", "")), "decision": decision})
                 else:
                     return self.reply(404, {"error": "Not found"})

@@ -985,6 +985,9 @@ class Voice:
         """Ask for it aloud only if the request was spoken: the windows show it anyway."""
         if not self.runs and not self.conversation and self.settings["speak"] != "always":
             return
+        if event["tool"] == "ask_user":  # a choice, not a yes or no: read it, and it is answered in the window
+            self._say(". ".join([event["preview"], *event.get("options", [])]))
+            return
         self.permission = [event["id"], time.monotonic() + ANSWER]
         key = "tool_" + event["tool"]
         what = self.phrases.reply(key)

@@ -19,12 +19,12 @@ from pathlib import Path
 from unittest import mock
 
 from argos import memory, applog, control, desktop, documents, hub, local, mcp, providers, sandbox, screen, skills, uia, vision
-from argos import redact, remote, web_tools
+from argos import commands, hooks, redact, remote, web_tools
 import requests
 from argos import agent as agent_module
 from argos.agent import Agent, fit
 from argos.config import Config, seal, unseal
-from argos.tools import KILLS_BROWSERS
+from argos.tools import KILLS_BROWSERS, rule_allows, rule_for
 from argos.eyes import Eyes, Worker
 from argos.phrases import Phrases
 from argos.server import App, create_server
@@ -1925,9 +1925,7 @@ class Desktop(Base):
         self.assertTrue(Path(desktop.create_shortcut(self.work)).is_file())
 
 
-class HiddenSecrets(Base):
-    KEY = "sk-ant-" + "api03-" + "Zx9" * 12  # built here so no scanner takes the test for a leak
-
+class WithModel(Base):
     def setUp(self):
         super().setUp()
         self.fake = FakeModel()
@@ -1935,6 +1933,10 @@ class HiddenSecrets(Base):
         self.config.save_profile({"name": "fake", "type": "openai", "url": self.fake.url, "context": 8000})
         self.config.data["active"] = "fake"
         self.events = []
+
+
+class HiddenSecrets(WithModel):
+    KEY = "sk-ant-" + "api03-" + "Zx9" * 12  # built here so no scanner takes the test for a leak
 
     def test_marks_keys_and_cards_but_not_plain_numbers(self):
         text = f"key={self.KEY} card 4111 1111 1111 1111 order 1234 5678 9012 3456 id 4111111111111111"
@@ -1986,6 +1988,233 @@ class HiddenSecrets(Base):
         agent.run("write", [], self.events.append, lambda *a: "allow")
         self.assertFalse((self.work / "x.txt").exists())
         self.assertIn("earlier session", agent.messages[2]["content"])
+
+
+class LastingRules(WithModel):
+
+    def test_rules_match_only_what_they_name(self):
+        rule = rule_for("run_command", {"command": "git status -s"})
+        self.assertEqual(rule, {"tool": "run_command", "match": "git status"})
+        self.assertEqual(rule_for("run_command", {"command": "python C:/x.py"})["match"], "python")
+        for chained in ("git status; Remove-Item x", "git status | Out-File a", "git status (Remove-Item x)",
+                        "git status $(rm x)", "git status\nRemove-Item x", "git status && del x", "git status > a"):
+            self.assertIsNone(rule_for("run_command", {"command": chained}), chained)
+            self.assertFalse(rule_allows([rule], "run_command", {"command": chained}), chained)
+        self.assertTrue(rule_allows([rule], "run_command", {"command": "git  status"}))
+        self.assertTrue(rule_allows([rule], "run_command", {"command": "git status --short"}))
+        self.assertFalse(rule_allows([rule], "run_command", {"command": "git statusx"}))
+        self.assertFalse(rule_allows([rule], "run_command", {"command": "git push"}))
+        page = rule_for("web_fetch", {"url": "https://docs.python.org/3/library/re.html"})
+        self.assertTrue(rule_allows([page], "web_fetch", {"url": "https://docs.python.org/3/"}))
+        self.assertFalse(rule_allows([page], "web_fetch", {"url": "https://python.org.evil.com/"}))
+        self.assertIsNone(rule_for("write_file", {"path": "a"}))
+
+    def test_saved_rule_skips_the_question_in_a_new_chat(self):
+        self.fake.openai(calls=[("web_search", {"query": "a"})])
+        self.fake.openai("Done.")
+        asked = []
+        with mock.patch("argos.web_tools.search", return_value="result"):
+            Agent(self.config, self.skills).run("search", [], self.events.append, lambda *a: asked.append(a) or "rule")
+            self.assertEqual(asked[0][3], "web searches")
+            self.assertEqual(self.config.data["allow_rules"], [{"tool": "web_search", "match": ""}])
+            self.fake.openai(calls=[("web_search", {"query": "b"})])
+            self.fake.openai("Done.")
+            Agent(self.config, self.skills).run("again", [], self.events.append, lambda *a: asked.append(a) or "deny")
+        self.assertEqual(len(asked), 1)
+
+
+class PlanMode(WithModel):
+
+    def test_only_looks_until_the_plan_is_approved(self):
+        self.config.data["free_mode"] = True
+        self.fake.openai(calls=[("write_file", {"path": "a.txt", "content": "x"})])
+        self.fake.openai(calls=[("propose_plan", {"plan": "1. Write a.txt"})])
+        self.fake.openai(calls=[("write_file", {"path": "a.txt", "content": "x"})])
+        self.fake.openai("Done.")
+        asked = []
+        agent = Agent(self.config, self.skills)
+        agent.planning = True
+        agent.run("make a.txt", [], self.events.append, lambda *a: asked.append(a) or "allow")
+        first = {t["function"]["name"] for t in self.fake.requests[0][2]["tools"]}
+        self.assertIn("propose_plan", first)
+        self.assertNotIn("write_file", first)
+        self.assertIn("plan mode is on", agent.messages[2]["content"])
+        self.assertEqual([a[1] for a in asked], ["propose_plan"])  # asked even in free mode
+        self.assertFalse(agent.planning)
+        later = {t["function"]["name"] for t in self.fake.requests[2][2]["tools"]}
+        self.assertIn("write_file", later)
+        self.assertNotIn("propose_plan", later)
+        self.assertEqual((self.work / "a.txt").read_text(), "x")
+        self.assertIn({"type": "plan_mode", "on": False}, self.events)
+
+    def test_rejected_plan_keeps_the_mode(self):
+        self.fake.openai(calls=[("propose_plan", {"plan": "1. Delete everything"})])
+        self.fake.openai("What should change?")
+        agent = Agent(self.config, self.skills)
+        agent.planning = True
+        agent.run("clean up", [], self.events.append, lambda *a: "deny")
+        self.assertTrue(agent.planning)
+        self.assertIn("did not approve", agent.messages[2]["content"])
+
+
+class SavedCommands(WithModel):
+    def test_project_command_wins_and_takes_arguments(self):
+        mine = self.config.home / "commands"
+        mine.mkdir()
+        (mine / "fix.md").write_text("Fix everywhere", encoding="utf-8")
+        (mine / "tests.md").write_text("---\ndescription: Run them\n---\nRun the tests", encoding="utf-8")
+        project = self.work / ".argos" / "commands"
+        project.mkdir(parents=True)
+        (project / "fix.md").write_text("Fix only $ARGUMENTS here", encoding="utf-8")
+        self.assertEqual(commands.expand(self.config.home, self.work, "/fix the parser"), "Fix only the parser here")
+        self.assertEqual(commands.expand(self.config.home, self.work, "/tests fast"), "Run the tests\n\nfast")
+        self.assertIsNone(commands.expand(self.config.home, self.work, "/nothing"))
+        self.assertIsNone(commands.expand(self.config.home, self.work, "/../x"))
+        names = {c["name"]: c["description"] for c in commands.listing(self.config.home, self.work)}
+        self.assertEqual(names, {"fix": "Fix only $ARGUMENTS here", "tests": "Run them"})
+        self.fake.openai("ok")
+        agent = Agent(self.config, self.skills)
+        agent.run("/fix the lexer", [], self.events.append, lambda *a: "allow")
+        self.assertEqual(agent.messages[0]["content"], "Fix only the lexer here")
+
+
+class GitInPrompt(Base):
+    @unittest.skipUnless(subprocess.run(["git", "--version"], capture_output=True).returncode == 0, "git")
+    def test_branch_and_changes(self):
+        self.assertEqual(agent_module.git_state(self.work), "")
+        run = lambda *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=self.work,
+                                        capture_output=True, check=True)
+        run("init", "-b", "main")
+        (self.work / "a.txt").write_text("x")
+        run("add", ".")
+        run("commit", "-m", "first commit")
+        (self.work / "b.txt").write_text("y")
+        state = agent_module.git_state(self.work)
+        self.assertIn("## main", state)
+        self.assertIn("?? b.txt", state)
+        self.assertIn("first commit", state)
+
+
+class AskUser(WithModel):
+    def test_answer_reaches_the_model(self):
+        self.fake.openai(calls=[("ask_user", {"question": "Which database?", "options": ["SQLite", "Postgres"]})])
+        self.fake.openai("Using Postgres.")
+        asked = []
+
+        def ask(call_id, tool, preview, rule="", options=None):
+            asked.append((tool, preview, options))
+            return "Postgres, version 16"
+
+        agent = Agent(self.config, self.skills)
+        agent.run("set up storage", [], self.events.append, ask)
+        self.assertEqual(asked, [("ask_user", "Which database?", ["SQLite", "Postgres"])])
+        self.assertEqual(agent.messages[2]["content"], "The user answered: Postgres, version 16")
+
+
+@unittest.skipUnless(os.name == "nt", "PowerShell")
+class UserHooks(WithModel):
+    def write(self, *items):
+        hooks.path(self.config.home).write_text(json.dumps({"hooks": list(items)}), encoding="utf-8")
+
+    def test_before_can_stop_and_after_adds_its_output(self):
+        self.config.data["free_mode"] = True
+        self.write({"when": "before", "tools": "run_command", "command": "Write-Output 'no commands today'; exit 2"},
+                   {"when": "after", "tools": "write_file|edit_file",
+                    "command": "$call = $input | ConvertFrom-Json; Write-Output \"checked $($call.tool) $env:ARGOS_PATH\""})
+        self.fake.openai(calls=[("run_command", {"command": "Write-Output hi"}), ("write_file", {"path": "a.txt", "content": "x"})])
+        self.fake.openai("Done.")
+        agent = Agent(self.config, self.skills)
+        agent.run("go", [], self.events.append, lambda *a: "allow")
+        stopped, written = agent.messages[2]["content"], agent.messages[3]["content"]
+        self.assertIn("no commands today", stopped)
+        self.assertIn(f"checked write_file {self.work / 'a.txt'}", written)
+
+    def test_broken_file_is_ignored(self):
+        hooks.path(self.config.home).write_text("{broken", encoding="utf-8")
+        self.assertEqual(hooks.run(self.config.home, self.work, "before", "x", {}), (False, ""))
+
+
+class BackupModel(WithModel):
+    def test_goes_on_with_the_backup_when_the_model_is_unreachable(self):
+        with socket.socket() as probe:  # a port nobody listens on
+            probe.bind(("localhost", 0))
+            dead = f"http://localhost:{probe.getsockname()[1]}"
+        self.config.save_profile({"name": "gone", "type": "openai", "url": dead, "context": 8000})
+        self.config.data["active"], self.config.data["fallback"] = "gone", "fake"
+        self.fake.openai("Answered by the backup.")
+        agent = Agent(self.config, self.skills)
+        agent.run("hello", [], self.events.append, lambda *a: "allow")
+        self.assertEqual(agent.messages[-1]["content"], "Answered by the backup.")
+        self.assertTrue(any("Going on with fake" in e.get("text", "") for e in self.events if e["type"] == "notice"))
+
+    def test_without_backup_the_error_stays(self):
+        self.fake.replies.append((500, "broken"))
+        with self.assertRaises(providers.ProviderError):
+            Agent(self.config, self.skills).run("hello", [], self.events.append, lambda *a: "allow")
+
+
+class Headless(WithModel):
+    def test_answers_in_the_terminal_and_refuses_without_allow(self):
+        from argos import headless
+        self.fake.openai(calls=[("write_file", {"path": "a.txt", "content": "x"})])
+        self.fake.openai("Could not write it.")
+        out, err = io.StringIO(), io.StringIO()
+        self.assertEqual(headless.run(self.config, "make a.txt", out=out, err=err), 0)
+        self.assertEqual(out.getvalue().strip(), "Could not write it.")
+        self.assertIn("refused write_file", err.getvalue())
+        self.assertFalse((self.work / "a.txt").exists())
+        self.fake.openai(calls=[("write_file", {"path": "a.txt", "content": "x"})])
+        self.fake.openai("Done.")
+        self.assertEqual(headless.run(self.config, "make a.txt", allow=True, quiet=True, out=io.StringIO(),
+                                      err=io.StringIO()), 0)
+        self.assertTrue((self.work / "a.txt").exists())
+
+    def test_unknown_model_fails(self):
+        from argos import headless
+        err = io.StringIO()
+        self.assertEqual(headless.run(self.config, "x", model="nope", out=io.StringIO(), err=err), 1)
+        self.assertIn("no model called nope", err.getvalue())
+
+
+class ParallelHelpers(WithModel):
+    def test_two_helpers_in_one_reply(self):
+        self.fake.openai(calls=[("task", {"prompt": "look at a"}), ("task", {"prompt": "look at b"})])
+        self.fake.openai("found it")
+        self.fake.openai("found it")
+        self.fake.openai("Both done.")
+        agent = Agent(self.config, self.skills)
+        agent.run("look at a and b", [], self.events.append, lambda *a: "allow")
+        self.assertEqual([m["content"] for m in agent.messages if m["role"] == "tool"], ["found it", "found it"])
+        self.assertEqual(agent.messages[-1]["content"], "Both done.")
+        self.assertIn({"type": "notice", "text": "2 helpers working at the same time"}, self.events)
+
+
+class Rewind(Base):
+    def test_chat_and_files_go_back_to_before_the_message(self):
+        app = App(self.config)
+        self.addCleanup(app.close)
+        chat = app.chat_id
+        (self.work / "a.txt").write_text("one")
+        first = time.time()
+        time.sleep(0.01)
+        box = Toolbox(self.work, self.config.home, self.skills, chat="other chat")
+        box.run("write_file", {"path": "other.txt", "content": "theirs"})  # another chat: left alone
+        mine = Toolbox(self.work, self.config.home, self.skills, chat=chat)
+        mine.run("write_file", {"path": "a.txt", "content": "two"})
+        mine.run("write_file", {"path": "b.txt", "content": "new"})
+        app.agent.messages = [
+            {"role": "user", "content": "start", "time": first - 5},
+            {"role": "assistant", "content": "ok", "tool_calls": []},
+            {"role": "user", "content": "change a and make b", "time": first},
+            {"role": "assistant", "content": "", "tool_calls": []}]
+        done = app.action("/api/chat/rewind", {"time": first + 99, "text": "change a and make b"})
+        self.assertEqual(done, {"text": "change a and make b", "restored": 2})
+        self.assertEqual(len(app.agent.messages), 2)
+        self.assertEqual((self.work / "a.txt").read_text(), "one")
+        self.assertFalse((self.work / "b.txt").exists())
+        self.assertEqual((self.work / "other.txt").read_text(), "theirs")
+        with self.assertRaises(ValueError):
+            app.action("/api/chat/rewind", {"index": 1})
 
 
 class TodoList(Base):

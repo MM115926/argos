@@ -30,6 +30,8 @@ DEFAULTS = {
     "sandbox": False,
     "hf_token_sealed": "",
     "disabled_skills": [],
+    "allow_rules": [],
+    "fallback": "",  # the model that goes on when the chosen one cannot be reached; empty: none  # lasting permissions: {"tool": ..., "match": ...}, see tools.rule_for
     "app": {
         "start_minimized": True,  # applies to the launch done by Windows at sign-in
         "keep_running": False,

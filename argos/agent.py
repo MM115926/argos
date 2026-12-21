@@ -2,16 +2,18 @@
 import json
 import logging
 import re
+import subprocess
 import threading
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import requests
 
-from . import memory, providers, redact, skills as skills_module
-from .tools import OUTSIDE, SPECS, ToolError, Toolbox
+from . import commands, hooks, memory, providers, redact, skills as skills_module
+from .tools import OUTSIDE, SPECS, ToolError, Toolbox, rule_allows, rule_for, rule_label
 
 log = logging.getLogger("argos")
 
@@ -119,6 +121,24 @@ RECALL = {"name": "recall",
               "query": {"type": "string"}, "message": {"type": "integer"}, "offset": {"type": "integer"}}}}
 
 
+PROPOSE = {"name": "propose_plan",
+           "description": "Plan mode: show the user your finished plan, in Markdown, to approve. If they approve, "
+                          "plan mode ends and you carry it out.",
+           "parameters": {"type": "object", "required": ["plan"], "properties": {"plan": {"type": "string"}}}}
+ASK_USER = {"name": "ask_user",
+            "description": "Ask the user to choose when the decision is theirs and you cannot settle it yourself: "
+                           "question, and 2-4 short options (they can also write their own answer). Not for "
+                           "permission to act: that is asked by itself.",
+            "parameters": {"type": "object", "required": ["question", "options"], "properties": {
+                "question": {"type": "string"}, "options": {"type": "array", "items": {"type": "string"}}}}}
+# What plan mode offers: looking, never changing
+PLAN_TOOLS = {"read_file", "list_dir", "glob", "grep", "web_search", "web_fetch", "screen", "look", "skill",
+              "recall", "todo", "propose_plan", "ask_user"}
+PLANNING = ("\n# Plan mode\nThe user wants a plan before any change. Look at whatever you need with the tools you "
+            "have; change nothing. When you know what to do, call propose_plan with the steps, the files involved "
+            "and how you will check the result. Ask the user only what you cannot find out.\n")
+
+
 def recall(messages, query="", message=0, offset=0, limit=8000):
     def whole(m):
         calls = [c for c in m.get("tool_calls") or [] if c["name"] != "recall"]
@@ -153,6 +173,24 @@ def recall(messages, query="", message=0, offset=0, limit=8000):
     return "\n\n".join(found)[:limit] or "Nothing matches: try fewer or different words"
 
 
+def git_state(workspace):
+    """Branch, changed files and last commits of the working folder, when it is a repository."""
+    if not (Path(workspace) / ".git").exists():
+        return ""
+    out = []
+    for args in (["status", "--short", "--branch"], ["log", "--oneline", "-5"]):
+        try:
+            done = subprocess.run(["git", *args], cwd=workspace, capture_output=True, timeout=5,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+        if done.returncode:
+            return ""
+        lines = done.stdout.decode("utf-8", "replace").strip().split("\n")
+        out.append("\n".join(lines[:30]) + (f"\n… {len(lines) - 30} more" if len(lines) > 30 else ""))
+    return f"\n# Git (when this request arrived)\n{out[0]}\nRecent commits:\n{out[1]}\n"
+
+
 def system_prompt(workspace, context, skills, tools, custom="", spoken=False):
     workspace = Path(workspace)
     text = (
@@ -180,6 +218,7 @@ def system_prompt(workspace, context, skills, tools, custom="", spoken=False):
     if "point" in tools:
         text += "To explain something that is on the screen, or how to do it there, look at it and use the point tool: it " \
                 "draws over it while your words are said. Put the explanation in it and do not repeat it in your reply.\n"
+    text += git_state(workspace)
     for name in ("ARGOS.md", "AGENTS.md", "CLAUDE.md"):
         path = workspace / name
         if path.is_file():
@@ -274,6 +313,7 @@ class Agent:
         self.ratio = 1.0  # tokens the server counts for each one estimated, when it is more
         self.messages = []
         self.always = set()
+        self.planning = False  # plan mode: only reading until the user approves a plan
         self.cancel = threading.Event()
         self.steering = deque()
         self.reminders = self.overlay = self.orb = self.narrator = None  # for the remind, point and orb tools
@@ -297,7 +337,7 @@ class Agent:
                        limit=max(2000, min(24000, context * CHARS_PER_TOKEN // 5)),
                        cancel=self.cancel, disabled=data["disabled_skills"],
                        sees=bool(self.config.profile().get("vision")),
-                       sandboxed=bool(data.get("sandbox")), processes=self.processes)
+                       sandboxed=bool(data.get("sandbox")), processes=self.processes, chat=self.chat_id)
         box.detach, box.announce = self.detach, self.announce
         box.reminders, box.overlay, box.orb, box.narrator = self.reminders, self.overlay, self.orb, \
             self.narrator and self.narrator()
@@ -348,7 +388,11 @@ class Agent:
         # A leading /skill-name loads the skill without relying on the model to decide
         if text.startswith("/"):
             name, _, rest = text[1:].partition(" ")
-            if any(s["name"] == name for s in active):
+            saved = commands.expand(self.config.home, box.workspace, text)
+            if saved is not None:
+                emit({"type": "notice", "text": f"Command /{name}"})
+                text = saved
+            elif any(s["name"] == name for s in active):
                 text = f"{box.run('skill', {'name': name})[0]}\n\n# Request\n{rest or 'Follow the skill.'}"
 
         available = {"look": self.vision, "screen": self.vision or box.sees, "skill": active, "remind": self.reminders,
@@ -358,7 +402,7 @@ class Agent:
         available["task"] = available["memory"] = available["todo"] = not self.helper
         if box.sandboxed:
             available.update(dict.fromkeys(OUTSIDE, False))
-        specs = [s for s in SPECS if available.get(s["name"], True)]
+        specs = [s for s in SPECS if available.get(s["name"], True)] + ([] if self.helper else [ASK_USER])
         if self.mcp and not box.sandboxed:  # MCP servers run outside the sandbox
             specs += self.mcp.specs()
             for error in self.mcp.errors:
@@ -373,6 +417,15 @@ class Agent:
             system += ("\nCommands run in a sandbox: they only reach the working folder, there is no network, "
                        "and installed programs other than Windows tools and Python may be unavailable. "
                        "Use relative paths.\n")
+        every, plain = specs, system
+
+        def mode():
+            if not self.planning:
+                return every, plain
+            return [s for s in every if s["name"] in PLAN_TOOLS] + [PROPOSE], plain + PLANNING
+
+        planned = self.planning
+        specs, system = mode()
         max_tokens = max(1024, min(16000, context // 4))
         overhead = (len(system) + len(json.dumps(specs))) // CHARS_PER_TOKEN
         self.messages.append({"role": "user", "content": text, "images": images, "time": time.time()})
@@ -392,6 +445,10 @@ class Agent:
         limit_steps, taken = int(self.config.data["app"]["step_limit"]), 0
         while not limit_steps or taken < limit_steps:
             taken += 1
+            if planned != self.planning:  # a plan approved, or the mode switched by the user meanwhile
+                planned = self.planning
+                specs, system = mode()
+                overhead = (len(system) + len(json.dumps(specs))) // CHARS_PER_TOKEN
             while self.steering:
                 number, added, pictures = self.steering.popleft()
                 self.messages.append({"role": "user", "content": added, "images": pictures, "steer": True,
@@ -410,7 +467,7 @@ class Agent:
                     self._summarize(profile, history, len(self.messages) - len(history), emit)
                 if history != self.messages and RECALL not in specs:
                     specs = [*specs, RECALL]  # only offered once something is out of sight
-                reply, partial, rejected = None, [], None
+                reply, partial, rejected, spare = None, [], None, None
                 log.info("Model request: %s (%s), %d messages", profile["name"], profile["url"], len(history))
                 estimate = overhead + sum(size(m) for m in history)
                 # Never ask for more than is left: servers refuse the whole request
@@ -435,12 +492,21 @@ class Agent:
                                 emit({"type": "speed", "tps": live, "exact": False})
                 except providers.ProviderError as error:
                     rejected = overflow(error)
-                    if not rejected or speed.pieces or attempt == 3:
+                    spare = None if rejected or speed.pieces else self._fallback(profile, error, emit)
+                    if spare:
+                        profile = spare
+                    elif not rejected or speed.pieces or attempt == 3:
                         raise
                 finally:
                     stream.close()
                     if reply is None and partial:
                         self.messages.append({"role": "assistant", "content": "".join(partial), "tool_calls": []})
+                if spare:  # the rest of this answer goes to the other model
+                    configured = context = profile["context"]
+                    max_tokens = max(1024, min(16000, context // 4))
+                    local = profile["type"] == "ollama" or (
+                        profile["type"] == "openai" and urlsplit(profile["url"]).hostname != "api.openai.com")
+                    continue
                 if not rejected:
                     break
                 # The server counted: keep its figures, make room and ask again
@@ -500,9 +566,17 @@ class Agent:
                 if not reply["content"].strip():
                     emit({"type": "notice", "text": "The model returned an empty reply"})
                 return
+            # Several helpers asked for in one reply work at the same time
+            helpers = [c for c in calls if c["name"] == "task" and "_invalid" not in c["args"] and not self.helper]
+            early = {}
+            if len(helpers) > 1:
+                emit({"type": "notice", "text": f"{len(helpers)} helpers working at the same time"})
+                with ThreadPoolExecutor(max_workers=min(4, len(helpers))) as pool:
+                    running = {c["id"]: pool.submit(self._call, box, c, emit, ask) for c in helpers}
+                    early = {number: job.result() for number, job in running.items()}
             for call in calls:
                 # Every call needs its result, even when cancelled, or the API rejects the history
-                output, pictures, ok = self._call(box, call, emit, ask)
+                output, pictures, ok = early.pop(call["id"], None) or self._call(box, call, emit, ask)
                 if reply["truncated"] and "_invalid" in call["args"]:
                     output = ("Error: the call was cut off by the length limit. Do it in smaller pieces "
                               "(write_file with the first part, then edit_file to add the rest).")
@@ -541,6 +615,32 @@ class Agent:
                                      f"{self.summary}\n\n"
                                      f"{history[0]['content']}")
 
+    def _fallback(self, profile, error, emit):
+        """The model chosen in Settings to take over when this one cannot be reached, or None."""
+        name = self.config.data.get("fallback") or ""
+        if not name or name == profile["name"] or not any(p["name"] == name for p in self.config.data["profiles"]):
+            return None
+        spare = self.config.profile(name)
+        emit({"type": "notice", "text": f"{profile['name']} failed ({str(error)[:200]}). Going on with {name}"})
+        if spare.get("local"):
+            files = spare["local"]
+            spare = {**spare, "url": self.server.url(files["model"], files["projector"],
+                                                     ["-c", str(spare["context"]), "--jinja"], self.cancel)}
+        return spare
+
+    def _propose(self, call, args, emit, ask):
+        plan = str(args.get("plan", "")).strip()
+        if not plan:
+            raise ToolError("plan is empty")
+        if not self.planning:
+            return "Plan mode is already off: carry the plan out.", [], True
+        # Even in free mode: approving the plan is the point of the mode
+        if ask(call["id"], "propose_plan", plan) not in ("allow", "always", "rule"):
+            return "The user did not approve the plan. Stop and ask what they want changed.", [], False
+        self.planning = False
+        emit({"type": "plan_mode", "on": False})
+        return "The user approved the plan. Plan mode is off: carry it out now.", [], True
+
     def _hides(self, profile):
         return self.config.data["app"].get("hide_secrets", True) and redact.remote(profile["url"])
 
@@ -572,13 +672,41 @@ class Agent:
                     raise ToolError("Not done: the text holds a secret mark from an earlier session, which "
                                     "can no longer be undone. Ask the user for the value or leave that part out.")
             forced = "_invalid" not in args and box.forced(name, args)  # risky: asked even in free mode
+            if name == "propose_plan":
+                return self._propose(call, args, emit, ask)
+            if name == "ask_user" and not self.helper:
+                question = str(args.get("question", "")).strip()
+                options = [str(o).strip() for o in args.get("options") or [] if str(o).strip()][:6]
+                if not question:
+                    raise ToolError("question is empty")
+                answer = ask(call["id"], name, question, options=options)
+                if answer in ("deny", "", None):
+                    return "The user did not answer. Go on with what you can do without it, or stop and say why.", [], False
+                return f"The user answered: {answer}", [], True
+            if self.planning and name not in PLAN_TOOLS:
+                return ("Not done: plan mode is on, so nothing can be changed yet. Finish looking and call "
+                        "propose_plan."), [], False
+            rules = self.config.data.get("allow_rules") or []
             if "_invalid" not in args and (forced or box.needs_permission(name, args)
-                                           and not self.config.data["free_mode"] and name not in self.always):
-                decision = ask(call["id"], name, box.preview(name, args))
+                                           and not self.config.data["free_mode"] and name not in self.always
+                                           and not rule_allows(rules, name, args)):
+                rule = None if forced else rule_for(name, args)
+                decision = ask(call["id"], name, box.preview(name, args), *([rule_label(rule)] if rule else []))
                 if decision == "always" and not forced:
                     self.always.add(name)
-                if decision not in ("allow", "always"):
+                if decision == "rule" and rule:
+                    self.config.data["allow_rules"] = [*rules, rule]
+                    self.config.save()
+                if decision not in ("allow", "always", "rule"):
                     return "The user did not allow it. Do not try another way without asking.", [], False
+            target = ""
+            if args.get("path") and name in ("read_file", "write_file", "edit_file", "list_dir", "glob", "grep"):
+                target = box.resolve(args["path"])
+            blocked, said = hooks.run(self.config.home, box.workspace, "before", name, args, target=target)
+            if blocked:
+                return f"Not done: a hook of the user stopped it.\n{said}", [], False
+            if said:
+                emit({"type": "notice", "text": f"Hook: {said[:300]}"})
             if name.startswith("mcp__") and self.mcp and not box.sandboxed:
                 output, pictures = self.mcp.call(name, args)
                 output = output[:box.limit]
@@ -594,6 +722,9 @@ class Agent:
                 output, pictures = box.run(name, args)
             # A command that ran and failed is a failure too
             ok = name != "run_command" or not FAILED_COMMAND.search(output)
+            said = hooks.run(self.config.home, box.workspace, "after", name, args, output, target)[1]
+            if said:
+                output += f"\n[After this, a hook of the user printed]\n{said}"
             log.info("Tool %s: %s", name, "ok" if ok else "ended with an error")
             return output, pictures, ok
         except (ToolError, OSError, ValueError, TypeError, UnicodeError, RuntimeError,

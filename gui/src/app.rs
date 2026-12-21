@@ -125,6 +125,8 @@ pub struct App {
     pub attached: Message,
     pub queued: Vec<Message>,
     pub focus_input: bool,
+    /// Plan mode: the agent only looks until a plan is approved
+    pub planning: bool,
     ids: u64,
 
     pub tab_skills: bool,
@@ -167,7 +169,7 @@ impl App {
             in_flight: None, waiting: false, answer: None, thinking: None, live: Vec::new(), followed: 0, shown_run: 0,
             used: 0, context: None, speed: "– tok/s".into(), worked: 0.0, started_at: None, started: None,
             title_from_chat: String::new(),
-            input: String::new(), attached: empty_message(), queued: Vec::new(), focus_input: true, ids: 0,
+            input: String::new(), attached: empty_message(), queued: Vec::new(), focus_input: true, planning: false, ids: 0,
             tab_skills: false, skill_filter: String::new(), syncing_skills: false, workspace: String::new(),
             rename: None, served: Default::default(), probed: String::new(), dot: (0, "Checking…".into()),
             loaded: Vec::new(), download: Value::Null, log_alert: false,
@@ -281,15 +283,8 @@ impl App {
         if self.context.is_some() {
             self.context = self.active_profile()["context"].as_u64();
         }
-        if !self.settings.editing_instructions {
-            self.settings.instructions = text(&self.state["instructions"]).into();
-        }
-        for (i, scope) in ["global", "chat"].into_iter().enumerate() {
-            if !self.settings.editing_memory[i] {
-                self.settings.memory[i] = text(&self.state["memory"][scope]).into();
-            }
-        }
         self.settings.step_limit = self.option("step_limit").to_string();
+        self.planning = self.state["planning"] == true;
         let voice = self.state["voice"].take();
         self.voice_status(voice);
         self.phone_picture();
@@ -656,6 +651,7 @@ impl App {
                 self.add(Item::Notice { value: text(&event["text"]).into(), error: true });
                 self.log_alert = true;
             }
+            "plan_mode" => self.planning = event["on"] == true,
             "usage" => {
                 self.used = event["used"].as_u64().unwrap_or(0);
                 self.context = event["context"].as_u64();
