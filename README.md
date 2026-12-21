@@ -142,3 +142,7 @@ They need no GPU and no models: the model server is simulated.
 ## Security
 
 The interface listens only on the loopback address and requires a per-launch token. API keys are encrypted with Windows DPAPI.
+
+## License
+
+[MIT](LICENSE)
