@@ -11,7 +11,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import clipboard, control, documents, guide, hands, sandbox, screen, sketch, uia, web_tools, windows
+from . import clipboard, control, documents, guide, hands, n8n, sandbox, screen, sketch, uia, web_tools, windows
 from .phrases import Phrases
 
 # Key combos that close, delete or quit need a yes every time, even in free mode
@@ -124,6 +124,20 @@ SPECS = [
               "text": _S, "status": {"type": "string", "enum": ["pending", "active", "done"]}}}}),
     _spec("clipboard", "Read the text on the user's clipboard (action read) or put text on it (action write, with "
           "text).", ["action"], action=_S, text=_S),
+    _spec("n8n", "The user's n8n automations. action: nodes (query: find node types); node (type, optional "
+          "resource and operation: the parameters it takes; look before using a node you are unsure of); list; get (id); create (workflow); update (id, workflow: "
+          "the whole new version); activate / deactivate / delete (id); run (id, data: sent to its Webhook "
+          "trigger; the workflow must be active); executions (optional id); execution (execution: its id, to "
+          "see each node's output and the error where it stopped). workflow is short: {name, nodes: [{name, "
+          "type, parameters}], connections: [\"A -> B\"]}. type without its package (httpRequest, code, if, "
+          "switch, set, merge, scheduleTrigger, webhook, gmail...; AI nodes as @n8n/n8n-nodes-langchain.agent); "
+          "versions and layout are filled in. Outputs by number or name: \"Check:true -> Send\", \"Check:false -> "
+          "Log\", \"Loop:done -> Report\"; a second input: \"Extra -> Merge:1\"; AI sub-nodes: \"Model "
+          "-[ai_languageModel]> Agent\". Start with a trigger. Leave credentials out: the user picks them in "
+          "the editor. To fix a workflow, get it, change it and update it with every node. After building, "
+          "run it or read its last execution to check it.",
+          ["action"], action=_S, id=_S, execution=_S, query=_S, type=_S, resource=_S, operation=_S,
+          workflow={"type": "object"}, data={"type": "object"}),
     _spec("memory", "Keep something for later conversations. action: add (text), replace (old by text) or "
           "remove (old). scope: chat (only this conversation) or global (every conversation). What is saved "
           "is already in your instructions.", ["action", "scope"], action=_S, scope=_S, text=_S, old=_S),
@@ -133,7 +147,7 @@ SPECS = [
 ASK = {"write_file", "edit_file", "run_command", "process", "web_search", "web_fetch", "computer", "screen",
        "clipboard"}
 # Not offered in the sandbox: they would reach outside it
-OUTSIDE = ("web_search", "web_fetch", "computer", "screen", "look", "point", "clipboard")
+OUTSIDE = ("web_search", "web_fetch", "computer", "screen", "look", "point", "clipboard", "n8n")
 TODO_MARKS = {"pending": "[ ]", "active": "[>]", "done": "[x]"}
 # A rule for one command must not let another ride along: chains, pipes, redirection, and PowerShell's
 # subexpressions and script blocks, which run inside the arguments
@@ -301,7 +315,7 @@ class Backups:
 
 class Toolbox:
     def __init__(self, workspace, home, skills, vision=None, limit=12000, cancel=None, disabled=(), sees=False,
-                 sandboxed=False, processes=None, chat=""):
+                 sandboxed=False, processes=None, chat="", n8n_settings=None):
         self.workspace = Path(workspace).resolve()
         self.home = Path(home).resolve()
         self.skills = skills
@@ -313,6 +327,7 @@ class Toolbox:
         self.detach = threading.Event()  # set by the user: stop waiting for the current command
         self.announce = set()  # background commands whose end the model has not heard of
         self.sandboxed = sandboxed
+        self.n8n = n8n_settings or {}
         self.processes = {} if processes is None else processes  # id: [process, log, bytes read]
         self.backups = Backups(self.home / "backups", chat)
         self.phrases = Phrases(self.home)
@@ -374,6 +389,8 @@ class Toolbox:
             return args.get("action") != "output"
         if name in ASK or name.startswith("mcp__"):
             return True
+        if name == "n8n":
+            return args.get("action") in n8n.WRITES
         if name == "look":
             return bool(self.vision) and not self.vision.running
         if name in ("read_file", "list_dir", "glob", "grep"):
@@ -406,6 +423,18 @@ class Toolbox:
                     + (f"\n{'' if args.get('borrow') else 'on '}{self.under}" if self.under else "") + f"\n{args.get('text', '')}")
         if name.startswith("mcp__"):
             return f"{name}\n{json.dumps(args, ensure_ascii=False, indent=2)[:4000]}"
+        if name == "n8n":
+            action = args.get("action")
+            if action in ("create", "update"):
+                body = args.get("workflow") or {}
+                nodes = ", ".join(f"{n.get('name')} [{n8n.short_type(n8n.full_type(n.get('type', '?')))}]"
+                                  for n in body.get("nodes", []) if isinstance(n, dict))
+                wires = "\n".join(f"  {w}" for w in body.get("connections", []) if isinstance(w, str))
+                where = "Create" if action == "create" else f"Replace workflow {args.get('id')} with"
+                return f"{where} the n8n workflow \"{body.get('name')}\"\nNodes: {nodes}\n{wires}".rstrip()
+            if action == "run":
+                return f"Run n8n workflow {args.get('id')} with:\n{json.dumps(args.get('data') or {}, ensure_ascii=False)[:1500]}"
+            return f"{str(action).capitalize()} n8n workflow {args.get('id')}"
         if name == "clipboard":
             if args.get("action") == "write":
                 return f"Replace what is on your clipboard with:\n{args.get('text', '')}"
@@ -873,6 +902,12 @@ class Toolbox:
         done = sum(i.get("status") == "done" for i in items)
         rows = [f"{TODO_MARKS[i.get('status', 'pending')]} {str(i['text']).strip()}" for i in items]
         return f"{done}/{len(items)} done\n" + "\n".join(rows)
+
+    def _n8n(self, args):
+        try:
+            return n8n.run_tool(self.n8n, args)
+        except n8n.N8nError as error:
+            raise ToolError(str(error)) from None
 
     def _clipboard(self, args):
         if args["action"] == "write":

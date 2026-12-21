@@ -27,6 +27,7 @@ A local coding agent with eyes: it reads, edits and runs code with the model you
 - **Backup model.** Choose one in Settings: when the model in use cannot be reached, the same answer goes on with the backup.
 - **Rewind.** Hover one of your messages and press the rewind arrow: the chat goes back to before it, the files Argos changed since are restored, and the message returns to the input to edit.
 - **Helpers at the same time.** Several helper tasks asked for in one reply run in parallel (up to four).
+- **n8n.** Connect your n8n instance and Argos builds complete workflows from a description, runs them and fixes what fails. See [n8n](#n8n).
 - **Plan mode.** Press **Plan** or Shift+Tab: Argos can only look (read, search, browse, screenshots) and ends with a plan you approve before anything changes. Approving it ends the mode, and the work starts at once.
 - **Hugging Face.** Search any model, filter it by size, read its model card, see its quantization, parameters and size in boxes, and download it or use it. A **Downloads** page shows the speed live, a graph of the last 90 seconds, time left, the progress of every file, the queue and what has finished. A GGUF model that arrives is added to the model list by itself, under its own Hugging Face heading.
 - **Memory.** Argos notes what will matter later, for every chat or only the open one, in Markdown files under `%LOCALAPPDATA%\\argos\\memory`. Each note shows in the chat as it is saved, and both can be edited from Settings or with any editor.
@@ -109,6 +110,19 @@ What it does not protect: files inside the working folder, including scripts tha
 ```
 
 Only add servers you trust: they run with your permissions.
+
+## n8n
+
+Argos builds, fixes and runs [n8n](https://n8n.io) workflows through n8n's public API, on your own instance or on n8n Cloud.
+
+1. In n8n: **Settings → n8n API → Create an API key**.
+2. In Argos: **Settings → Agent → n8n**, enter the address (for example `http://localhost:5678`) and the key, and press **Save**. The key is stored encrypted with Windows DPAPI and never reaches the model.
+
+Then ask for what you want ("every morning, fetch these three feeds, keep what mentions X and send it to me on Telegram"). The model writes the workflow in a short form, with node types without their package and the wiring as lines like `Check:true -> Send`. Argos turns that into n8n's JSON, filling in node versions and laying the nodes out. Before using a node, the model can look up the parameters it takes in the catalogue of n8n's own nodes. Argos reads that catalogue once from an n8n installed on this PC (the `n8n` on PATH, npm's global folder, or the folder set as `n8n.folder` in `config.json`) and keeps it in the data folder; n8n's node descriptions are under n8n's licence and are not shipped with Argos. Without a local n8n, the model has to give each node's version itself. After building, it runs the workflow through its Webhook trigger, reads each node's output in the last execution, and fixes what failed.
+
+Reading workflows and executions needs no permission. Creating, changing, activating, deleting and running a workflow asks first. Credentials are never filled in by Argos: pick them in the n8n editor, whose link Argos gives you.
+
+To run n8n on this PC: `npx n8n` (Node.js 24 or later for n8n 2.x), then open `http://localhost:5678` and create the owner account.
 
 ## Tests
 

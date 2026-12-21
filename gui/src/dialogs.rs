@@ -103,6 +103,10 @@ pub struct SettingsDialog {
     pub md: Option<(usize, String)>,
     pub step_limit: String,
     hf_token: String,
+    /// n8n: the address while it is being typed, the key, and the answer of the last check
+    n8n_url: Option<String>,
+    n8n_key: String,
+    n8n_state: String,
     phone_url: String,
     qr: Option<TextureHandle>,
 }
@@ -1150,6 +1154,30 @@ impl App {
             if ghost(ui, "Edit").clicked() {
                 self.send_then("/api/system/mcp", json!({}), |_, _| {});
             }
+        });
+        let saved_url = text(&self.config()["n8n"]["url"]).to_owned();
+        let state = if !self.settings.n8n_state.is_empty() {
+            self.settings.n8n_state.clone()
+        } else if self.config()["n8n"]["has_key"] == true {
+            "Connected: Argos can build and run your workflows".to_owned()
+        } else {
+            "Address and API key (n8n → Settings → n8n API) to let Argos build your workflows".to_owned()
+        };
+        setting(ui, "n8n", &state, |ui| {
+            if ghost(ui, "Save").clicked() {
+                let url = self.settings.n8n_url.take().unwrap_or_else(|| saved_url.clone());
+                let key = std::mem::take(&mut self.settings.n8n_key);
+                self.send_then("/api/settings", json!({"n8n": {"url": url, "key": key}}), |app, _| {
+                    app.send_then("/api/n8n/check", json!({}), |app, found| {
+                        app.settings.n8n_state = format!("Connected: {} workflow(s)", found["workflows"]);
+                        app.refresh();
+                    });
+                });
+            }
+            ui.add(egui::TextEdit::singleline(&mut self.settings.n8n_key).margin(FIELD).password(true)
+                .hint_text("API key").desired_width(90.0));
+            let url = self.settings.n8n_url.get_or_insert_with(|| saved_url.clone());
+            ui.add(egui::TextEdit::singleline(url).margin(FIELD).hint_text("http://localhost:5678").desired_width(150.0));
         });
         let token = if self.config()["has_hf_token"] == true {
             "Saved. Empty and Save to remove it"

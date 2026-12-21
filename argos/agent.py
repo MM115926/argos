@@ -337,7 +337,8 @@ class Agent:
                        limit=max(2000, min(24000, context * CHARS_PER_TOKEN // 5)),
                        cancel=self.cancel, disabled=data["disabled_skills"],
                        sees=bool(self.config.profile().get("vision")),
-                       sandboxed=bool(data.get("sandbox")), processes=self.processes, chat=self.chat_id)
+                       sandboxed=bool(data.get("sandbox")), processes=self.processes, chat=self.chat_id,
+                       n8n_settings=self.config.n8n())
         box.detach, box.announce = self.detach, self.announce
         box.reminders, box.overlay, box.orb, box.narrator = self.reminders, self.overlay, self.orb, \
             self.narrator and self.narrator()
@@ -400,6 +401,7 @@ class Agent:
                      "point": self.overlay and (self.vision or box.sees)}
         available["computer"] = box.sees or bool(self.vision)  # without sight, the text on the screen gives the places
         available["task"] = available["memory"] = available["todo"] = not self.helper
+        available["n8n"] = bool(box.n8n.get("url") and box.n8n.get("key"))
         if box.sandboxed:
             available.update(dict.fromkeys(OUTSIDE, False))
         specs = [s for s in SPECS if available.get(s["name"], True)] + ([] if self.helper else [ASK_USER])

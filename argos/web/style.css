@@ -376,6 +376,7 @@ body.still * { animation: none !important; transition: none !important; }
 .setting strong { display: block; font-weight: 500; }
 .setting small { display: block; font-size: 11.5px; color: var(--dim); overflow-wrap: anywhere; }
 .setting select, .setting input { width: 100px; }
+.setting.n8n #n8n-url { width: 170px; }
 #settings .panel-head { position: sticky; top: 0; z-index: 1; background: var(--surface); }
 
 /* logs */

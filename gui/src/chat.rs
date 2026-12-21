@@ -152,6 +152,7 @@ impl Tool {
             "propose_plan" => ("Proposed plan", icon::CHECK),
             "ask_user" => ("Question", icon::BOOK),
             "clipboard" => ("Clipboard", icon::COPY),
+            "n8n" => ("n8n workflow", icon::BOLT),
             other => (other, icon::BOLT),
         }
     }
@@ -202,6 +203,7 @@ impl Item {
             "process" => "controlling this background command",
             "web_search" => "searching the web for this",
             "web_fetch" => "reading this web page",
+            "n8n" => "changing your n8n workflows",
             "computer" => "using the mouse and keyboard",
             t if t.starts_with("mcp__") => "using this MCP tool",
             _ => "reading outside the working folder",

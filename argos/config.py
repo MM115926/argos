@@ -30,8 +30,9 @@ DEFAULTS = {
     "sandbox": False,
     "hf_token_sealed": "",
     "disabled_skills": [],
-    "allow_rules": [],
-    "fallback": "",  # the model that goes on when the chosen one cannot be reached; empty: none  # lasting permissions: {"tool": ..., "match": ...}, see tools.rule_for
+    "allow_rules": [],  # lasting permissions: {"tool": ..., "match": ...}, see tools.rule_for
+    "fallback": "",  # the model that goes on when the chosen one cannot be reached; empty: none
+    "n8n": {"url": "", "key_sealed": "", "folder": ""},  # folder: where n8n is installed, to read its nodes
     "app": {
         "start_minimized": True,  # applies to the launch done by Windows at sign-in
         "keep_running": False,
@@ -137,7 +138,7 @@ class Config:
         if self.path.exists():
             try:
                 saved = json.loads(self.path.read_text(encoding="utf-8"))
-                nested = {k: {**self.data[k], **saved.get(k, {})} for k in ("vision", "app", "voice")}
+                nested = {k: {**self.data[k], **saved.get(k, {})} for k in ("vision", "app", "voice", "n8n")}
                 self.data.update(saved)
                 self.data.update(nested)
             except (ValueError, OSError):
@@ -165,7 +166,27 @@ class Config:
         data["has_hf_token"] = bool(data.pop("hf_token_sealed", ""))
         for profile in data["profiles"]:
             profile["has_key"] = bool(profile.pop("key_sealed", ""))
+        data["n8n"] = {"url": data["n8n"].get("url", ""), "has_key": bool(data["n8n"].get("key_sealed"))}
         return data
+
+    def n8n(self):
+        found = self.data["n8n"]
+        return {"url": found.get("url", ""), "key": unseal(found.get("key_sealed", "")),
+                "folder": found.get("folder", ""), "home": str(self.home)}
+
+    def save_n8n(self, url, key="", folder=None):
+        url = str(url or "").strip().rstrip("/")
+        if url and not url.startswith(("http://", "https://")):
+            raise ValueError("The n8n address must start with http:// or https://")
+        with self.lock:
+            previous = self.data["n8n"]
+            # Like a model's key: it never travels to another address
+            sealed = previous.get("key_sealed", "") if previous.get("url") == url else ""
+            if key.strip():
+                sealed = seal(key.strip())
+            folder = previous.get("folder", "") if folder is None else str(folder).strip().strip('"')
+            self.data["n8n"] = {"url": url, "key_sealed": sealed if url else "", "folder": folder}
+            self.save()
 
     def save_profile(self, profile, old_name=None):
         name = str(profile.get("name", "")).strip()

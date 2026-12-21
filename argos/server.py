@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from .remote import Feed, Remote
-from . import __version__, applog, commands, desktop, hooks, documents, local, mcp, memory, overlay, providers, sandbox, shapes, system, vision as vision_module
+from . import __version__, applog, commands, desktop, hooks, documents, local, mcp, memory, n8n, overlay, providers, sandbox, shapes, system, vision as vision_module
 from . import voice as voice_module
 from .agent import Agent
 from .config import seal
@@ -309,6 +309,11 @@ class App:
             self.stop()
         elif path == "/api/background":
             self.agent.detach.set()
+        elif path == "/api/n8n/check":
+            try:
+                return {"workflows": n8n.check(self.config.n8n())}
+            except n8n.N8nError as error:
+                raise ValueError(str(error)) from None
         elif path == "/api/chat/rewind":
             if self.busy.locked():
                 raise ValueError("Wait for the reply to finish or stop it")
@@ -485,6 +490,8 @@ class App:
             if body["fallback"] and body["fallback"] not in [p["name"] for p in data["profiles"]]:
                 raise ValueError("Unknown model")
             data["fallback"] = str(body["fallback"] or "")
+        if isinstance(body.get("n8n"), dict):
+            self.config.save_n8n(body["n8n"].get("url"), str(body["n8n"].get("key") or ""), body["n8n"].get("folder"))
         if "free_mode" in body:
             data["free_mode"] = body["free_mode"] is True
             self.agent.always.clear()

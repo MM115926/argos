@@ -6,6 +6,7 @@ import http.client
 import io
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -2215,6 +2216,216 @@ class Rewind(Base):
         self.assertEqual((self.work / "other.txt").read_text(), "theirs")
         with self.assertRaises(ValueError):
             app.action("/api/chat/rewind", {"index": 1})
+
+
+class FakeN8n:
+    """Enough of n8n's public API: workflows in memory, and a webhook that echoes."""
+
+    def __init__(self, key="secret-key"):
+        self.workflows, self.seen = {}, []
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def answer(self, status, payload):
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps(payload).encode())
+
+            def handle_any(self):
+                size = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(size)) if size else None
+                fake.seen.append((self.command, self.path, body))
+                path = self.path.split("?")[0]
+                if path.startswith("/webhook/"):
+                    return self.answer(200, {"got": body, "path": path})
+                if self.headers.get("X-N8N-API-KEY") != key:
+                    return self.answer(401, {"message": "unauthorized"})
+                parts = path.split("/")[3:]
+                if parts == ["workflows"] and self.command == "GET":
+                    return self.answer(200, {"data": list(fake.workflows.values()), "nextCursor": None})
+                if parts == ["workflows"] and self.command == "POST":
+                    if "active" in body:
+                        return self.answer(400, {"message": "request/body/active is read-only"})
+                    number = str(len(fake.workflows) + 1)
+                    fake.workflows[number] = {**body, "id": number, "active": False}
+                    return self.answer(200, fake.workflows[number])
+                if len(parts) >= 2 and parts[0] == "workflows" and parts[1] in fake.workflows:
+                    item = fake.workflows[parts[1]]
+                    if len(parts) == 3:
+                        item["active"] = parts[2] == "activate"
+                    elif self.command == "PUT":
+                        item.update(body)
+                    return self.answer(200, item)
+                if parts[:1] == ["executions"] and len(parts) == 2:
+                    return self.answer(200, {"id": parts[1], "workflowId": "1", "status": "error", "data": {
+                        "resultData": {"runData": {
+                            "Start": [{"data": {"main": [[{"json": {"a": 1}}]]}}],
+                            "Fetch": [{"error": {"message": "getaddrinfo ENOTFOUND nowhere"}}]},
+                            "error": {"message": "getaddrinfo ENOTFOUND nowhere"}}}})
+                return self.answer(404, {"message": "not found"})
+
+            do_GET = do_POST = do_PUT = do_DELETE = handle_any
+
+        self.server = ThreadingHTTPServer(("localhost", 0), Handler)
+        self.url = f"http://localhost:{self.server.server_port}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+
+class N8nWorkflows(Base):
+    FLOW = {"name": "Check site", "nodes": [
+        {"name": "Every hour", "type": "scheduleTrigger", "parameters": {}},
+        {"name": "Fetch", "type": "httpRequest", "parameters": {"url": "https://example.com"}},
+        {"name": "Down?", "type": "if", "parameters": {}},
+        {"name": "Alert", "type": "telegram", "parameters": {"text": "down"}},
+        {"name": "Fine", "type": "noOp"}],
+        "connections": ["Every hour -> Fetch", "Fetch -> Down?", "Down?:true -> Alert", "Down?:false -> Fine"]}
+
+    # n8n's own description of its nodes, cut down: Argos reads it from the user's install
+    BASE = [
+        {"name": "n8n-nodes-base.manualTrigger", "displayName": "Manual Trigger", "version": 1, "properties": []},
+        {"name": "n8n-nodes-base.scheduleTrigger", "displayName": "Schedule Trigger", "version": [1, 1.1, 1.2],
+         "properties": []},
+        {"name": "n8n-nodes-base.httpRequest", "displayName": "HTTP Request", "description": "Makes an HTTP request",
+         "version": [3, 4, 4.1, 4.2], "properties": [
+             {"name": "url", "displayName": "URL", "type": "string", "default": "", "required": True},
+             {"name": "oldThing", "type": "string", "default": "", "displayOptions": {"show": {"@version": [3]}}},
+             {"name": "newThing", "type": "boolean", "default": False,
+              "displayOptions": {"show": {"@version": [{"_cnd": {"gte": 4.1}}]}}}]},
+        {"name": "n8n-nodes-base.if", "displayName": "If", "version": [2, 2.1, 2.2], "properties": []},
+        {"name": "n8n-nodes-base.telegram", "displayName": "Telegram", "version": 1.2, "properties": [],
+         "credentials": [{"name": "telegramApi"}]},
+        {"name": "n8n-nodes-base.noOp", "displayName": "No Operation", "version": 1, "properties": []},
+        {"name": "n8n-nodes-base.set", "displayName": "Edit Fields", "version": [3.3, 3.4], "properties": []},
+        {"name": "n8n-nodes-base.webhook", "displayName": "Webhook", "version": [1, 2], "properties": []},
+        {"name": "n8n-nodes-base.gmail", "displayName": "Gmail", "description": "Consume the Gmail API",
+         "version": [2, 2.1], "credentials": [{"name": "gmailOAuth2"}], "properties": [
+             {"name": "resource", "type": "options", "default": "message",
+              "options": [{"name": "Message", "value": "message"}, {"name": "Label", "value": "label"}]},
+             {"name": "operation", "type": "options", "default": "send",
+              "displayOptions": {"show": {"resource": ["message"]}},
+              "options": [{"name": "Send", "value": "send"}, {"name": "Add Labels", "value": "addLabels"}]},
+             {"name": "sendTo", "type": "string", "default": "", "required": True,
+              "displayOptions": {"show": {"resource": ["message"], "operation": ["send"]}}},
+             {"name": "labelIds", "type": "multiOptions", "default": [],
+              "displayOptions": {"show": {"resource": ["message"], "operation": ["addLabels"]}}}]}]
+    AI = [{"name": "chatTrigger", "displayName": "Chat Trigger", "version": [1, 1.1], "properties": []},
+          {"name": "agent", "displayName": "AI Agent", "version": [1.7, 2], "properties": []},
+          {"name": "lmChatOllama", "displayName": "Ollama Chat Model", "version": 1, "properties": []}]
+
+    def setUp(self):
+        super().setUp()
+        from argos import n8n
+        self.fake = FakeN8n()
+        self.addCleanup(self.fake.server.shutdown)
+        install = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, install, True)
+        for package, nodes in (("n8n-nodes-base", self.BASE), ("@n8n/n8n-nodes-langchain", self.AI)):
+            folder = install / "node_modules" / "n8n" / "node_modules" / package / "dist" / "types"
+            folder.mkdir(parents=True)
+            (folder / "nodes.json").write_text(json.dumps(nodes), encoding="utf-8")
+        self.install = str(install)
+        self.settings = {"url": self.fake.url, "key": "secret-key", "folder": self.install,
+                         "home": str(self.config.home)}
+        self.known = n8n.catalogue(self.config.home, self.install)
+
+    def test_short_form_becomes_n8n_json(self):
+        from argos import n8n
+        body = n8n.build(self.FLOW, self.known)
+        types = {n["name"]: (n["type"], n["typeVersion"]) for n in body["nodes"]}
+        self.assertEqual(types["Fetch"], ("n8n-nodes-base.httpRequest", 4.2))  # the newest the install has
+        self.assertEqual(body["connections"]["Down?"]["main"],
+                         [[{"node": "Alert", "type": "main", "index": 0}], [{"node": "Fine", "type": "main", "index": 0}]])
+        columns = {n["name"]: n["position"][0] for n in body["nodes"]}
+        self.assertLess(columns["Every hour"], columns["Fetch"])
+        self.assertEqual(columns["Alert"], columns["Fine"])
+        agent = n8n.build({"name": "Bot", "nodes": [
+            {"name": "Chat", "type": "@n8n/n8n-nodes-langchain.chatTrigger"},
+            {"name": "Agent", "type": "@n8n/n8n-nodes-langchain.agent"},
+            {"name": "Model", "type": "@n8n/n8n-nodes-langchain.lmChatOllama"}],
+            "connections": ["Chat -> Agent", "Model -[ai_languageModel]> Agent"]}, self.known)
+        self.assertEqual(agent["connections"]["Model"]["ai_languageModel"][0][0]["node"], "Agent")
+        for wrong, message in (({"name": "x", "nodes": [{"name": "A", "type": "set"}]}, "no trigger"),
+                               ({**self.FLOW, "connections": ["Fetch -> Nowhere"]}, "does not exist"),
+                               ({**self.FLOW, "connections": ["Fetch => Down?"]}, "cannot read"),
+                               ({**self.FLOW, "nodes": self.FLOW["nodes"] + [{"name": "X", "type": "madeUpNode"}]},
+                                "Unknown node type madeUpNode")):
+            with self.assertRaisesRegex(n8n.N8nError, message):
+                n8n.build(wrong, self.known)
+        with self.assertRaisesRegex(n8n.N8nError, "Give typeVersion for node Every hour"):
+            n8n.build(self.FLOW, {})  # no n8n on this PC: the model must say the versions
+        given = [{**node, "typeVersion": 1} for node in self.FLOW["nodes"]]
+        self.assertEqual(n8n.build({**self.FLOW, "nodes": given}, {})["nodes"][0]["typeVersion"], 1)
+
+    def test_catalogue_finds_nodes_and_their_parameters(self):
+        from argos import n8n
+        self.assertEqual(len(self.known), 12)
+        self.assertTrue((self.config.home / n8n.CATALOGUE).exists())  # read once, then kept
+        self.assertIn("- gmail v2.1: Gmail. Consume the Gmail API", n8n.find_nodes(self.known, "gmail"))
+        sending = n8n.node_help(self.known, "gmail", "message", "send")
+        self.assertIn('"name": "sendTo"', sending)
+        self.assertIn("Credentials (the user picks them in the editor): gmailOAuth2", sending)
+        self.assertNotIn('"name": "labelIds"', sending)  # it belongs to another operation
+        self.assertIn('"name": "labelIds"', n8n.node_help(self.known, "gmail"))
+        fetch = n8n.node_help(self.known, "httpRequest")
+        self.assertIn('"name": "newThing"', fetch)
+        self.assertNotIn("oldThing", fetch)  # only in version 3
+        self.assertIn('"options": ["message", "label"]', n8n.node_help(self.known, "gmail"))
+        # Without an n8n set up to talk to, the catalogue still answers
+        box = Toolbox(self.work, self.config.home, self.skills, n8n_settings={"home": str(self.config.home)})
+        self.assertIn("httpRequest v4.2", box.run("n8n", {"action": "nodes", "query": "http request"})[0])
+        with mock.patch.object(n8n, "installs", return_value=[]):
+            nowhere = Path(tempfile.mkdtemp())
+            self.addCleanup(shutil.rmtree, nowhere, True)
+            self.assertEqual(n8n.catalogue(nowhere), {})
+            lost = Toolbox(self.work, nowhere, self.skills, n8n_settings={"home": str(nowhere)})
+            with self.assertRaisesRegex(ToolError, "No n8n is installed"):
+                lost.run("n8n", {"action": "nodes", "query": "gmail"})
+
+    def test_tool_builds_runs_and_reads_errors(self):
+        box = Toolbox(self.work, self.config.home, self.skills, n8n_settings=self.settings)
+        self.assertTrue(box.needs_permission("n8n", {"action": "create"}))
+        self.assertFalse(box.needs_permission("n8n", {"action": "list"}))
+        self.assertIn("Every hour -> Fetch", box.preview("n8n", {"action": "create", "workflow": self.FLOW}))
+        made = box.run("n8n", {"action": "create", "workflow": self.FLOW})[0]
+        self.assertIn("(id 1), 5 nodes", made)
+        self.assertIn(f"{self.fake.url}/workflow/1", made)
+        self.assertIn("Down?:1 -> Fine", box.run("n8n", {"action": "get", "id": "1"})[0])
+        self.assertIn("1: Check site (inactive)", box.run("n8n", {"action": "list"})[0])
+        with self.assertRaisesRegex(ToolError, "Webhook"):
+            box.run("n8n", {"action": "run", "id": "1"})
+        hook = {"name": "Hook", "nodes": [{"name": "In", "type": "webhook",
+                                           "parameters": {"path": "ping", "httpMethod": "POST"}}], "connections": []}
+        box.run("n8n", {"action": "create", "workflow": hook})
+        with self.assertRaisesRegex(ToolError, "Activate"):
+            box.run("n8n", {"action": "run", "id": "2"})
+        self.assertIn("now active", box.run("n8n", {"action": "activate", "id": "2"})[0])
+        ran = box.run("n8n", {"action": "run", "id": "2", "data": {"x": 5}})[0]
+        self.assertIn("/webhook/ping → 200", ran)
+        self.assertIn('"x": 5', ran)
+        failed = box.run("n8n", {"action": "execution", "execution": "9"})[0]
+        self.assertIn("Fetch: ERROR getaddrinfo ENOTFOUND nowhere", failed)
+        self.assertIn("Start: 1 item(s)", failed)
+        wrong = Toolbox(self.work, self.config.home, self.skills, n8n_settings={**self.settings, "key": "bad"})
+        with self.assertRaisesRegex(ToolError, "refused the API key"):
+            wrong.run("n8n", {"action": "list"})
+
+    def test_key_is_sealed_and_stays_with_its_address(self):
+        self.config.save_n8n(self.fake.url, "secret-key")
+        self.assertNotIn("secret-key", self.config.path.read_text(encoding="utf-8"))
+        self.assertEqual(self.config.n8n(), {**self.settings, "folder": ""})
+        self.assertEqual(self.config.public()["n8n"], {"url": self.fake.url, "has_key": True})
+        self.config.save_n8n(self.fake.url)  # saving the address again keeps the key
+        self.assertEqual(self.config.n8n()["key"], "secret-key")
+        self.config.save_n8n("http://elsewhere:5678")
+        self.assertEqual(self.config.n8n()["key"], "")
+        app = App(self.config)
+        self.addCleanup(app.close)
+        app.action("/api/settings", {"n8n": {"url": self.fake.url, "key": "secret-key"}})
+        self.assertEqual(app.action("/api/n8n/check", {}), {"workflows": 0})
 
 
 class TodoList(Base):
