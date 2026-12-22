@@ -18,7 +18,7 @@ class Calls(Voiced):
             self.used = "answer" in names
             return True
 
-        for name, fake in (("on_microphone", lambda name: self.used and name == "discord.exe"),
+        for name, fake in (("on_microphone", lambda top, running: self.used),
                            ("sounding", lambda top, running: self.loud),
                            ("processes", lambda: {7: (1, "discord.exe")})):
             self.patch(mock.patch.object(calls.appsound, name, fake))

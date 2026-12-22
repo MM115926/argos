@@ -7,7 +7,6 @@ import ctypes
 import threading
 import time
 import uuid
-import winreg
 from ctypes import wintypes
 
 import numpy as np
@@ -19,7 +18,6 @@ _ALL = 23  # CLSCTX_ALL
 _LOOPBACK, _BY_EVENT, _CONVERT = 0x20000, 0x40000, 0x80000000 | 0x08000000
 _SILENT = 2
 _QUIET = 0.1  # seconds without a packet: the program has nothing open and the silence is made here
-_MICROPHONE = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
 
 
 def _guid(text):
@@ -77,14 +75,13 @@ def belongs(pid, top, running):
     return False
 
 
-def sounding(top, running):
-    """How loud a program and its children are now, 0 to 1."""
-    loudest = 0.0
+def _active(flow, top, running, each):
+    """each(session) of a program and its children, in every speaker (flow 0) or microphone (1) it is using now."""
     with com() as ole:
         out = ctypes.c_void_p()
         if ole.CoCreateInstance(ctypes.byref(_ENUMERATOR), None, _ALL, ctypes.byref(_DEVICES), ctypes.byref(out)) < 0:
             raise OSError("The sound devices cannot be listed")
-        devices = _Com(out.value).object(3, (ctypes.c_int, 0), (wintypes.DWORD, 1))  # speakers that are connected
+        devices = _Com(out.value).object(3, (ctypes.c_int, flow), (wintypes.DWORD, 1))  # those connected
         for number in range(devices.get(3, ctypes.c_uint)):
             try:
                 manager = devices.object(4, (ctypes.c_uint, number)).object(
@@ -93,35 +90,24 @@ def sounding(top, running):
                 for place in range(sessions.get(3, ctypes.c_int)):
                     session = sessions.object(4, (ctypes.c_int, place)).object(0, _reference(_SESSION))
                     if session.get(3, ctypes.c_int) == 1 and belongs(session.get(14, wintypes.DWORD), top, running):
-                        meter = session.object(0, _reference(_METER))
-                        loudest = max(loudest, meter.get(3, ctypes.c_float))
+                        each(session)
             except OSError:
                 continue  # a device that has just been unplugged, or a session that has just ended
-    return loudest
 
 
-def on_microphone(name):
-    """Whether a program is using the microphone now, as Windows shows by the clock. name: of its file, or how
-    its store package begins."""
-    def used(key):
-        try:
-            return winreg.QueryValueEx(key, "LastUsedTimeStop")[0] == 0 and winreg.QueryValueEx(key, "LastUsedTimeStart")[0] > 0
-        except OSError:
-            return False
+def sounding(top, running):
+    """How loud a program and its children are now, 0 to 1."""
+    levels = [0.0]
+    _active(0, top, running, lambda session: levels.append(session.object(0, _reference(_METER)).get(3, ctypes.c_float)))
+    return max(levels)
 
-    for path in (_MICROPHONE, _MICROPHONE + r"\NonPackaged"):
-        try:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as folder:
-                for number in range(winreg.QueryInfoKey(folder)[0]):
-                    program = winreg.EnumKey(folder, number)
-                    called = program.lower().rsplit("#", 1)[-1]
-                    if called == name or path == _MICROPHONE and name in called:
-                        with winreg.OpenKey(folder, program) as key:
-                            if used(key):
-                                return True
-        except OSError:
-            continue
-    return False
+
+def on_microphone(top, running):
+    """Whether a program or its children are recording now. The list of Windows privacy settings also tells it, but
+    on some computers it stops being updated."""
+    found = []
+    _active(1, top, running, lambda session: found.append(True))
+    return bool(found)
 
 
 # -- the sound of one program -----------------------------------------------------

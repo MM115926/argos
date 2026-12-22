@@ -16,9 +16,8 @@ from . import appsound, providers, sound, uia
 from .phrases import fold
 
 log = logging.getLogger("argos")
-# Name for people, its files, and how Windows knows it in the list of who uses the microphone
-APPS = {"discord": ("Discord", ("discord.exe",), "discord.exe"),
-        "whatsapp": ("WhatsApp", ("whatsapp.root.exe", "whatsapp.exe"), "whatsapp")}
+# Name for people and its files
+APPS = {"discord": ("Discord", ("discord.exe",)), "whatsapp": ("WhatsApp", ("whatsapp.root.exe", "whatsapp.exe"))}
 SHELL = "shellexperiencehost.exe"  # draws the notifications, which is where a hidden app shows its calls
 CABLES = ("Voicemeeter Input", "CABLE Input")  # what comes out of the other end is a microphone
 LOOK = 0.7  # seconds between two looks
@@ -119,7 +118,7 @@ class Calls:
     def look(self):
         now = time.monotonic()
         if self.talking:
-            if appsound.on_microphone(APPS[self.program][2]):
+            if connected(self.program):
                 self.seen = now
             elif now - max(self.seen + GONE, self.answered + CONNECTS) > 0:
                 self.finish(False)
@@ -127,10 +126,10 @@ class Calls:
                 self._goodbye()
             return
         running = appsound.processes()
-        for program, (_, names, store) in APPS.items():
-            top = next((pid for pid in (appsound.root(name, running) for name in names) if pid), None)
+        for program, (_, names) in APPS.items():
+            top = process(program, running)
             ringing = self.ringing if self.ringing and self.ringing["app"] == program else None
-            if top and appsound.on_microphone(store):  # the user is in a call, perhaps the one that was ringing
+            if top and appsound.on_microphone(top, running):  # the user is in a call, perhaps the one that was ringing
                 self.loud.pop(program, None)
                 if ringing:
                     self._rang_out()
@@ -238,14 +237,13 @@ class Calls:
         if self.talking:
             raise ValueError("Argos is already in a call")
         self.voice._need()
-        program = next((p for p, (_, _, store) in APPS.items() if appsound.on_microphone(store)), None)
+        program = next((p for p in APPS if connected(p)), None)
         if not program:
             raise ValueError("There is no call open in Discord or WhatsApp")
         self._join(program, self.device())
 
     def _join(self, program, device):
-        running = appsound.processes()
-        top = next((pid for pid in (appsound.root(name, running) for name in APPS[program][1]) if pid), None)
+        top = process(program, appsound.processes())
         if not top:
             raise ValueError(f"{APPS[program][0]} is not running")
         with self.lock:
@@ -270,7 +268,7 @@ class Calls:
 
         def greet():
             until = time.monotonic() + CONNECTS
-            while not appsound.on_microphone(APPS[self.program][2]) and time.monotonic() < until and self.talking:
+            while not connected(self.program) and time.monotonic() < until and self.talking:
                 time.sleep(0.2)
             time.sleep(0.8)  # the first sounds after connecting are lost
             if self.talking and attempt == self.attempt and not self.messages:
@@ -412,7 +410,7 @@ class Calls:
         self.voice._call("hang")
         self.ignored.discard(program)
         self.loud.pop(program, None)
-        if hang and appsound.on_microphone(APPS[program][2]) and not self._put_down(program):
+        if hang and connected(program) and not self._put_down(program):
             self.voice.error = f"Argos is out of the call but could not end it: do it in {APPS[program][0]}"
         self.voice._microphone()
         self.voice._touch()
@@ -452,6 +450,18 @@ class Calls:
         (self.folder / f"{time.strftime('%Y%m%d-%H%M%S')}.json").write_text(
             json.dumps(call, ensure_ascii=False, indent=1), encoding="utf-8")
         self.app.notify(f"{name} call: {summary}", call=True)
+
+
+def process(program, running):
+    """The main process of Discord or WhatsApp, or None."""
+    return next((pid for pid in (appsound.root(name, running) for name in APPS[program][1]) if pid), None)
+
+
+def connected(program):
+    """In a call: these programs open the microphone only for that."""
+    running = appsound.processes()
+    top = process(program, running)
+    return bool(top) and appsound.on_microphone(top, running)
 
 
 def windows_of(names, running):
