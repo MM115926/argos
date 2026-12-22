@@ -2305,6 +2305,11 @@ class ProjectMap(Base):
             # Who depends on a file is told once, not at every edit
             first = self.box.run("write_file", {"path": "app.py", "content": "x = 1"})[0]
             again = self.box.run("edit_file", {"path": "app.py", "old": "x = 1", "new": "x = 2"})[0]
+            codemap.check(self.work, True)
+            self.assertEqual(asked[-1][-2:], ["check", "on"])
+            # It runs the project's build files: the user turns it on, never the model
+            with self.assertRaisesRegex(ToolError, "action is"):
+                self.box.run("code_map", {"action": "check", "name": "on"})
         self.assertIn("used by b.py", first)
         self.assertNotIn("used by", again)
         self.assertFalse(self.box.needs_permission("code_map", {"action": "summary"}))

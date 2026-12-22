@@ -120,6 +120,8 @@ The map is read from the code itself by [ripplemap](https://github.com/MM115926/
 - **For you**, the **Map** button: one dot per file, one colour per folder. Click a file to see what it uses on the left and what depends on it on the right, and ask about it or request a change in the box below. The drawing follows the files as they change.
 - **Argos' memory is in it too**: a note that names a file shows up when the model asks about that file, and notes can link to each other with `[[name]]`.
 
+The first time you open the map of a project, it asks whether to check the links with its compiler too (C#, TypeScript, Rust and Python). That proves what is used where, and it runs again by itself only when the code changes. It runs the project's build files, so only you can turn it on, never the model.
+
 Without the native window, install `ripplemap` and Argos will use the one on the PATH.
 
 ## n8n

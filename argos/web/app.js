@@ -1871,7 +1871,18 @@ function placeMap() {
   if (mapView) $("#map-canvas g")?.setAttribute("transform", `translate(${mapView.x} ${mapView.y}) scale(${mapView.zoom})`);
 }
 
+async function checkMap(on) {
+  await api("/api/map/check", { on }).catch((error) => toast(error.message, true));
+  loadMap();
+}
+
 function renderMap(error) {
+  const compiler = map?.compiler;
+  $("#map-offer").hidden = !compiler?.offer.length;
+  if (compiler?.offer.length) $("#map-offer b").textContent = `Check the links with a compiler too (${compiler.offer.join(", ")})?`;
+  $("#map-check").hidden = !compiler || compiler.offer.length > 0;
+  $("#map-check input").checked = !!compiler?.on;
+  $("#map-check span").textContent = $("#map-check span").title = "Compiler check" + (compiler?.note ? ": " + compiler.note : "");
   const canvas = $("#map-canvas"), about = $("#map-about");
   $("#map-whole").hidden = !mapFile;
   $("#map-text").placeholder = map?.focus ? `Ask or change something about “${map.focus.split("/").pop()}”` : "Ask about the project, or pick a file first";
@@ -1975,6 +1986,9 @@ function renderMap(error) {
   };
   $("#close-map").onclick = () => { $("#map").hidden = true; clearInterval(mapTimer); };
   $("#map-whole").onclick = () => showMap("");
+  $("#map-offer .primary").onclick = () => checkMap(true);
+  $("#map-offer .ghost").onclick = () => checkMap(false);
+  $("#map-check input").onchange = (event) => checkMap(event.target.checked);
   $("#map-fit").onclick = () => { mapMoved = false; mapFit(); placeMap(); };
   $("#map-find").onsubmit = (event) => {
     event.preventDefault();

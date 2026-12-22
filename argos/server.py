@@ -245,6 +245,8 @@ class App:
         if path == "/api/profile":
             body["profile"].pop("local", None)  # only a downloaded model sets it
             config.save_profile(body["profile"], body.get("old_name"))
+        elif path == "/api/map/check":
+            return {"note": codemap.check(config.data["workspace"], body["on"] is True)}
         elif path == "/api/profile/delete":
             config.delete_profile(body["name"])
         elif path == "/api/profile/inspect":

@@ -2,6 +2,9 @@
 
 ripplemap reads the code. It comes inside the native window's program; without that one, a ripplemap
 on the PATH does. Each question reads the disk again, so there is no index to keep up to date.
+
+In the projects the user turned it on for, the compiler proves the links beside it, when the code changes.
+Only the user can turn it on: it runs the project's build files.
 """
 import shutil
 import subprocess
@@ -59,6 +62,11 @@ def ask(folders, words, notes=(), form="", timeout=60):
     if done.returncode:
         raise MapError(done.stderr.decode("utf-8", "replace").strip()[:2000] or "The map failed")
     return done.stdout.decode("utf-8", "replace").strip()
+
+
+def check(folder, on):
+    """Turns the compiler's check on or off for a project, and says how it is."""
+    return ask([folder], ["check", "on" if on else "off"])
 
 
 def notes(home, chat):

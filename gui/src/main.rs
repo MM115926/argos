@@ -43,6 +43,8 @@ fn main() -> eframe::Result {
     if args.first().is_some_and(|a| a == "map") {
         // The agent asks about the project: an answer on standard output and no window
         use std::io::Write;
+        // This answer ends at once: the compiler goes on in another one
+        let _ = ripplemap::check::LAUNCH.set(vec!["map".to_owned()]);
         match ripplemap::run(&args[1..]) {
             Ok(text) => _ = writeln!(std::io::stdout(), "{text}"),
             Err(error) => {
