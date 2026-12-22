@@ -417,6 +417,7 @@ dialog .toggle { margin-top: 8px; }
 #map-ask textarea { width: 100%; resize: none; }
 #map-ask div { display: flex; justify-content: flex-end; margin-top: 8px; }
 @media (max-width: 1150px) { #vision, #system, #flow, #map { position: fixed; top: 0; right: 0; bottom: 0; z-index: 3; box-shadow: -20px 0 50px #0008; } .hint, .badge:not(.free) { visibility: hidden; } }
+#flow.whole, #map.whole { position: fixed; inset: 0; z-index: 4; width: 100%; border: 0; }
 @media (max-width: 760px) { #side { width: 220px; } .suggestions { grid-template-columns: 1fr; } #meter { display: none; } }
 /* The app's own setting decides, not the Windows one: the animation is opt-out in Settings */
 body.still * { animation: none !important; transition: none !important; }

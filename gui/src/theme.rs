@@ -44,6 +44,8 @@ pub mod icon {
     pub const SEARCH: &str = "\u{E721}";
     pub const BOOK: &str = "\u{E8F1}";
     pub const EXPAND: &str = "\u{E740}";
+    pub const SHRINK: &str = "\u{E73F}";
+    pub const FIT: &str = "\u{E9A6}";
     pub const SHIELD: &str = "\u{EA18}";
     pub const BOLT: &str = "\u{E945}";
     pub const MIC: &str = "\u{E720}";

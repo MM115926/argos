@@ -113,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "argos-gui"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "arboard",
  "base64",
@@ -2291,8 +2291,8 @@ dependencies = [
 
 [[package]]
 name = "ripplemap"
-version = "0.2.0"
-source = "git+https://github.com/MM115926/ripplemap?tag=v0.2.0#ef2a975875c6498c361e2d3773427dbd20f403a5"
+version = "0.3.0"
+source = "git+https://github.com/MM115926/ripplemap?tag=v0.3.0#134b7a77fa12b479a5b2ba3fe545cd5358466717"
 dependencies = [
  "eframe",
  "ignore",

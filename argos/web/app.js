@@ -655,7 +655,10 @@ async function send(text, attached, documents, elapsed = 0) {
         } else if (event.type === "tool_result") {
           toolResult(event.id, event.ok, event.text, event.images);
           add(waiting);
-        } else if (event.type === "permission") permission(event);
+        } else if (event.type === "permission") {
+          shrink(); // it is answered in the chat
+          permission(event);
+        }
         else if (event.type === "permission_done") {
           for (const node of document.querySelectorAll(".permission"))
             if (node.dataset.id === event.id) node.remove();
@@ -1683,7 +1686,7 @@ function svg(tag, attributes, ...children) {
 }
 // -- n8n workflow -------------------------------------------------------------
 const NODE = { width: 190, height: 64 };
-let flow = null, flowBuilding = false, flowChosen = "", flowView = null, flowMoved = false;
+let flow = null, flowBuilding = false, flowChosen = "", flowView = null, flowMoved = false, flowHeld = null;
 const flowSeen = new Set();
 
 async function loadFlow() {
@@ -1713,6 +1716,20 @@ function placeFlow() {
   if (flowView) $("#flow-canvas g")?.setAttribute("transform", `translate(${flowView.x} ${flowView.y}) scale(${flowView.zoom})`);
 }
 
+// A drawing takes the whole page, and the whole screen too if the browser lets it
+const shrink = () => {
+  document.querySelector("aside.whole")?.classList.remove("whole");
+  if (document.fullscreenElement === document.documentElement) document.exitFullscreen();
+};
+document.querySelectorAll(".widen").forEach((button) => (button.onclick = () => {
+  const panel = button.closest("aside");
+  if (panel.classList.contains("whole")) return shrink();
+  panel.classList.add("whole");
+  document.documentElement.requestFullscreen().catch(() => {});
+}));
+document.addEventListener("fullscreenchange", () => { if (!document.fullscreenElement) shrink(); });
+document.addEventListener("keydown", (event) => { if (event.key === "Escape") shrink(); });
+
 const shorten = (text, limit) => text.length > limit ? text.slice(0, limit - 1) + "…" : text;
 
 function renderFlow() {
@@ -1732,6 +1749,7 @@ function renderFlow() {
     return;
   }
   const at = Object.fromEntries(flow.nodes.map((n) => [n.name, n]));
+  if (flowHeld && at[flowHeld.name]) Object.assign(at[flowHeld.name], { x: flowHeld.x, y: flowHeld.y });
   const drawing = svg("g", {});
   for (const wire of flow.wires) {
     const from = at[wire.from], to = at[wire.to];
@@ -1791,10 +1809,16 @@ function renderFlow() {
     if (!drag || !flowView) return;
     const x = event.clientX - drag.x, y = event.clientY - drag.y;
     if (!drag.moved && Math.hypot(x, y) < 4) return;
-    flowView.x += x;
-    flowView.y += y;
+    const node = flow?.nodes.find((n) => n.name === drag.node);
     Object.assign(drag, { x: event.clientX, y: event.clientY, moved: true });
     flowMoved = true;
+    if (node) {
+      flowHeld = { name: node.name, x: node.x + x / flowView.zoom, y: node.y + y / flowView.zoom };
+      renderFlow();
+      return;
+    }
+    flowView.x += x;
+    flowView.y += y;
     placeFlow();
   });
   canvas.addEventListener("pointerup", () => {
@@ -1803,9 +1827,18 @@ function renderFlow() {
       renderFlow();
       if (flowChosen) $("#flow-text").focus();
     }
-    drag = null;
+    if (flowHeld) {
+      const held = flowHeld;
+      safe(async () => {
+        const answer = await api("/api/n8n/move", held);
+        if (flowHeld) return; // already dragging another
+        flow = answer.flow;
+        renderFlow();
+      })();
+    }
+    drag = flowHeld = null;
   });
-  canvas.addEventListener("pointercancel", () => (drag = null));
+  canvas.addEventListener("pointercancel", () => (drag = flowHeld = null));
   canvas.addEventListener("wheel", (event) => {
     if (!flowView) return;
     event.preventDefault();
@@ -1817,7 +1850,7 @@ function renderFlow() {
   }, { passive: false });
   new ResizeObserver(() => { if (!flowMoved) { flowFit(); placeFlow(); } }).observe(canvas);
   $("#flow-pill").onclick = () => { $("#flow").hidden = !$("#flow").hidden; renderFlow(); };
-  $("#close-flow").onclick = () => ($("#flow").hidden = true);
+  $("#close-flow").onclick = () => { shrink(); $("#flow").hidden = true; };
   $("#flow-fit").onclick = () => { flowFit(); placeFlow(); };
   $("#flow-open").onclick = safe(() => api("/api/n8n/open", {}));
   $("#flow-text").addEventListener("keydown", (event) => {
@@ -1839,6 +1872,7 @@ function renderFlow() {
 // -- project map --------------------------------------------------------------
 const CARD = { width: 210, height: 40 };
 let map = null, mapFile = "", mapView = null, mapMoved = false, mapLast = "", mapTimer = 0;
+const mapPlaces = {}; // where the user has dragged each file, in each drawing
 
 async function loadMap() {
   const wanted = mapFile;
@@ -1848,6 +1882,7 @@ async function loadMap() {
   if (text === mapLast) return;
   mapLast = text;
   map = found.map || null;
+  map?.nodes.forEach((n) => Object.assign(n, mapPlaces[`${map.focus || ""}\n${n.path}`]));
   renderMap(found.error);
 }
 
@@ -1869,6 +1904,27 @@ function mapFit() {
 
 function placeMap() {
   if (mapView) $("#map-canvas g")?.setAttribute("transform", `translate(${mapView.x} ${mapView.y}) scale(${mapView.zoom})`);
+}
+
+function mapLine(from, to) {
+  const a = map.nodes[from], b = map.nodes[to];
+  if (!map.focus) return `M${a.x},${a.y} L${b.x},${b.y}`;
+  if (a.side === 3) return `M${a.x},${a.y - CARD.height / 2} L${b.x},${b.y + CARD.height / 2}`;
+  // The one that uses is to the right of what it uses
+  const x = a.x - CARD.width / 2, end = b.x + CARD.width / 2, bend = Math.abs(x - end) / 2;
+  return `M${x},${a.y} C${x - bend},${a.y} ${end + bend},${b.y} ${end},${b.y}`;
+}
+
+function moveFile(path, x, y) {
+  const index = map.nodes.findIndex((n) => n.path === path), node = map.nodes[index];
+  if (!node) return;
+  Object.assign(node, { x: node.x + x, y: node.y + y });
+  mapPlaces[`${map.focus || ""}\n${path}`] = { x: node.x, y: node.y };
+  $(`#map-canvas .file[data-index="${index}"]`).setAttribute("transform", `translate(${node.x} ${node.y})`);
+  document.querySelectorAll("#map-canvas .link").forEach((line) => {
+    const ends = line.dataset.ends.split(" ").map(Number);
+    if (ends.includes(index)) line.setAttribute("d", mapLine(...ends));
+  });
 }
 
 async function checkMap(on) {
@@ -1895,15 +1951,7 @@ function renderMap(error) {
   const drawing = svg("g", {}), tone = (n) => `hsl(${(209 + n.group * 222.5) % 360} 62% 74%)`;
   if (!map.focus) $("#map-files").replaceChildren(...map.nodes.map((n) => el("option", { value: n.path })));
   map.lines.forEach(([from, to, how]) => {
-    const a = map.nodes[from], b = map.nodes[to];
-    let line = `M${a.x},${a.y} L${b.x},${b.y}`;
-    if (map.focus && a.side === 3) line = `M${a.x},${a.y - CARD.height / 2} L${b.x},${b.y + CARD.height / 2}`;
-    else if (map.focus) {
-      // The one that uses is to the right of what it uses
-      const x = a.x - CARD.width / 2, end = b.x + CARD.width / 2, bend = Math.abs(x - end) / 2;
-      line = `M${x},${a.y} C${x - bend},${a.y} ${end + bend},${b.y} ${end},${b.y}`;
-    }
-    const drawn = svg("path", { class: "link" + (how === "code" ? "" : " soft"), d: line });
+    const drawn = svg("path", { class: "link" + (how === "code" ? "" : " soft"), d: mapLine(from, to) });
     drawn.dataset.ends = `${from} ${to}`;
     drawing.append(drawn);
   });
@@ -1941,10 +1989,11 @@ function renderMap(error) {
     if (!drag || !mapView) return;
     const x = event.clientX - drag.x, y = event.clientY - drag.y;
     if (!drag.moved && Math.hypot(x, y) < 4) return;
-    mapView.x += x;
-    mapView.y += y;
     Object.assign(drag, { x: event.clientX, y: event.clientY, moved: true });
     mapMoved = true;
+    if (drag.path) return moveFile(drag.path, x / mapView.zoom, y / mapView.zoom);
+    mapView.x += x;
+    mapView.y += y;
     placeMap();
   });
   canvas.addEventListener("pointerup", () => {
@@ -1984,7 +2033,7 @@ function renderMap(error) {
     // It follows the files as they change
     mapTimer = setInterval(() => { if (!document.hidden) loadMap(); }, 2000);
   };
-  $("#close-map").onclick = () => { $("#map").hidden = true; clearInterval(mapTimer); };
+  $("#close-map").onclick = () => { shrink(); $("#map").hidden = true; clearInterval(mapTimer); };
   $("#map-whole").onclick = () => showMap("");
   $("#map-offer .primary").onclick = () => checkMap(true);
   $("#map-offer .ghost").onclick = () => checkMap(false);
@@ -2006,6 +2055,7 @@ function renderMap(error) {
     const words = $("#map-text").value.trim();
     if (!words) return;
     $("#map-text").value = "";
+    shrink(); // the answer is in the chat
     deliver([(map?.focus ? `About the file ${map.focus}: ` : "") + words, [], []]);
   };
 }

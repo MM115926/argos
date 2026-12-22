@@ -8,7 +8,6 @@ import re
 import subprocess
 import threading
 import time
-import webbrowser
 from datetime import datetime
 
 from . import control, hands, screen, uia, windows
@@ -61,6 +60,14 @@ class Apps:
                 return hits[0]
         close = difflib.get_close_matches(wanted, [fold(a[0]) for a in apps], 1, 0.8)
         return next((a for a in apps if close and fold(a[0]) == close[0]), None)
+
+
+def launch(app):
+    """Opens an app of the Start menu and brings its window to the front. The window, or None."""
+    before = dict(windows.listing())
+    subprocess.Popen([os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "explorer.exe"),
+                      "shell:AppsFolder\\" + app[1]])
+    return windows.arrives(before, app[0])
 
 
 class _Guid(ctypes.Structure):
@@ -168,15 +175,12 @@ class Instant:
     def _open(self, values, say):
         name = values["name"]
         if _ADDRESS.match(name):
-            webbrowser.open("https://" + name)
+            windows.browse("https://" + name)
             return say("opening", name=name)
         app = self.apps.find(name)
         if not app:
             raise NotHere(name)
-        before = {window for window, _ in windows.listing()}
-        subprocess.Popen([os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "explorer.exe"),
-                          "shell:AppsFolder\\" + app[1]])
-        if not windows.arrives(before, app[0]):
+        if not launch(app):
             self.lost = time.monotonic()
             return say("no_window", name=app[0])
         return say("opening", name=app[0])

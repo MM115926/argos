@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use eframe::egui::{self, Margin, Ui};
 use ripplemap::panel::{Colors, Panel};
 
-use crate::app::{text, App};
+use crate::app::{text, App, Wide};
 use crate::theme::*;
 
 #[derive(Default)]
@@ -29,7 +29,9 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if icon_button(ui, icon::X, "Close").clicked() {
                     self.map.open = false;
+                    self.widen(None);
                 }
+                self.draw_widen(ui, Wide::Map);
             });
         });
         let file = self.map.panel.as_ref().and_then(|p| p.focus()).map(str::to_owned);
@@ -57,6 +59,7 @@ impl App {
         let words = self.map.words.trim().to_owned();
         if send && !words.is_empty() {
             self.map.words.clear();
+            self.widen(None); // the answer is in the chat
             self.say_to_agent(file.map_or(words.clone(), |file| format!("About the file {file}: {words}")));
         }
     }

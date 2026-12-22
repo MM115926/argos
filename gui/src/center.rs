@@ -3,7 +3,7 @@
 use eframe::egui::{self, Color32, Margin, RichText, Sense, Ui};
 use serde_json::json;
 
-use crate::app::{duration, text, texture, App, Rename};
+use crate::app::{duration, text, texture, App, Rename, Wide};
 use crate::theme::*;
 
 /// Whether the agent asks before acting.
@@ -51,6 +51,10 @@ impl App {
         self.receive_files(ctx);
         if self.vision.fullscreen {
             self.draw_fullscreen(ctx);
+            return;
+        }
+        if let Some(wide) = self.wide {
+            self.draw_wide(ctx, wide);
             return;
         }
         let narrow = ctx.screen_rect().width() < 1150.0;
@@ -115,6 +119,36 @@ impl App {
         });
         self.draw_dialogs(ctx);
         self.draw_toast(ctx);
+    }
+
+    /// Gives the whole screen to a panel, or takes it back.
+    pub fn widen(&mut self, wide: Option<Wide>) {
+        if self.wide != wide {
+            self.wide = wide;
+            self.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(wide.is_some()));
+        }
+    }
+
+    fn draw_wide(&mut self, ctx: &egui::Context, wide: Wide) {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(SIDE).inner_margin(Margin { left: 16, right: 16, top: 0, bottom: 16 }))
+            .show(ctx, |ui| match wide {
+                Wide::Flow => self.draw_flow(ui),
+                Wide::Map => self.draw_map(ui),
+            });
+        self.draw_dialogs(ctx);
+        self.draw_toast(ctx);
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.widen(None);
+        }
+    }
+
+    /// The button of a panel that takes it to the whole screen and back.
+    pub fn draw_widen(&mut self, ui: &mut Ui, wide: Wide) {
+        let on = self.wide.is_some();
+        let (code, tip) = if on { (icon::SHRINK, "Leave full screen (Esc)") } else { (icon::EXPAND, "Full screen") };
+        if icon_button(ui, code, tip).clicked() {
+            self.widen(if on { None } else { Some(wide) });
+        }
     }
 
     fn keys(&mut self, ctx: &egui::Context) {

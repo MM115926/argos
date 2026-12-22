@@ -6,7 +6,6 @@ import secrets
 import threading
 import time
 import uuid
-import webbrowser
 
 import requests
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -14,7 +13,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from .remote import Feed, Remote
-from . import __version__, applog, codemap, commands, desktop, hooks, documents, local, mcp, memory, n8n, overlay, providers, sandbox, shapes, system, vision as vision_module
+from . import __version__, applog, codemap, commands, desktop, hooks, documents, local, mcp, memory, n8n, overlay, providers, sandbox, shapes, system, vision as vision_module, windows
 from . import voice as voice_module
 from .agent import Agent
 from .config import seal
@@ -319,7 +318,12 @@ class App:
             flow = n8n.view(n8n.read_flow(config.home, self.chat_id), settings["url"])
             if not settings["url"] or not n8n.ensure_running(settings):
                 raise ValueError("n8n is not answering; check its address in Settings")
-            webbrowser.open(flow["url"] if flow and flow["url"] else settings["url"])
+            n8n.save_places(settings, config.home, self.chat_id)
+            threading.Thread(target=windows.browse, args=(flow["url"] if flow and flow["url"] else settings["url"],),
+                             daemon=True).start()
+        elif path == "/api/n8n/move":
+            return {"flow": n8n.view(n8n.move(config.home, self.chat_id, str(body["name"]), body["x"], body["y"]),
+                                     config.n8n()["url"])}
         elif path == "/api/n8n/check":
             try:
                 return {"workflows": n8n.check(self.config.n8n())}

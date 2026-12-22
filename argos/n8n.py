@@ -5,6 +5,7 @@ wiring as lines like "Check:true -> Send". The full n8n JSON is built from it, l
 """
 import gzip
 import json
+import logging
 import os
 import re
 import shutil
@@ -16,6 +17,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+log = logging.getLogger("argos")
 BASE = "n8n-nodes-base."
 # Read from an n8n installed on this PC, never shipped with Argos: n8n's nodes are under its own licence
 CATALOGUE = "n8n_nodes.json.gz"
@@ -523,6 +525,37 @@ def _flow(body, number="", saved=False, fresh=()):
             "settings": body.get("settings") or {"executionOrder": "v1"}, "auto": []}
 
 
+def move(home, chat, name, x, y):
+    """The user dragged a node of the drawing: it stays there, and n8n gets it when the workflow is saved or opened."""
+    flow = read_flow(home, chat)
+    node = next((n for n in (flow or {}).get("nodes", []) if n["name"] == name), None)
+    if not node:
+        raise ValueError(f"There is no node called {name}")
+    node["position"] = [round(max(-1e6, min(1e6, float(at)))) for at in (x, y)]
+    flow["auto"] = [n for n in flow["auto"] if n != name]
+    flow["moved"] = sorted({*flow.get("moved", []), name})
+    save_flow(home, chat, flow)
+    return flow
+
+
+def save_places(settings, home, chat):
+    """Takes to n8n only where the user put the nodes, over the workflow as it is there now."""
+    flow = read_flow(home, chat)
+    if not flow or not flow["id"] or not flow.get("moved"):
+        return
+    places = {n["name"]: n["position"] for n in flow["nodes"] if n["name"] in flow["moved"]}
+    client = Client(settings.get("url"), settings.get("key"))
+    try:
+        there = client.request("GET", f"/workflows/{flow['id']}")
+        for node in there["nodes"]:
+            node["position"] = places.get(node["name"], node["position"])
+        client.request("PUT", f"/workflows/{flow['id']}", _body(there))
+    except N8nError as error:
+        log.warning("The places of the nodes could not be saved in n8n: %s", error)
+        return
+    save_flow(home, chat, {**flow, "moved": []})
+
+
 def _links(connections):
     """Every wire as (source, kind, output, link)."""
     for source, kinds in connections.items():
@@ -631,7 +664,7 @@ def view(flow, url=""):
         outputs = names.get(kinds.get(source), ())
         label = kind[3:] if kind != "main" else outputs[index] if index < len(outputs) else str(index or "")
         wires.append({"from": source, "to": link["node"], "ai": kind != "main", "output": index, "label": label})
-    return {"name": flow["name"], "id": flow["id"], "saved": flow["saved"], "nodes": nodes, "wires": wires,
+    return {"name": flow["name"], "id": flow["id"], "saved": flow["saved"] and not flow.get("moved"), "nodes": nodes, "wires": wires,
             "url": f"{str(url).rstrip('/')}/workflow/{flow['id']}" if flow["id"] else ""}
 
 
@@ -706,7 +739,7 @@ def run_tool(settings, args):
             made = client.request("POST", "/workflows", body)
         else:
             made = client.request("PUT", f"/workflows/{number}", body)
-        keep({**flow, "id": str(made.get("id") or number), "saved": True} if drawn else
+        keep({**flow, "id": str(made.get("id") or number), "saved": True, "moved": []} if drawn else
              _flow(body, made.get("id") or number, saved=True, fresh=[n["name"] for n in body["nodes"]]))
         return (f"Workflow {'created' if action == 'create' else 'saved'}: {made.get('name')} (id {made.get('id')}), "
                 f"{len(made.get('nodes', []))} nodes. Editor: {client.editor(made.get('id'))}\n"

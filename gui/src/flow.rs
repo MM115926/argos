@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use eframe::egui::{self, Color32, Margin, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use serde_json::{json, Value};
 
-use crate::app::{list, text, App};
+use crate::app::{list, text, App, Wide};
 use crate::theme::*;
 
 const NODE: Vec2 = Vec2::new(190.0, 64.0);
@@ -20,18 +20,27 @@ pub struct Flow {
     focus: bool,
     /// Zoom and offset; none fits everything
     view: Option<(f32, Vec2)>,
+    /// The node being dragged and where it is now
+    held: Option<(String, Pos2)>,
     seen: HashSet<String>,
 }
 
 impl Default for Flow {
     fn default() -> Self {
         Flow { open: false, building: false, data: Value::Null, chosen: String::new(), words: String::new(),
-               focus: false, view: None, seen: HashSet::new() }
+               focus: false, view: None, held: None, seen: HashSet::new() }
     }
 }
 
 fn corner(node: &Value) -> Pos2 {
     egui::pos2(node["x"].as_f64().unwrap_or(0.0) as f32, node["y"].as_f64().unwrap_or(0.0) as f32)
+}
+
+fn put(data: &mut Value, name: &str, at: Pos2) {
+    if let Some(node) = data["nodes"].as_array_mut().and_then(|nodes| nodes.iter_mut().find(|n| text(&n["name"]) == name)) {
+        node["x"] = at.x.into();
+        node["y"] = at.y.into();
+    }
 }
 
 fn shorten(value: &str, limit: usize) -> String {
@@ -84,14 +93,19 @@ impl App {
     }
 
     pub fn draw_flow(&mut self, ui: &mut Ui) {
-        let data = self.flow.data.clone();
+        let mut data = self.flow.data.clone();
+        if let Some((name, at)) = &self.flow.held {
+            put(&mut data, name, *at); // the drawing may have been loaded again meanwhile
+        }
         ui.horizontal(|ui| {
             ui.set_height(56.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if icon_button(ui, icon::X, "Close").clicked() {
                     self.flow.open = false;
+                    self.widen(None);
                 }
-                if icon_button(ui, icon::EXPAND, "Show it all").clicked() {
+                self.draw_widen(ui, Wide::Flow);
+                if icon_button(ui, icon::FIT, "Show it all").clicked() {
                     self.flow.view = None;
                 }
                 ui.label(dim(if self.flow.building { "Creating…" } else if data.is_null() { "" }
@@ -171,9 +185,25 @@ impl App {
             let zoom = (area.width() / all.width()).min(area.height() / all.height()).min(1.2);
             (zoom, area.size() / 2.0 - all.center().to_vec2() * zoom)
         });
+        if response.drag_started() {
+            let start = ui.input(|i| i.pointer.press_origin()).map(|p| Pos2::ZERO + (p - area.min - offset) / zoom);
+            self.flow.held = start.and_then(|p| nodes.iter().rev().find(|n| Rect::from_min_size(corner(n), NODE).contains(p)))
+                .map(|n| (text(&n["name"]).to_owned(), corner(n)));
+        }
         if response.dragged() {
-            offset += response.drag_delta();
+            match &mut self.flow.held {
+                Some((_, at)) => *at += response.drag_delta() / zoom,
+                None => offset += response.drag_delta(),
+            }
             self.flow.view = Some((zoom, offset));
+        }
+        if response.drag_stopped() {
+            if let Some((name, at)) = self.flow.held.take() {
+                put(&mut self.flow.data, &name, at);
+                self.send_then("/api/n8n/move", json!({"name": name, "x": at.x, "y": at.y}), |app, mut answer| {
+                    app.flow.data = answer["flow"].take();
+                });
+            }
         }
         if let Some(pointer) = response.hover_pos() {
             let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
@@ -257,5 +287,42 @@ impl App {
         if let Some(name) = under {
             response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(name);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A mouse of its own: presses at the first place, goes through the rest and lets go.
+    fn drag(ctx: &egui::Context, path: &[Pos2], mut draw: impl FnMut(&mut egui::Ui)) {
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let (first, last) = (path[0], *path.last().unwrap());
+        let mut frames = vec![vec![], vec![egui::Event::PointerMoved(first)], vec![button(first, true)]];
+        frames.extend(path[1..].iter().map(|p| vec![egui::Event::PointerMoved(*p)]));
+        frames.extend([vec![button(last, false)], vec![]]);
+        for events in frames {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 900.0))), events, ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| draw(ui));
+            });
+        }
+    }
+
+    #[test]
+    fn a_dragged_node_stays_where_it_is_left() {
+        let ctx = egui::Context::default();
+        let (jobs, inbox) = std::sync::mpsc::channel();
+        let mut app = App::new(crate::api::Api::new(0, String::new(), jobs, ctx.clone()), inbox, ctx.clone());
+        app.flow.data = json!({"name": "F", "wires": [], "nodes": [{"name": "A", "kind": "set", "x": 0, "y": 0}, {"name": "B", "kind": "set", "x": 300, "y": 100}]});
+        app.flow.view = Some((2.0, Vec2::new(50.0, 50.0)));
+        let from = egui::pos2(50.0 + 310.0 * 2.0, 50.0 + 110.0 * 2.0);
+        drag(&ctx, &[from, from + Vec2::new(20.0, 10.0), from + Vec2::new(100.0, 60.0)], |ui| {
+            let data = app.flow.data.clone();
+            app.draw_flow_canvas(ui, &data);
+        });
+        let nodes = &app.flow.data["nodes"];
+        assert_eq!((corner(&nodes[0]), corner(&nodes[1])), (Pos2::ZERO, egui::pos2(350.0, 130.0)));
+        assert_eq!((app.flow.view, app.flow.chosen.as_str()), (Some((2.0, Vec2::new(50.0, 50.0))), ""));
     }
 }

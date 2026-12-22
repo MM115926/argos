@@ -1450,6 +1450,60 @@ class OwnHands(Base):
             patch.start()
             self.addCleanup(patch.stop)
 
+    def _arrival(self, seen, hint, programs=None, before=None):
+        """arrives() with a clock of its own: seen gives the windows there are at each moment."""
+        from argos import windows
+
+        clock = [0.0]
+        fronted = []
+        with mock.patch("argos.windows.time", mock.Mock(monotonic=lambda: clock[0],
+                                                        sleep=lambda s: clock.__setitem__(0, clock[0] + s))), \
+                mock.patch("argos.windows.listing", lambda: seen(clock[0])), \
+                mock.patch("argos.windows.program", lambda w: (programs or {}).get(w, "")), \
+                mock.patch("argos.windows.front", lambda w: fronted.append(w) or True):
+            return windows.arrives(before or {1: "Notes"}, hint, 5), fronted
+
+    def test_the_window_of_what_is_opened_comes_to_the_front(self):
+        self.assertEqual(self._arrival(lambda t: [(1, "Notes")] + [(2, "Paint")] * (t > 1), "Paint"), (2, [2]))
+        # The splash screen makes way for the real one
+        splash = lambda t: [(2, "Loading")] if t < 0.4 else [(3, "Editor")]
+        self.assertEqual(self._arrival(splash, "Editor"), (3, [2, 3]))
+        self.assertEqual(self._arrival(lambda t: [(1, "Notes")], "Start-Process other"), (None, []))
+
+    def test_a_page_in_a_browser_that_was_already_open_comes_to_the_front(self):
+        before, programs = {1: "Notes", 5: "News - Chrome", 6: "Mail - Chrome"}, {5: "chrome", 6: "chrome"}
+        pages = lambda t: [(1, "Notes"), (5, "News - Chrome"), (6, "Mail - Chrome" if t < 1 else "Search - Chrome")]
+        self.assertEqual(self._arrival(pages, "start https://example.com", programs, before)[0], 6)
+        same = lambda t: [(1, "Notes"), (5, "News - Chrome")]
+        self.assertEqual(self._arrival(same, "start chrome", programs, before)[0], 5)
+
+    def test_only_commands_that_open_a_window_wait_for_it(self):
+        from argos.tools import NO_WINDOW, OPENS
+
+        opens = lambda command: bool(OPENS.search(command)) and not NO_WINDOW.search(command)
+        for command in ("Start-Process chrome https://example.com", "start notepad", "cd x; start index.html", "notepad a.txt",
+                        '& "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" https://a.b', "explorer .", "code .",
+                        "$p = Start-Process msedge -PassThru", "cmd /c start chrome", "Start-Process x -WindowStyle Minimized"):
+            self.assertTrue(opens(command), command)
+        for command in ("npm start -- --port 3", "git status", "python tools/code.py", "docker start db", "code --version",
+                        "Start-Process x -WindowStyle Hidden", "Start-Process x -Wait", "Get-Content notepad.txt", "git log -- src/code"):
+            self.assertFalse(opens(command), command)
+
+    def test_the_model_opens_apps_and_brings_windows_to_the_front(self):
+        box = Toolbox(self.work, self.config.home, self.skills, sees=True)
+        with mock.patch("argos.tools.APPS.find", side_effect=lambda n: ("Paint", "id") if n == "paint" else None), \
+                mock.patch("argos.tools.launch", return_value=4) as launch, mock.patch("argos.windows.browse", return_value=4) as browse, \
+                mock.patch("argos.windows.place", return_value='"X" is in front, on monitor 2'), \
+                mock.patch("argos.windows.named", return_value=4), mock.patch("argos.windows.front", return_value=True) as front:
+            self.assertIn("on monitor 2", box.run("computer", {"action": "open", "text": "paint"})[0])
+            launch.assert_called_once()
+            box.run("computer", {"action": "open", "text": "example.com/a"})
+            browse.assert_called_once_with("https://example.com/a")
+            self.assertIn("in front", box.run("computer", {"action": "front", "window": "X"})[0])
+            front.assert_called_once_with(4)
+            with self.assertRaises(ToolError):
+                box.run("computer", {"action": "open", "text": "C:\\evil.exe"})
+
     def test_the_real_mouse_and_keyboard_stay_the_users(self):
         with mock.patch("argos.control._send") as real:
             for action in ("click", "double_click", "right_click", "scroll", "move"):
@@ -2465,6 +2519,29 @@ class N8nWorkflows(Base):
         wrong = Toolbox(self.work, self.config.home, self.skills, n8n_settings={**self.settings, "key": "bad"})
         with self.assertRaisesRegex(ToolError, "refused the API key"):
             wrong.run("n8n", {"action": "list"})
+
+    def test_a_node_the_user_drags_stays_there_and_reaches_n8n_alone(self):
+        from argos import n8n
+
+        flow = n8n.draw(None, {"name": "F", "nodes": [{"name": "A", "type": "manualTrigger", "typeVersion": 1},
+                                                       {"name": "B", "type": "set", "typeVersion": 3}],
+                               "connections": ["A -> B"]})
+        n8n.save_flow(self.config.home, "c", {**flow, "id": "7", "saved": True})
+        moved = n8n.move(self.config.home, "c", "B", 900.4, -50)
+        self.assertFalse(n8n.view(moved)["saved"])
+        after = n8n.draw(moved, {"nodes": [{"name": "C", "type": "set", "typeVersion": 3}], "connections": ["B -> C"]})
+        self.assertEqual({n["name"]: n["position"] for n in after["nodes"]}["B"], [900, -50])
+        with self.assertRaises(ValueError):
+            n8n.move(self.config.home, "c", "Z", 1, 1)
+        # What was changed in the editor meanwhile stays: only the place is written
+        there = {"name": "F2", "connections": {}, "nodes": [{**n, "position": [0, 0]} for n in flow["nodes"]]}
+        there["nodes"][0]["parameters"] = {"edited": 1}
+        with mock.patch("argos.n8n.Client.request", side_effect=[there, {}]) as request:
+            n8n.save_places({"url": "http://localhost:1", "key": "k"}, self.config.home, "c")
+        sent = request.call_args.args[2]
+        self.assertEqual((sent["name"], [n["position"] for n in sent["nodes"]]), ("F2", [[0, 0], [900, -50]]))
+        self.assertEqual(sent["nodes"][0]["parameters"], {"edited": 1})
+        self.assertTrue(n8n.view(n8n.read_flow(self.config.home, "c"))["saved"])
 
     def test_a_workflow_is_drawn_in_steps_and_then_saved(self):
         from argos import n8n

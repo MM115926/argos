@@ -151,6 +151,7 @@ pub struct App {
     pub vision: Vision,
     pub flow: crate::flow::Flow,
     pub map: crate::map::Map,
+    pub wide: Option<Wide>,
     pub shot: Option<TextureHandle>,
 
     pub hero: Swarm,
@@ -161,6 +162,13 @@ pub struct App {
     next_activity: Instant,
     asking_activity: bool,
     focused: bool,
+}
+
+/// The panel that takes the whole screen.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Wide {
+    Flow,
+    Map,
 }
 
 impl App {
@@ -176,7 +184,7 @@ impl App {
             rename: None, served: Default::default(), probed: String::new(), dot: (0, "Checking…".into()),
             loaded: Vec::new(), download: Value::Null, log_alert: false,
             toast: None, confirm: None, profile: None, hub: Hub::default(), settings: SettingsDialog::default(),
-            logs: Logs::default(), system: Default::default(), vision: Vision::default(), flow: Default::default(), map: Default::default(), shot: None,
+            logs: Logs::default(), system: Default::default(), vision: Vision::default(), flow: Default::default(), map: Default::default(), wide: None, shot: None,
             hero: Swarm::new(1300), small: Swarm::new(110), mini: Swarm::new(90),
             voice: Voice::default(),
             next_activity: Instant::now(), asking_activity: false, focused: true,
@@ -642,6 +650,7 @@ impl App {
                 }
             }
             "permission" => {
+                self.widen(None); // it is answered in the chat
                 self.add(Item::permission(&event));
             }
             "permission_done" => self.drop_permission(text(&event["id"])),
