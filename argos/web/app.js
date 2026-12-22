@@ -102,7 +102,7 @@ const TOOLS = {
   list_dir: ["List folder", "folder"], glob: ["Find files", "search"], grep: ["Search code", "search"],
   run_command: ["Run command", "term"], look: ["Look", "eye"], screen: ["Screenshot", "image"], process: ["Background command", "term"],
   web_search: ["Search the web", "search"], web_fetch: ["Read web page", "file"], computer: ["Mouse and keyboard", "bolt"],
-  task: ["Helper agent", "book"], skill: ["Load skill", "book"], todo: ["Checklist", "check"], propose_plan: ["Proposed plan", "check"], ask_user: ["Question", "book"], clipboard: ["Clipboard", "copy"], n8n: ["n8n workflow", "bolt"],
+  task: ["Helper agent", "book"], skill: ["Load skill", "book"], todo: ["Checklist", "check"], propose_plan: ["Proposed plan", "check"], ask_user: ["Question", "book"], clipboard: ["Clipboard", "copy"], n8n: ["n8n workflow", "bolt"], code_map: ["Project map", "search"],
 };
 const MD = {
   instructions: { title: "Custom instructions", about: "Markdown added to every chat, in any folder", limit: 20000,
@@ -216,7 +216,7 @@ function permission(event) {
     box.remove();
   });
   const what = { run_command: "running this command", write_file: "writing this file", edit_file: "editing this file", look: "turning on the camera", screen: "taking a screenshot",
-    process: "controlling this background command", web_search: "searching the web for this", web_fetch: "reading this web page", n8n: "changing your n8n workflows",
+    process: "controlling this background command", web_search: "searching the web for this", web_fetch: "reading this web page", code_map: "reading which files these folders have", n8n: "changing your n8n workflows",
     computer: "using the mouse and keyboard" }[event.tool]
     || (event.tool.startsWith("mcp__") ? "using this MCP tool" : "reading outside the working folder");
   if (event.tool === "ask_user") {
@@ -1833,6 +1833,166 @@ function renderFlow() {
     $("#flow-text").value = "";
     const where = flow ? `In the n8n workflow "${flow.name}"${flowChosen ? `, node "${flowChosen}"` : ""}: ` : "";
     deliver([where + words, [], []]);
+  };
+}
+
+// -- project map --------------------------------------------------------------
+const CARD = { width: 210, height: 40 };
+let map = null, mapFile = "", mapView = null, mapMoved = false, mapLast = "", mapTimer = 0;
+
+async function loadMap() {
+  const wanted = mapFile;
+  const found = await api(`/api/map?file=${encodeURIComponent(wanted)}`).catch((error) => ({ error: error.message }));
+  if ($("#map").hidden || wanted !== mapFile) return;
+  const text = JSON.stringify(found);
+  if (text === mapLast) return;
+  mapLast = text;
+  map = found.map || null;
+  renderMap(found.error);
+}
+
+function showMap(file) {
+  mapFile = file;
+  mapMoved = false;
+  loadMap();
+}
+
+function mapFit() {
+  const box = $("#map-canvas").getBoundingClientRect();
+  if (!map?.nodes.length || !box.width) return;
+  const half = (n) => (map.focus ? [CARD.width / 2, CARD.height / 2] : [n.size, n.size]);
+  const left = Math.min(...map.nodes.map((n) => n.x - half(n)[0])) - 30, top = Math.min(...map.nodes.map((n) => n.y - half(n)[1])) - 40;
+  const width = Math.max(...map.nodes.map((n) => n.x + half(n)[0])) + 30 - left, height = Math.max(...map.nodes.map((n) => n.y + half(n)[1])) + 30 - top;
+  const zoom = Math.min(box.width / width, box.height / height, 1.3);
+  mapView = { zoom, x: (box.width - width * zoom) / 2 - left * zoom, y: (box.height - height * zoom) / 2 - top * zoom };
+}
+
+function placeMap() {
+  if (mapView) $("#map-canvas g")?.setAttribute("transform", `translate(${mapView.x} ${mapView.y}) scale(${mapView.zoom})`);
+}
+
+function renderMap(error) {
+  const canvas = $("#map-canvas"), about = $("#map-about");
+  $("#map-whole").hidden = !mapFile;
+  $("#map-text").placeholder = map?.focus ? `Ask or change something about “${map.focus.split("/").pop()}”` : "Ask about the project, or pick a file first";
+  about.hidden = !map?.text;
+  about.textContent = map?.text || "";
+  if (!map?.nodes.length) {
+    canvas.replaceChildren(el("p", { text: error || "Nothing to draw here" }));
+    return;
+  }
+  const drawing = svg("g", {}), tone = (n) => `hsl(${(209 + n.group * 222.5) % 360} 62% 74%)`;
+  if (!map.focus) $("#map-files").replaceChildren(...map.nodes.map((n) => el("option", { value: n.path })));
+  map.lines.forEach(([from, to, how]) => {
+    const a = map.nodes[from], b = map.nodes[to];
+    let line = `M${a.x},${a.y} L${b.x},${b.y}`;
+    if (map.focus && a.side === 3) line = `M${a.x},${a.y - CARD.height / 2} L${b.x},${b.y + CARD.height / 2}`;
+    else if (map.focus) {
+      // The one that uses is to the right of what it uses
+      const x = a.x - CARD.width / 2, end = b.x + CARD.width / 2, bend = Math.abs(x - end) / 2;
+      line = `M${x},${a.y} C${x - bend},${a.y} ${end + bend},${b.y} ${end},${b.y}`;
+    }
+    const drawn = svg("path", { class: "link" + (how === "code" ? "" : " soft"), d: line });
+    drawn.dataset.ends = `${from} ${to}`;
+    drawing.append(drawn);
+  });
+  map.nodes.forEach((node, index) => {
+    const tip = svg("title", {}), label = svg("text", map.focus ? { x: -95, y: -3 } : { y: node.size + 12, "text-anchor": "middle" });
+    tip.textContent = node.path + (node.detail ? `\n${node.detail}` : "");
+    label.textContent = shorten(node.label, 28);
+    const parts = map.focus ? [svg("rect", { x: -CARD.width / 2, y: -CARD.height / 2, width: CARD.width, height: CARD.height, rx: 8, stroke: tone(node) })]
+      : [svg("circle", { r: node.size, fill: tone(node) })];
+    if (map.focus) {
+      const detail = svg("text", { class: "small", x: -95, y: 12 });
+      detail.textContent = shorten(node.detail || node.path.split("/").slice(0, -1).join("/"), 38);
+      parts.push(detail);
+    }
+    // Only the names that matter, or the drawing is a stain; the rest are in their tips
+    if (map.focus || node.size > 13 || map.nodes.length < 40) parts.push(label);
+    const group = svg("g", { class: "file" + (map.focus && node.side === 0 ? " middle" : ""), transform: `translate(${node.x} ${node.y})` }, ...parts, tip);
+    group.dataset.path = node.path;
+    group.dataset.index = index;
+    drawing.append(group);
+  });
+  canvas.replaceChildren(svg("svg", {}, drawing));
+  if (!mapMoved) mapFit();
+  placeMap();
+}
+
+{
+  const canvas = $("#map-canvas");
+  let drag = null;
+  canvas.addEventListener("pointerdown", (event) => {
+    drag = { x: event.clientX, y: event.clientY, moved: false, path: event.target.closest(".file")?.dataset.path || "" };
+    canvas.setPointerCapture(event.pointerId);
+  });
+  canvas.addEventListener("pointermove", (event) => {
+    if (!drag || !mapView) return;
+    const x = event.clientX - drag.x, y = event.clientY - drag.y;
+    if (!drag.moved && Math.hypot(x, y) < 4) return;
+    mapView.x += x;
+    mapView.y += y;
+    Object.assign(drag, { x: event.clientX, y: event.clientY, moved: true });
+    mapMoved = true;
+    placeMap();
+  });
+  canvas.addEventListener("pointerup", () => {
+    if (drag && !drag.moved && drag.path) showMap(drag.path);
+    drag = null;
+  });
+  canvas.addEventListener("pointercancel", () => (drag = null));
+  canvas.addEventListener("pointerover", (event) => {
+    const drawn = $("#map-canvas svg"), index = event.target.closest?.(".file")?.dataset.index;
+    if (!drawn || drag) return;
+    drawn.classList.toggle("hover", index !== undefined && !map?.focus);
+    const near = new Set([index]);
+    drawn.querySelectorAll(".link").forEach((line) => {
+      const ends = line.dataset.ends.split(" "), lit = ends.includes(index);
+      line.classList.toggle("near", lit);
+      if (lit) ends.forEach((end) => near.add(end));
+    });
+    drawn.querySelectorAll(".file").forEach((file) => file.classList.toggle("near", near.has(file.dataset.index)));
+  });
+  canvas.addEventListener("wheel", (event) => {
+    if (!mapView) return;
+    event.preventDefault();
+    const box = canvas.getBoundingClientRect(), x = event.clientX - box.left, y = event.clientY - box.top;
+    const zoom = Math.min(Math.max(mapView.zoom * Math.exp(-event.deltaY / 600), 0.05), 4), part = zoom / mapView.zoom;
+    mapView = { zoom, x: x - (x - mapView.x) * part, y: y - (y - mapView.y) * part };
+    mapMoved = true;
+    placeMap();
+  }, { passive: false });
+  new ResizeObserver(() => { if (!mapMoved) { mapFit(); placeMap(); } }).observe(canvas);
+  $("#toggle-map").onclick = () => {
+    const panel = $("#map");
+    panel.hidden = !panel.hidden;
+    clearInterval(mapTimer);
+    if (panel.hidden) return;
+    mapLast = "";
+    loadMap();
+    // It follows the files as they change
+    mapTimer = setInterval(() => { if (!document.hidden) loadMap(); }, 2000);
+  };
+  $("#close-map").onclick = () => { $("#map").hidden = true; clearInterval(mapTimer); };
+  $("#map-whole").onclick = () => showMap("");
+  $("#map-fit").onclick = () => { mapMoved = false; mapFit(); placeMap(); };
+  $("#map-find").onsubmit = (event) => {
+    event.preventDefault();
+    if ($("#map-file").value.trim()) showMap($("#map-file").value.trim());
+    $("#map-file").value = "";
+  };
+  $("#map-text").addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      $("#map-ask").requestSubmit();
+    }
+  });
+  $("#map-ask").onsubmit = (event) => {
+    event.preventDefault();
+    const words = $("#map-text").value.trim();
+    if (!words) return;
+    $("#map-text").value = "";
+    deliver([(map?.focus ? `About the file ${map.focus}: ` : "") + words, [], []]);
   };
 }
 

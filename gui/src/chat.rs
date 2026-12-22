@@ -153,6 +153,7 @@ impl Tool {
             "ask_user" => ("Question", icon::BOOK),
             "clipboard" => ("Clipboard", icon::COPY),
             "n8n" => ("n8n workflow", icon::BOLT),
+            "code_map" => ("Project map", icon::SEARCH),
             other => (other, icon::BOLT),
         }
     }
@@ -204,6 +205,7 @@ impl Item {
             "web_search" => "searching the web for this",
             "web_fetch" => "reading this web page",
             "n8n" => "changing your n8n workflows",
+            "code_map" => "reading which files these folders have",
             "computer" => "using the mouse and keyboard",
             t if t.starts_with("mcp__") => "using this MCP tool",
             _ => "reading outside the working folder",

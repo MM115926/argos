@@ -27,6 +27,7 @@ A local coding agent with eyes: it reads, edits and runs code with the model you
 - **Backup model.** Choose one in Settings: when the model in use cannot be reached, the same answer goes on with the backup.
 - **Rewind.** Hover one of your messages and press the rewind arrow: the chat goes back to before it, the files Argos changed since are restored, and the message returns to the input to edit.
 - **Helpers at the same time.** Several helper tasks asked for in one reply run in parallel (up to four).
+- **Project map.** Argos knows which files use which before it changes one: who depends on it, at which line, and the tests to run. The **Map** button draws it live. See [Project map](#project-map).
 - **n8n.** Connect your n8n instance and Argos builds complete workflows from a description while you watch them being drawn and suggest changes, runs them and fixes what fails. See [n8n](#n8n).
 - **Plan mode.** Press **Plan** or Shift+Tab: Argos can only look (read, search, browse, screenshots) and ends with a plan you approve before anything changes. Approving it ends the mode, and the work starts at once.
 - **Hugging Face.** Search any model, filter it by size, read its model card, see its quantization, parameters and size in boxes, and download it or use it. A **Downloads** page shows the speed live, a graph of the last 90 seconds, time left, the progress of every file, the queue and what has finished. A GGUF model that arrives is added to the model list by itself, under its own Hugging Face heading.
@@ -110,6 +111,16 @@ What it does not protect: files inside the working folder, including scripts tha
 ```
 
 Only add servers you trust: they run with your permissions.
+
+## Project map
+
+The map is read from the code itself by [ripplemap](https://github.com/MM115926/ripplemap), which is built into the native window. There is no index to build: every question looks at the disk again, so it includes what Argos wrote a moment ago.
+
+- **For the model**, the `code_map` tool: a summary of a project it does not know, one folder, one file, what a change in a file or a function reaches, and how two files are joined. It answers as text, JSON, YAML, Markdown, CSV, Mermaid or DOT. The first time Argos edits a file in a request, it is told who uses it. It can also map other folders of the PC (say "map my Documents folder"); that asks you first.
+- **For you**, the **Map** button: one dot per file, one colour per folder. Click a file to see what it uses on the left and what depends on it on the right, and ask about it or request a change in the box below. The drawing follows the files as they change.
+- **Argos' memory is in it too**: a note that names a file shows up when the model asks about that file, and notes can link to each other with `[[name]]`.
+
+Without the native window, install `ripplemap` and Argos will use the one on the PATH.
 
 ## n8n
 

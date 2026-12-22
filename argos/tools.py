@@ -11,7 +11,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import clipboard, control, documents, guide, hands, n8n, sandbox, screen, sketch, uia, web_tools, windows
+from . import clipboard, codemap, control, documents, guide, hands, n8n, sandbox, screen, sketch, uia, web_tools, windows
 from .phrases import Phrases
 
 # Key combos that close, delete or quit need a yes every time, even in free mode
@@ -61,6 +61,15 @@ SPECS = [
     _spec("glob", "Find files by pattern, e.g. **/*.py", ["pattern"], pattern=_S, path=_S),
     _spec("grep", "Search file contents with a regular expression.", ["pattern"], pattern=_S, path=_S,
           glob=_S, ignore_case=_B),
+    _spec("code_map", "Which files use which, read from the code at this moment. action: summary (what a project is "
+          "about: start here in one you do not know), overview (every file, those others lean on first), file (one file "
+          "only: what it defines, uses and is used by), impact (file, and name for one function or class: who uses it "
+          "and at which line, and the tests to run; look before changing something other files may use), find (name: "
+          "files and definitions called like that), path (file, to: how one leads to the other). part limits summary "
+          "and overview to one folder. folders maps other folders of the PC instead of the working one, joined if "
+          "there are several. format: text, the shortest, or json, yaml, markdown, csv, mermaid or dot.", ["action"],
+          action={"type": "string", "enum": list(codemap.ACTIONS)}, file=_S, name=_S, to=_S, part=_S,
+          folders={"type": "array", "items": _S}, format=_S),
     _spec("run_command", "Run a Windows PowerShell command in the working folder. background=true leaves it "
           "running (servers, watchers, programs that ask questions) and returns an id for the process tool. "
           "One that outlasts its timeout (120 s) also goes to the background, and you can keep working.",
@@ -334,6 +343,8 @@ class Toolbox:
         self.sandboxed = sandboxed
         self.n8n = {"home": self.home, "chat": chat, **(n8n_settings or {})}
         self.processes = {} if processes is None else processes  # id: [process, log, bytes read]
+        self.chat = chat
+        self.told = set()  # files whose dependents the model has already been told of
         self.backups = Backups(self.home / "backups", chat)
         self.phrases = Phrases(self.home)
         self.reminders = self.overlay = self.orb = self.narrator = None
@@ -398,6 +409,8 @@ class Toolbox:
             return args.get("action") in n8n.WRITES
         if name == "look":
             return bool(self.vision) and not self.vision.running
+        if name == "code_map":
+            return any(not self.resolve(f).is_relative_to(self.workspace) for f in self._folders(args))
         if name in ("read_file", "list_dir", "glob", "grep"):
             path = self.resolve(args.get("path"))
             inside = (self.workspace, self.skills.folder.resolve())
@@ -442,6 +455,8 @@ class Toolbox:
             if action == "run":
                 return f"Run n8n workflow {args.get('id')} with:\n{json.dumps(args.get('data') or {}, ensure_ascii=False)[:1500]}"
             return f"{str(action).capitalize()} n8n workflow {args.get('id')}"
+        if name == "code_map":
+            return "Read the names of the files and functions in\n" + "\n".join(str(self.resolve(f)) for f in self._folders(args))
         if name == "clipboard":
             if args.get("action") == "write":
                 return f"Replace what is on your clipboard with:\n{args.get('text', '')}"
@@ -519,7 +534,7 @@ class Toolbox:
         _, encoding, newline = read_text(path) if path.is_file() else ("", "utf-8", "\n")
         self.backups.save(path)
         _write(path, content, encoding, newline)
-        return f"Wrote {path} ({content.count(chr(10)) + 1} lines)"
+        return f"Wrote {path} ({content.count(chr(10)) + 1} lines)" + self._reaches(path)
 
     def _replace(self, text, args):
         old = str(args.get("old", "")).replace("\r\n", "\n")
@@ -542,7 +557,32 @@ class Toolbox:
         changed, count = self._replace(text, args)
         self.backups.save(path)
         _write(path, changed, encoding, newline)
-        return f"Edited {path} ({count} replacement(s))"
+        return f"Edited {path} ({count} replacement(s))" + self._reaches(path)
+
+    @staticmethod
+    def _folders(args):
+        folders = args.get("folders") or []
+        return [str(f) for f in ([folders] if isinstance(folders, str) else folders)] or ["."]
+
+    def _code_map(self, args):
+        folders = [self.resolve(f) for f in self._folders(args)]
+        own = folders == [self.workspace]
+        try:
+            return codemap.ask(folders, codemap.question(args), codemap.notes(self.home, self.chat) if own else (),
+                               str(args.get("format") or ""))
+        except codemap.MapError as error:
+            raise ToolError(str(error)) from None
+
+    def _reaches(self, path):
+        """After the first change to a file, who depends on it."""
+        if path in self.told or not path.is_relative_to(self.workspace) or not codemap.program():
+            return ""
+        self.told.add(path)
+        try:
+            found = codemap.ask([self.workspace], ["brief", path.relative_to(self.workspace).as_posix()], timeout=5)
+        except codemap.MapError:
+            return ""
+        return f"\n{found}" if found else ""
 
     def _list_dir(self, args):
         path = self.resolve(args.get("path"))

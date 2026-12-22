@@ -14,7 +14,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from .remote import Feed, Remote
-from . import __version__, applog, commands, desktop, hooks, documents, local, mcp, memory, n8n, overlay, providers, sandbox, shapes, system, vision as vision_module
+from . import __version__, applog, codemap, commands, desktop, hooks, documents, local, mcp, memory, n8n, overlay, providers, sandbox, shapes, system, vision as vision_module
 from . import voice as voice_module
 from .agent import Agent
 from .config import seal
@@ -766,6 +766,16 @@ def make_handler(app):
             if url.path == "/api/n8n/flow":
                 config = app.config
                 return self.reply(200, {"flow": n8n.view(n8n.read_flow(config.home, app.chat_id), config.n8n()["url"])})
+            if url.path == "/api/map":
+                file = parse_qs(url.query).get("file", [""])[0]
+                try:
+                    if file.startswith("-"):
+                        raise codemap.MapError("That is not a file")
+                    drawn = codemap.ask([app.config.data["workspace"]], ["view", file] if file else ["view"],
+                                        codemap.notes(app.config.home, app.chat_id))
+                except codemap.MapError as error:
+                    return self.reply(200, {"error": str(error)})
+                return self.reply(200, {"map": json.loads(drawn)})
             if url.path == "/api/voice":
                 return self.reply(200, app.voice.status())
             if url.path == "/api/voice/shape":

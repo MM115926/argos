@@ -20,7 +20,7 @@ from pathlib import Path
 from unittest import mock
 
 from argos import memory, applog, control, desktop, documents, hub, local, mcp, providers, sandbox, screen, skills, uia, vision
-from argos import commands, hooks, redact, remote, web_tools
+from argos import codemap, commands, hooks, redact, remote, web_tools
 import requests
 from argos import agent as agent_module
 from argos.agent import Agent, fit
@@ -2275,6 +2275,41 @@ class FakeN8n:
         self.server = ThreadingHTTPServer(("localhost", 0), Handler)
         self.url = f"http://localhost:{self.server.server_port}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+
+class ProjectMap(Base):
+    def test_questions_reach_the_map_with_the_folder_and_the_memory(self):
+        (self.config.home / "memory").mkdir()
+        (self.config.home / "memory" / "global.md").write_text("Mind app.py", encoding="utf-8")
+        asked = []
+
+        def run(command, **_):
+            asked.append(command)
+            return subprocess.CompletedProcess(command, 1 if "missing.py" in command else 0,
+                                               "app.py is used by b.py".encode(), b"missing.py is not in the map")
+
+        elsewhere = str(self.config.home.parent)
+        with mock.patch.object(codemap, "program", lambda: ["map"]), mock.patch.object(codemap.subprocess, "run", run):
+            self.box.run("code_map", {"action": "impact", "file": "app.py", "name": "go", "format": "json"})
+            self.assertEqual(asked[0][-3:], ["impact", "app.py", "go"])
+            self.assertIn("json", asked[0])
+            self.assertTrue(any(str(part).startswith("memory/global.md=") for part in asked[0]))
+            self.box.run("code_map", {"action": "summary", "folders": [elsewhere]})
+            self.assertFalse(any("global.md" in str(part) for part in asked[1]))
+            for wrong, says in (({"action": "file"}, "file is missing"), ({"action": "erase"}, "action is"),
+                                ({"action": "file", "file": "--notes"}, "dash"),
+                                ({"action": "file", "file": "missing.py"}, "not in the map"),
+                                ({"action": "summary", "folders": [str(self.config.home)]}, "protected")):
+                with self.assertRaisesRegex(ToolError, says):
+                    self.box.run("code_map", wrong)
+            # Who depends on a file is told once, not at every edit
+            first = self.box.run("write_file", {"path": "app.py", "content": "x = 1"})[0]
+            again = self.box.run("edit_file", {"path": "app.py", "old": "x = 1", "new": "x = 2"})[0]
+        self.assertIn("used by b.py", first)
+        self.assertNotIn("used by", again)
+        self.assertFalse(self.box.needs_permission("code_map", {"action": "summary"}))
+        self.assertTrue(self.box.needs_permission("code_map", {"action": "summary", "folders": [elsewhere]}))
+        self.assertIn(elsewhere, self.box.preview("code_map", {"folders": [elsewhere]}))
 
 
 class N8nWorkflows(Base):

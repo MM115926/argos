@@ -109,6 +109,7 @@
       <div class="track"><div id="meter-fill"></div></div>
     </div>
     <button id="undo" class="icon-button" title="Undo the agent's last edit"><svg class="icon"><use href="#i-undo"/></svg></button>
+    <button id="toggle-map" class="ghost" title="Which files of the project use which">Map</button>
     <button id="toggle-system" class="ghost" title="CPU, GPU, temperatures, memory and model">System</button>
     <button id="toggle-voice" class="ghost" title="Voice mode: just talk, with no button"><svg class="icon"><use href="#i-mic"/></svg><span>Voice</span></button>
     <button id="toggle-vision" class="ghost"><svg class="icon"><use href="#i-eye"/></svg>Vision</button>
@@ -177,6 +178,20 @@
   <form id="flow-ask">
     <textarea id="flow-text" rows="2" aria-label="Suggest a change"></textarea>
     <div><button type="button" id="flow-open" class="ghost">Open in n8n</button><button class="primary">Suggest</button></div>
+  </form>
+</aside>
+
+<aside id="map" aria-label="Project map" hidden>
+  <div class="panel-head"><h2>Project map</h2>
+    <button type="button" id="map-whole" class="ghost" hidden>Whole project</button>
+    <button type="button" id="map-fit" class="icon-button" title="Show it all"><svg class="icon"><use href="#i-expand"/></svg></button>
+    <button type="button" id="close-map" class="icon-button" title="Close"><svg class="icon"><use href="#i-x"/></svg></button></div>
+  <form id="map-find"><input id="map-file" type="search" list="map-files" placeholder="Go to a file" aria-label="Go to a file"><datalist id="map-files"></datalist></form>
+  <div id="map-canvas"></div>
+  <pre id="map-about" hidden></pre>
+  <form id="map-ask">
+    <textarea id="map-text" rows="2" aria-label="Ask about the project"></textarea>
+    <div><button class="primary">Ask</button></div>
   </form>
 </aside>
 

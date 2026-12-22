@@ -7,6 +7,7 @@ mod center;
 mod chat;
 mod dialogs;
 mod flow;
+mod map;
 mod markdown;
 mod panels;
 mod side;
@@ -38,6 +39,19 @@ fn icon() -> Option<egui::IconData> {
 }
 
 fn main() -> eframe::Result {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "map") {
+        // The agent asks about the project: an answer on standard output and no window
+        use std::io::Write;
+        match ripplemap::run(&args[1..]) {
+            Ok(text) => _ = writeln!(std::io::stdout(), "{text}"),
+            Err(error) => {
+                _ = writeln!(std::io::stderr(), "{error}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Argos")
         .with_app_id("argos")

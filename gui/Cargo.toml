@@ -1,6 +1,6 @@
 [package]
 name = "argos-gui"
-version = "0.17.0"
+version = "0.18.0"
 edition = "2021"
 description = "Native window for Argos: the same interface without a browser engine"
 
@@ -16,6 +16,8 @@ base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "bmp", "webp", "ico"] }
 rfd = "0.15"
 arboard = "3"
+# The project map: the panel, and what `argos-gui map` answers to the agent
+ripplemap = { git = "https://github.com/MM115926/ripplemap", tag = "v0.1.0", default-features = false, features = ["gui"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [profile.release]

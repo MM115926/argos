@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 import requests
 
-from . import commands, hooks, memory, providers, redact, skills as skills_module
+from . import codemap, commands, hooks, memory, providers, redact, skills as skills_module
 from .tools import OUTSIDE, SPECS, ToolError, Toolbox, rule_allows, rule_for, rule_label
 
 log = logging.getLogger("argos")
@@ -401,6 +401,7 @@ class Agent:
                      "point": self.overlay and (self.vision or box.sees)}
         available["computer"] = box.sees or bool(self.vision)  # without sight, the text on the screen gives the places
         available["task"] = available["memory"] = available["todo"] = not self.helper
+        available["code_map"] = bool(codemap.program())
         available["n8n"] = bool(box.n8n.get("url"))  # drawing needs no key
         if box.sandboxed:
             available.update(dict.fromkeys(OUTSIDE, False))

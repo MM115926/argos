@@ -79,6 +79,12 @@ impl App {
                 .frame(egui::Frame::new().fill(SIDE).inner_margin(Margin { left: 16, right: 16, top: 0, bottom: 16 }))
                 .show(ctx, |ui| self.draw_flow(ui));
         }
+        if self.map.open {
+            egui::SidePanel::right("map").resizable(true).default_width((ctx.screen_rect().width() * 0.5).min(760.0))
+                .width_range(360.0..=(ctx.screen_rect().width() * 0.7).max(360.0))
+                .frame(egui::Frame::new().fill(SIDE).inner_margin(Margin { left: 16, right: 16, top: 0, bottom: 16 }))
+                .show(ctx, |ui| self.draw_map(ui));
+        }
         if self.system.open {
             self.draw_system(ctx);
         }
@@ -133,6 +139,10 @@ impl App {
                 if ui.add(egui::Button::new("System").fill(Color32::TRANSPARENT)).on_hover_text("CPU, GPU, temperatures, memory and model")
                     .clicked() {
                     self.system.open = !self.system.open;
+                }
+                if ui.add(egui::Button::new("Map").fill(Color32::TRANSPARENT)).on_hover_text("Which files of the project use which")
+                    .clicked() {
+                    self.map.open = !self.map.open;
                 }
                 self.draw_voice_button(ui);
                 if icon_button(ui, icon::UNDO, "Undo the agent's last edit").clicked() {
