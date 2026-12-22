@@ -92,6 +92,9 @@ impl App {
         if self.system.open {
             self.draw_system(ctx);
         }
+        if self.inbox.open {
+            self.draw_inbox(ctx);
+        }
         egui::TopBottomPanel::top("bar").exact_height(56.0)
             .frame(egui::Frame::new().fill(BG).inner_margin(Margin { left: 22, right: 16, top: 0, bottom: 0 }))
             .show(ctx, |ui| self.draw_header(ui, narrow));
@@ -174,6 +177,7 @@ impl App {
                     .clicked() {
                     self.system.open = !self.system.open;
                 }
+                self.draw_inbox_button(ui);
                 if ui.add(egui::Button::new("Map").fill(Color32::TRANSPARENT)).on_hover_text("Which files of the project use which")
                     .clicked() {
                     self.map.open = !self.map.open;

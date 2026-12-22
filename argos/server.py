@@ -404,6 +404,11 @@ class App:
             config.save()
         elif path.startswith("/api/voice"):
             return self.voice_action(path, body)
+        elif path == "/api/calls/read":
+            self.voice.calls.mark_read(str(body.get("id", "")))
+            return {"unread": self.voice.calls.unread()}
+        elif path == "/api/calls/delete":
+            self.voice.calls.delete(str(body.get("id", "")))
         elif path == "/api/reminders/remove":
             self.reminders.remove(str(body["id"]))
         elif path == "/api/vision/start":
@@ -791,10 +796,12 @@ def make_handler(app):
                 return self.reply(200, app.voice.status())
             if url.path == "/api/voice/shape":
                 return self.reply(200, app.voice.shape(parse_qs(url.query).get("text", [""])[0]))
+            if url.path == "/api/calls":
+                return self.reply(200, {"calls": app.voice.calls.inbox()})
             if url.path == "/api/system":
                 return self.reply(200, app.system.read())
             if url.path == "/api/activity":
-                return self.reply(200, {"notices": app.notices, "voice": app.voice.turn(), "loaded": app.loaded(), "download": app.hub.status(),
+                return self.reply(200, {"notices": app.notices, "calls": app.voice.calls.unread(), "voice": app.voice.turn(), "loaded": app.loaded(), "download": app.hub.status(),
                                         "busy": app.busy.locked(), "run": app.feed.run})
             if url.path == "/api/vision/status" and app.vision:
                 return self.reply(200, app.vision.status())

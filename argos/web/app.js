@@ -1379,8 +1379,10 @@ async function sync() {
   if (streaming || syncing || !state) return;
   syncing = true;
   try {
-    const { busy: working, run, notices } = await api("/api/activity");
+    const { busy: working, run, notices, calls } = await api("/api/activity");
     reminded(notices);
+    showUnread(calls);
+    if (calls && !$("#inbox").hidden) await loadInbox();
     if (working && !streaming) followRun(); // not awaited: it lasts as long as the task
     else if (run !== shownRun && !streaming) {
       await refresh();
@@ -1563,9 +1565,6 @@ function renderVoice(voice) {
   $("#voice-shortcut").textContent = voice.shortcut_error || "Tap it to be heard once, hold it to talk";
   $("#voice-forget").hidden = !voice.known;
   $("#call-options").hidden = settings.calls === "off";
-  $("#recent-calls").hidden = !voice.recent_calls.length;
-  $("#call-list").replaceChildren(...voice.recent_calls.map((call) => el("li", {},
-    el("span", { text: `${new Date(call.at * 1000).toLocaleString([], { dateStyle: "short", timeStyle: "short" })}  ${call.app}: ${call.summary}` }))));
   $("#reminders").hidden = !voice.reminders.length;
   $("#reminder-list").replaceChildren(...voice.reminders.map((item) => el("li", {},
     el("span", { text: `${new Date(item.at * 1000).toLocaleString([], { dateStyle: "short", timeStyle: "short" })}  ${item.text || "Timer"}` }),
@@ -2120,6 +2119,40 @@ $("#toggle-system").onclick = () => {
   if (!$("#system").hidden) followSystem();
 };
 $("#close-system").onclick = () => ($("#system").hidden = true);
+// -- the mailbox of calls -----------------------------------------------------
+function showUnread(count) {
+  $("#unread").textContent = count;
+  $("#unread").hidden = !count;
+}
+const fresh = new Set(); // new ones since it was opened: they stay marked although they are read already
+function keptCall(call) {
+  const minutes = `${Math.floor(call.seconds / 60)}:${String(call.seconds % 60).padStart(2, "0")}`;
+  const when = new Date(call.at * 1000).toLocaleString([], { dateStyle: "short", timeStyle: "short" });
+  const card = el("section", { class: "kept-call" + (fresh.has(call.id) ? " new" : "") },
+    el("header", {}, el("strong", { text: call.app }), el("span", { text: `${when} · ${minutes}` }),
+      el("button", { class: "icon-button", title: "Delete call", onclick: safe(async () => {
+        if (!(await ask("Delete call", "Its summary and what was said will be deleted for good.", "Delete"))) return;
+        await api("/api/calls/delete", { id: call.id });
+        await loadInbox();
+      }) }, icon("x"))),
+    el("p", { text: call.summary }));
+  if (call.messages.length) card.append(el("details", {}, el("summary", { text: "What was said" }),
+    ...call.messages.map((m) => el("p", { class: m.role === "user" ? "caller" : "" }, el("b", { text: m.role === "user" ? "Caller" : "Argos" }), m.content))));
+  return card;
+}
+async function loadInbox() {
+  const { calls } = await api("/api/calls");
+  for (const call of calls) if (call.new) fresh.add(call.id);
+  $("#inbox-calls").replaceChildren(...(calls.length ? calls.map(keptCall)
+    : [el("p", { class: "empty-list", text: "No calls yet. When Argos talks with someone, what they wanted stays here." })]));
+  if (calls.length) showUnread((await api("/api/calls/read", { id: calls[0].id })).unread); // what is shown counts as read
+}
+$("#toggle-inbox").onclick = safe(async () => {
+  $("#inbox").hidden = !$("#inbox").hidden;
+  fresh.clear();
+  if (!$("#inbox").hidden) await loadInbox();
+});
+$("#close-inbox").onclick = () => ($("#inbox").hidden = true);
 let noticed = null;
 function reminded(notices) {
   for (const item of notices.filter((n) => noticed && !noticed.has(n.id))) toast(item.call ? item.text : item.text ? `Reminder: ${item.text}` : "Time's up");

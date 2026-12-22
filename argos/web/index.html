@@ -111,6 +111,7 @@
     </div>
     <button id="undo" class="icon-button" title="Undo the agent's last edit"><svg class="icon"><use href="#i-undo"/></svg></button>
     <button id="toggle-map" class="ghost" title="Which files of the project use which">Map</button>
+    <button id="toggle-inbox" class="ghost" title="What Argos was told in each call">Calls<b id="unread" hidden></b></button>
     <button id="toggle-system" class="ghost" title="CPU, GPU, temperatures, memory and model">System</button>
     <button id="toggle-voice" class="ghost" title="Voice mode: just talk, with no button"><svg class="icon"><use href="#i-mic"/></svg><span>Voice</span></button>
     <button id="toggle-vision" class="ghost"><svg class="icon"><use href="#i-eye"/></svg>Vision</button>
@@ -171,6 +172,11 @@
     </form>
   </div>
 </main>
+
+<aside id="inbox" aria-label="Calls" hidden>
+  <div class="system-head"><strong>Calls</strong><button id="close-inbox" class="icon-button" title="Close"><svg class="icon"><use href="#i-x"/></svg></button></div>
+  <div id="inbox-calls"></div>
+</aside>
 
 <aside id="system" aria-label="System" hidden>
   <div class="system-head"><strong>System</strong><button id="close-system" class="icon-button" title="Close"><svg class="icon"><use href="#i-x"/></svg></button></div>
@@ -384,7 +390,6 @@
       <div class="setting"><span><strong>Speaks through</strong><small>A virtual cable. Its other end is the microphone chosen in Discord or WhatsApp</small></span><select data-voice="call_device" aria-label="Speaks through"></select></div>
       <div class="setting"><span><strong>Current call</strong><small>Hand Argos the call you are in</small></span><button type="button" data-call="join" class="ghost">Let Argos talk</button></div>
     </div>
-    <div id="recent-calls" class="custom" hidden><span><strong>Last calls</strong></span><ul id="call-list"></ul></div>
   </div>
   <div id="reminders" class="custom" hidden><span><strong>Reminders</strong></span><ul id="reminder-list"></ul></div>
   <h3>Interface</h3>

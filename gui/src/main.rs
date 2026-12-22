@@ -7,6 +7,7 @@ mod center;
 mod chat;
 mod dialogs;
 mod flow;
+mod inbox;
 mod map;
 mod markdown;
 mod panels;

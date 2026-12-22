@@ -27,6 +27,8 @@ CONNECTS = 12  # seconds for the program to open the microphone after answering
 GONE = 3  # seconds without the microphone: the call has ended
 LONGEST = 15 * 60
 FEW = 2  # words over its voice that interrupt it
+KEPT = re.compile(r"\d{8}-\d{6}")  # the name of a call in the data folder
+SHOWN = 100  # calls in the mailbox
 HANG = re.compile(r"\[\s*hang[ _]?up\s*\]", re.I)
 
 PROMPT = """You are Argos, an AI assistant on a voice call, answering {app} for {name}. What you write is spoken aloud.
@@ -74,16 +76,45 @@ class Calls:
                 return {"state": "ringing", "app": APPS[self.ringing["app"]][0], "text": ""}
         return None
 
-    def recent(self):
-        """The last calls: when, from where and what for."""
-        found = []
-        for path in sorted(self.folder.glob("*.json"), reverse=True)[:5] if self.folder.is_dir() else []:
+    # -- the mailbox: the calls kept, by the time they ended -----------------------
+    def _kept(self):
+        return sorted((p for p in self.folder.glob("*.json") if KEPT.fullmatch(p.stem)), reverse=True)
+
+    def _read(self):
+        """The newest call the user has seen in the mailbox."""
+        try:
+            return (self.folder / "read.txt").read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
+
+    def unread(self):
+        read = self._read()
+        return sum(path.stem > read for path in self._kept())
+
+    def inbox(self):
+        """The last calls, newest first: when, from where, what for and what was said."""
+        found, read = [], self._read()
+        for path in self._kept()[:SHOWN]:
             try:
                 call = json.loads(path.read_text(encoding="utf-8"))
-                found.append({k: call[k] for k in ("at", "app", "seconds", "summary")})
+                found.append({"id": path.stem, "new": path.stem > read,
+                              **{k: call[k] for k in ("at", "app", "seconds", "summary", "messages")}})
             except (OSError, ValueError, KeyError):
                 continue
         return found
+
+    def mark_read(self, number):
+        """Up to this call: one that arrives while the mailbox is being read stays new."""
+        if self._known(number).stem > self._read():
+            (self.folder / "read.txt").write_text(number, encoding="utf-8")
+
+    def delete(self, number):
+        self._known(number).unlink(missing_ok=True)
+
+    def _known(self, number):
+        if not KEPT.fullmatch(number):
+            raise ValueError("Unknown call")
+        return self.folder / f"{number}.json"
 
     def order(self, what):
         """What the user chose in the window."""

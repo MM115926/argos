@@ -231,7 +231,7 @@ class Voice:
             microphones, speakers = sound.devices("in"), sound.devices("out")
         except OSError:
             microphones, speakers = [], []
-        return {**self.live(), "settings": settings, "recent_calls": self.calls.recent(), "installed": speech.installed(), "models": self.download.status(),
+        return {**self.live(), "settings": settings, "installed": speech.installed(), "models": self.download.status(),
                 "microphones": microphones, "speakers": speakers, "voices": 10,
                 "known": self._profile() is not None, "shortcut_error": self.hotkey_error,
                 "reminders": self.app.reminders.list(), "language": settings["language"] or windows_language()}

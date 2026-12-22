@@ -474,13 +474,6 @@ impl App {
                 }
             });
         }
-        let recent = list(&voice["recent_calls"]);
-        if !recent.is_empty() {
-            ui.label("Last calls");
-            for call in recent {
-                ui.label(dim(format!("{}  {}: {}", clock(call["at"].as_f64().unwrap_or(0.0)), text(&call["app"]), text(&call["summary"]))));
-            }
-        }
     }
 
     fn reminder_list(&mut self, ui: &mut Ui, voice: &Value) {

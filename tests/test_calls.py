@@ -111,7 +111,29 @@ class Calls(Voiced):
         until(lambda: self.app.notices)
         self.assertEqual(self.pressed, ["disconnect"])
         self.assertEqual((self.app.notices[-1]["text"], self.app.notices[-1]["call"]), ("Discord call: Bob called about lunch.", True))
-        self.assertEqual(self.voice.status()["recent_calls"][0]["summary"], "Bob called about lunch.")
+        kept = self.calls.inbox()[0]
+        self.assertEqual((kept["summary"], kept["new"]), ("Bob called about lunch.", True))
+        self.assertIn("This is Bob", json.dumps(kept["messages"]))
+
+    def test_the_mailbox_counts_what_was_not_read_and_deletes_only_calls(self):
+        self.assertEqual((self.calls.inbox(), self.calls.unread()), ([], 0))
+        self.calls.folder.mkdir()
+        call = {"at": 1, "app": "Discord", "seconds": 5, "summary": "Bob", "messages": []}
+        first, second = "20260101-100000", "20260102-100000"
+        for number in (first, second):
+            (self.calls.folder / f"{number}.json").write_text(json.dumps(call), encoding="utf-8")
+        self.assertEqual([c["id"] for c in self.calls.inbox()], [second, first])
+        self.assertEqual(self.calls.unread(), 2)
+        self.calls.mark_read(first)
+        self.assertEqual([c["new"] for c in self.calls.inbox()], [True, False])
+        self.calls.mark_read(second)
+        self.calls.mark_read(first)  # an older window does not make them new again
+        self.assertEqual(self.calls.unread(), 0)
+        self.calls.delete(first)
+        self.assertEqual([c["id"] for c in self.calls.inbox()], [second])
+        for wrong in ("../config", "", "read"):
+            with self.assertRaises(ValueError):
+                self.calls.delete(wrong)
 
     def test_talking_over_it_stops_it_and_only_what_sounded_was_said(self):
         self.connect()

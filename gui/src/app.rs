@@ -148,6 +148,7 @@ pub struct App {
     pub settings: SettingsDialog,
     pub logs: Logs,
     pub system: crate::system::System,
+    pub inbox: crate::inbox::Inbox,
     pub vision: Vision,
     pub flow: crate::flow::Flow,
     pub map: crate::map::Map,
@@ -184,7 +185,7 @@ impl App {
             rename: None, served: Default::default(), probed: String::new(), dot: (0, "Checking…".into()),
             loaded: Vec::new(), download: Value::Null, log_alert: false,
             toast: None, confirm: None, profile: None, hub: Hub::default(), settings: SettingsDialog::default(),
-            logs: Logs::default(), system: Default::default(), vision: Vision::default(), flow: Default::default(), map: Default::default(), wide: None, shot: None,
+            logs: Logs::default(), system: Default::default(), inbox: Default::default(), vision: Vision::default(), flow: Default::default(), map: Default::default(), wide: None, shot: None,
             hero: Swarm::new(1300), small: Swarm::new(110), mini: Swarm::new(90),
             voice: Voice::default(),
             next_activity: Instant::now(), asking_activity: false, focused: true,
@@ -752,6 +753,7 @@ impl App {
             let Ok(data) = result else { return };
             app.activity(&data["loaded"], &data["download"]);
             app.voice_notices(&data["notices"]);
+            app.inbox_unread(&data["calls"]);
             if app.streaming {
                 return;
             }
