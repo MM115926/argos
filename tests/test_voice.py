@@ -47,7 +47,9 @@ class FakeWorker:
         return [order[2] for order in self.orders if order[0] == "say"]
 
 
-class Talking(Base):
+class Voiced(Base):
+    """Argos with the voice on, a simulated voice process and a simulated model."""
+
     def setUp(self):
         super().setUp()
         self.model = FakeModel()
@@ -79,6 +81,8 @@ class Talking(Base):
             self.voice._event("saying", number, text)
             self.voice._event("said", number)
 
+
+class Talking(Voiced):
     def test_it_comes_back_as_it_was_left(self):
         self.voice.converse(True)
         self.app.close()

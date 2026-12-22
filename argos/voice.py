@@ -17,6 +17,7 @@ from ctypes import wintypes
 from urllib.parse import urlsplit
 
 from . import control, ears, figures, shapes, sound, speech
+from .calls import Calls
 from .instant import EARLY, Instant, NotHere
 from .phrases import Phrases, fold
 from .shapes import COLORS
@@ -109,6 +110,7 @@ class Voice:
                                self._save_picture)
         self.instant.show = lambda x, y: app.overlay.target(x, y) if self.settings["overlay"] else None
         self.worker = None
+        self.calls = Calls(self)
         self.lock = threading.RLock()
         self.changed = threading.Condition()
         self.version = 0
@@ -180,7 +182,7 @@ class Voice:
                 "partial": self.partial if turn == "listening" or self.dictating else "", "last": self.last,
                 "said": next(iter(self.speaking.values()), ""), "form": self.form(turn), **self.look(turn),
                 "dictating": self.dictating, "conversation": self.conversation,
-                "error": self.error, "enrolling": self.enrolling}
+                "error": self.error, "enrolling": self.enrolling, "call": self.calls.live()}
 
     def show(self, form="", color="", seconds=30, action="", parts=None, speed=1.0):
         """What the model wants the particles to look like for a while."""
@@ -229,7 +231,7 @@ class Voice:
             microphones, speakers = sound.devices("in"), sound.devices("out")
         except OSError:
             microphones, speakers = [], []
-        return {**self.live(), "settings": settings, "installed": speech.installed(), "models": self.download.status(),
+        return {**self.live(), "settings": settings, "recent_calls": self.calls.recent(), "installed": speech.installed(), "models": self.download.status(),
                 "microphones": microphones, "speakers": speakers, "voices": 10,
                 "known": self._profile() is not None, "shortcut_error": self.hotkey_error,
                 "reminders": self.app.reminders.list(), "language": settings["language"] or windows_language()}
@@ -290,6 +292,7 @@ class Voice:
                 log.warning("The voice was on and cannot start: %s", error)
 
     def stop(self):
+        self.calls.leave()
         with self.lock:
             worker, self.worker = self.worker, None
         if worker:
@@ -324,6 +327,13 @@ class Voice:
                 settings[key] = str(body[key])[:100]
         if body.get("speak") in ("voice", "always", "never"):
             settings["speak"] = body["speak"]
+        if body.get("calls") in ("off", "ask", "auto"):
+            settings["calls"] = body["calls"]
+        for key, most in (("call_device", 100), ("call_name", 80), ("call_notes", 4000)):
+            if key in body:
+                settings[key] = str(body[key]).strip()[:most]
+        if "call_wait" in body:
+            settings["call_wait"] = min(max(int(float(body["call_wait"] or 0)), 0), 30)
         if "voice" in body:
             settings["voice"] = min(max(int(body["voice"]), 0), 9)
         for key, low, high in (("speed", 0.6, 1.8), ("volume", 0.1, 1.5)):
@@ -377,6 +387,8 @@ class Voice:
         """Open only while it is needed: without the name, the button opens it and the sentence closes it."""
         wanted = bool(self.settings["wake"] or self.conversation or self.held or self.dictating
                       or self.enrolling or self.question or self.permission or self.speech or time.monotonic() < self.awake_until)
+        if self.calls.talking and not self.held:
+            wanted = False  # what the user says to the other person is not for Argos
         if wanted != self.microphone and self.ready:
             self.microphone = wanted  # corrected by the process if it cannot
             self._call("listen", wanted)
@@ -486,6 +498,9 @@ class Voice:
 
     # -- what the voice process tells ------------------------------------------------
     def _event(self, kind, *values):
+        if kind.startswith("call_"):
+            self.calls.event(kind[5:], *values)
+            return self._touch()
         handler = getattr(self, "_on_" + kind, None)
         if handler:
             handler(*values)

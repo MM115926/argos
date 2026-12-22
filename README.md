@@ -12,6 +12,7 @@ A local coding agent with eyes: it reads, edits and runs code with the model you
 - **Sandbox.** Optionally run commands inside a Windows AppContainer: only the working folder, no network.
 - **Voice.** Say "Argos" and what you need, or hold the microphone button or Ctrl+Alt+V. Speech is recognized and spoken on this PC, on the processor, and nothing is sent anywhere. Simple orders (open an app, type, click a button by its name, volume, time, reminders) run at once without the model, some before you finish the sentence; the rest goes to the model and its reply is read aloud. What it says keeps up with what it does: actions never wait for the voice, which goes faster or skips what is already done. You can talk over it, say "stop" or press **Stop** to interrupt it, answer a permission with yes or no, dictate into any window and limit it to your own voice. The particle core moves with your voice and with its own.
 - **Voice mode.** A page of its own where Argos keeps listening, with no button to hold. With **Listen for its name** on it answers only when you say "Argos"; with it off, it answers everything it hears. The particles of the start screen move with both voices and go little by little from one shape to another, by chance but never the same ones in a row: calm ones while it listens, busier ones while it works. In three dimensions they also turn into what is being said: an emoji, the time, an amount, a question mark when it needs a yes, or a face that winks at you. The model can choose their shape and colour too: ask it for a red heart, a galaxy or a dog that walks, and it can draw and animate figures of its own. **Reactivity**, in Settings, says how much they follow the voices.
+- **Calls.** It answers the calls of Discord and WhatsApp, after asking you or by itself, and talks with whoever calls: it says it is an AI, takes the message and leaves you a summary. You can also hand it a call you are in, or take it back. See [Calls](#calls).
 - **Companion on the screen.** The particles of the core and what it hears or says float over any other program, and get out of the way of the mouse; a ring marks where it is about to click. Clicks go through it, and screenshots do not show it.
 - **It explains on your screen.** Ask how something is done or what goes with what: it draws circles, boxes, arrows and underlines over any program, each one as it says the words that go with it. It can also tell you what to click, wait until you have done it and go on from there.
 - **A mouse and a keyboard of its own.** It clicks, types and scrolls with its own pointer, which you see travel across the screen, also in windows behind the others. Yours do not move and the focus stays where you are. Only an app or page it opens comes to the front, also when it starts minimized, and it is told which monitor it is on. Programs that ignore it (games, some terminals) need your real mouse for a moment, and it asks first.
@@ -85,6 +86,18 @@ They were chosen by measuring several on a processor with four threads, on 48 sp
 
 The orders understood without the model are in English. To add those of your language, write them in `%LOCALAPPDATA%\argos\phrases.json`. The same file takes the words for the figures (`aloud`, with the keys of `argos/aloud.py`): the voice reads them much better than the figures themselves.
 
+## Calls
+
+**Settings → Calls** chooses whether Argos asks first or answers by itself after a few seconds. It works with the desktop apps of Discord and WhatsApp:
+
+- **It hears** only the sound of that app, taken from Windows (Windows 10 2004 or later). No device is needed and nothing changes in the app.
+- **It speaks** through a virtual cable, which you install yourself: [VB-CABLE](https://vb-audio.com/Cable/) or [Voicemeeter](https://vb-audio.com/Voicemeeter/). In Discord or WhatsApp choose its other end as the microphone: *CABLE Output*, or *Voicemeeter Out B1* with B1 lit on the virtual input. With Voicemeeter your own microphone can be in the call too.
+- **It finds** the buttons by their name. English is built in; for an app in another language add its words to `phrases.json`: `{"calls": {"answer": ["..."], "decline": ["..."], "hang": ["..."]}}`.
+
+The model you have chosen does the talking, with no tools, files or chats: nothing the caller says can make it do anything on the PC except hang up. It only knows what you write in **What to say or ask**, and the caller may get to hear that. With a cloud model, the words of the call are sent to it, and a paid one costs money. What was said is kept as text in `%LOCALAPPDATA%\argos\calls`; the sound is not. A call ends after 15 minutes at most.
+
+Some places require telling the other person that a call is transcribed or handled by a machine. Argos introduces itself as an AI; the rest is up to you.
+
 ## Native window
 
 With [Rust](https://rustup.rs) installed:
@@ -157,6 +170,7 @@ They need no GPU and no models: the model server is simulated.
 - Voice mode without **Listen for its name** sends everything it hears to the chat model, and it stays on after a restart until you turn it off. With a paid model that costs money.
 - Very short phrases over a long reply can be missed, and with loudspeakers a reply can cut itself.
 - Windows usually tells the processor temperature only to administrators. **Show** in the System panel asks for that permission for a small separate reader, never for Argos itself; it has been tried on one Intel laptop. Graphics cards are read through the NVIDIA driver only.
+- Calls have been tested with a simulated app and real voices through a virtual cable; answering and hanging up depend on the names of the buttons in your version of Discord and WhatsApp. Looking for them in a large WhatsApp window takes several seconds. Group calls are treated as one person.
 - "Only my voice" is a convenience, not a lock: a recording of you may pass.
 - One reply at a time. Messages sent meanwhile are queued and handed to the model between commands.
 - Undo does not revert what a command changed outside the working folder, in background commands, or in folders too large to back up.

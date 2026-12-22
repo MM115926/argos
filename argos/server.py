@@ -65,8 +65,11 @@ class App:
         # The n8n of this PC, if it is the one set up, is ready by the time the model needs it
         threading.Thread(target=n8n.ensure_running, args=(config.n8n(),), daemon=True).start()
 
+    def notify(self, text, **more):
+        self.notices = [*self.notices[-19:], {"id": uuid.uuid4().hex[:8], "text": text, "time": time.time(), **more}]
+
     def remind(self, text):
-        self.notices = [*self.notices[-19:], {"id": uuid.uuid4().hex[:8], "text": text, "time": time.time()}]
+        self.notify(text)
         desktop.beep()
         self.voice.announce(text)
 
@@ -467,6 +470,8 @@ class App:
             voice.enroll(body.get("on") is True)
         elif path == "/api/voice/forget":
             voice.forget()
+        elif path == "/api/voice/call":
+            voice.calls.order(str(body.get("do", "")))
         elif path == "/api/voice/download":
             voice.download.start()
         elif path == "/api/voice/cancel":

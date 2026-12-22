@@ -28,6 +28,11 @@ DEFAULTS = {
                 "nine": 9, "ten": 10, "fifteen": 15, "twenty": 20, "twenty five": 25, "thirty": 30, "forty": 40,
                 "forty five": 45, "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
                 "a hundred": 100, "one hundred": 100, "an": 1, "a": 1, "half": 50},
+    # Buttons of Discord and WhatsApp, as they are written there. A call is a window with one to answer and one
+    # to decline
+    "calls": {"answer": ["join call", "accept", "answer", "accept call", "answer call"],
+              "decline": ["decline", "reject", "decline call", "reject call"],
+              "hang": ["disconnect", "end call", "leave call", "hang up"]},
     "commands": {
         "stop": ["stop", "stop that", "stop it", "cancel", "cancel that", "enough", "wait stop"],
         "quiet": ["quiet", "be quiet", "silence", "stop talking", "shut up"],
@@ -85,6 +90,10 @@ DEFAULTS = {
         "tool_edit_file": "I want to change a file", "tool_computer": "I want to use the mouse and keyboard",
         "tool_screen": "I want to look at the screen", "tool_web": "I want to use the web",
         "tool_other": "I want to use a tool",
+        "call_ask": "{app} call. Shall I answer it?", "call_auto": "{app} call. I'll answer it in a moment.",
+        "call_hello": "Hello, this is Argos, an AI assistant. I'm answering for {name}. How can I help you?",
+        "call_nobody": "the person you are calling", "call_trouble": "Sorry, I didn't get that. Could you say it again?",
+        "call_late": "I have to end the call here. I'll pass on your message. Goodbye.",
     },
 }
 _FIELD = re.compile(r"\{(number|name|text)\}")

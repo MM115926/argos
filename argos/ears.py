@@ -60,6 +60,13 @@ class Listener:
         if not wait:
             threading.Thread(target=self._work, daemon=True).start()
 
+    def forget(self):
+        """Whatever was being said does not count any more."""
+        with self.lock:
+            self.speaking = self.held = False
+            self.blocks = []
+            self.before.clear()
+
     def hold(self, on):
         """The talk button: everything until it is released is one sentence, pauses included."""
         with self.lock:
@@ -166,6 +173,8 @@ class Ears:
         self.folder, self.send = Path(folder), send
         self.phrases = Phrases(home)
         self.settings, self.microphone, self.listener = {}, None, None
+        self.line = None  # the call it is taking part in
+        self.decoding, self.making = threading.Lock(), threading.Lock()  # a call and the user share the models
         self.recognizer = self.voice = self.prints = self.aloud = None
         self.profile, self.samples = None, None  # the user's voice print, and the one being made
         self.meter, self.metered = 0.0, 0.0
@@ -181,11 +190,7 @@ class Ears:
         import sherpa_onnx as sherpa
 
         began = time.monotonic()
-        config = sherpa.VadModelConfig()
-        config.sample_rate = RATE
-        config.silero_vad.model = str(self.folder / "silero_vad.onnx")
-        config.silero_vad.min_silence_duration = config.silero_vad.min_speech_duration = 0.1
-        self.detector = sherpa.VadModel.create(config)
+        self.detector = self.new_detector()
         folder = self.folder / "parakeet-ultra"
         self.recognizer = sherpa.OfflineRecognizer.from_transducer(
             encoder=str(folder / "encoder.int8.onnx"), decoder=str(folder / "decoder.int8.onnx"),
@@ -194,6 +199,16 @@ class Ears:
         self.decode(np.zeros(RATE, np.float32))  # the first use is slower
         self.listener = Listener(lambda block: self.detector.is_speech(block), self.decode, self.phrases, self._heard)
         self.send("ready", round(time.monotonic() - began, 1))
+
+    def new_detector(self):
+        """It remembers what it has just heard: each sound needs its own."""
+        import sherpa_onnx as sherpa
+
+        config = sherpa.VadModelConfig()
+        config.sample_rate = RATE
+        config.silero_vad.model = str(self.folder / "silero_vad.onnx")
+        config.silero_vad.min_silence_duration = config.silero_vad.min_speech_duration = 0.1
+        return sherpa.VadModel.create(config)
 
     def decode(self, samples):
         return self.decode_all([samples])[0]
@@ -207,7 +222,8 @@ class Ears:
             stream = self.recognizer.create_stream()
             stream.accept_waveform(RATE, samples)
             streams.append(stream)
-        self.recognizer.decode_streams(streams)
+        with self.decoding:
+            self.recognizer.decode_streams(streams)
         return [stream.result.text for stream in streams]
 
     def certain(self, samples, text):
@@ -313,6 +329,26 @@ class Ears:
         self.samples = None
         self.send("enrolled", (mean / np.linalg.norm(mean)).tolist())
 
+    # -- a call -----------------------------------------------------------
+    def dial(self, pid, device):
+        from .line import Line
+
+        if not self.line:
+            self.line = Line(self)
+        self.line.open(pid, device)
+
+    def hang(self):
+        if self.line:
+            self.line.close()
+
+    def call_say(self, number, text):
+        if self.line:
+            self.line.say(number, text)
+
+    def call_hush(self):
+        if self.line:
+            self.line.hush()
+
     # -- speaking --------------------------------------------------------
     def say(self, number, text):
         self.said.put((self.turn, number, text))
@@ -353,6 +389,19 @@ class Ears:
         self.sounds, self.late, self.dropped = {}, set(), set()
         self.speaker.stop()
 
+    def make(self, text, speed, wanted):
+        """(samples, rate, the words said) of a sentence, or None if wanted() stops being true meanwhile."""
+        import sherpa_onnx as sherpa
+
+        how = sherpa.GenerationConfig()
+        how.sid, how.num_steps, how.speed = int(self.settings.get("voice", 0)), 5, speed
+        how.extra = {"lang": self.settings.get("language") or "en"}
+        words = self._words(text)
+        with self.making:
+            sound = self._tts().generate(words, how, lambda samples, progress: int(wanted()))
+        if wanted():
+            return np.asarray(sound.samples, np.float32) * float(self.settings.get("volume", 1.0)), sound.sample_rate, words
+
     def _speak(self):
         while True:
             turn, number, text = self.said.get()
@@ -362,21 +411,15 @@ class Ears:
                 self.dropped.discard(number)
                 continue
             try:
-                import sherpa_onnx as sherpa
-
-                how = sherpa.GenerationConfig()
-                how.sid, how.num_steps = int(self.settings.get("voice", 0)), 5
                 hurried = self._hurried() if number in self.late else 1.0
-                how.speed = float(self.settings.get("speed", 1.0)) * hurried
-                how.extra = {"lang": self.settings.get("language") or "en"}
-                words = self._words(text)
-                sound = self._tts().generate(words, how, lambda samples, progress: int(turn == self.turn and number not in self.dropped))
-                if turn != self.turn or number in self.dropped:
+                made = self.make(text, float(self.settings.get("speed", 1.0)) * hurried,
+                                 lambda: turn == self.turn and number not in self.dropped)
+                if not made:
                     self.dropped.discard(number)
                     continue
-                samples = np.asarray(sound.samples, np.float32) * float(self.settings.get("volume", 1.0))
+                samples, rate, words = made
                 self.send("saying", number, text if words == text else f"{text} {words}")  # its echo may come back either way
-                playing = self.speaker.play(samples, sound.sample_rate, resample(samples, sound.sample_rate),
+                playing = self.speaker.play(samples, rate, resample(samples, rate),
                                             lambda n=number: self.send("sounding", n))
                 self.sounds[number] = playing
                 if number in self.late and hurried == 1.0:  # it became late while it was being made
@@ -389,6 +432,7 @@ class Ears:
                 self.send("said", number)
 
     def close(self):
+        self.hang()
         if self.microphone:
             self.microphone.close()
 

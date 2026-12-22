@@ -24,9 +24,10 @@ _DESCENDANTS = 4
 # Places in each interface's table of functions (UIAutomationClient.h)
 _RELEASE = 2
 _FROM_HANDLE, _FROM_POINT, _CONTROL_WALKER, _CACHE, _PROPERTY_CONDITION = 6, 7, 14, 20, 23
+_CONDITION_ANY_CASE, _BOTH, _EITHER = 24, 25, 28
 _ADD_PROPERTY = 3
 _PARENT = 3
-_FIND_ALL_CACHED = 8
+_FIND_FIRST, _FIND_ALL, _FIND_ALL_CACHED = 5, 6, 8
 _LENGTH, _ITEM = 3, 4
 _NOW_TYPE, _NOW_NAME, _NOW_PASSWORD = 21, 23, 35
 _KEPT_TYPE, _KEPT_NAME, _KEPT_PASSWORD, _KEPT_BOUNDS = 53, 55, 67, 75
@@ -153,6 +154,46 @@ def fill(hwnd, target, text):
     return _in_time(lambda: _use(hwnd, target, (_VALUE,), text))
 
 
+def shows(hwnd, *groups):
+    """Whether a window has a button of every group of names. All in one search: in a large app each takes
+    seconds."""
+    with _automation() as automation:
+        items = _button(automation, hwnd, [name for names in groups for name in names], _FIND_ALL)
+        there = {items.object(_ITEM, (ctypes.c_int, n)).text(_NOW_NAME).strip().casefold()
+                 for n in range(items.get(_LENGTH, ctypes.c_int))} if items else set()
+    return all(there & {name.casefold() for name in names} for names in groups)
+
+
+def press_button(hwnd, names):
+    """Press the first button with one of these names. False if there is none."""
+    def work():
+        with _automation() as automation:
+            item = _button(automation, hwnd, names)
+            pattern = item and item.get(_NOW_ENABLED, ctypes.c_int) and _pattern(item, _INVOKE)
+            if pattern:
+                pattern.call(_INVOKE[2])
+            done = bool(pattern)
+        return done
+
+    return _in_time(work, 15)
+
+
+def _button(automation, hwnd, names, find=_FIND_FIRST):
+    root = automation.object(_FROM_HANDLE, (wintypes.HWND, int(hwnd)))
+    if not root or not names:
+        return None
+    wanted = None
+    for name in names:
+        with _string(name) as pointer:
+            one = automation.object(_CONDITION_ANY_CASE, (ctypes.c_int, _NAME), (_Variant, _Variant(8, value=pointer)),
+                                    (ctypes.c_int, 1))
+        wanted = one if wanted is None else automation.object(_EITHER, (ctypes.c_void_p, wanted.pointer),
+                                                              (ctypes.c_void_p, one.pointer))
+    button = automation.object(_PROPERTY_CONDITION, (ctypes.c_int, _TYPE), (_Variant, _Variant(3, value=50000)))
+    wanted = automation.object(_BOTH, (ctypes.c_void_p, wanted.pointer), (ctypes.c_void_p, button.pointer))
+    return root.object(find, (ctypes.c_int, _DESCENDANTS), (ctypes.c_void_p, wanted.pointer))
+
+
 def _in_time(work, seconds=3):
     """A press that opens a dialog may not return until the dialog is closed: it counts as done."""
     result = []
@@ -201,11 +242,17 @@ def _pattern(item, wanted):
 
 
 def _set(field, text):
+    with _string(text) as pointer:
+        field.call(_VALUE[2], (ctypes.c_void_p, pointer))
+
+
+@contextmanager
+def _string(text):
     written = ctypes.WinDLL("oleaut32").SysAllocString
     written.restype, written.argtypes = ctypes.c_void_p, [ctypes.c_wchar_p]
     pointer = written(text)
     try:
-        field.call(_VALUE[2], (ctypes.c_void_p, pointer))
+        yield pointer
     finally:
         free = ctypes.WinDLL("oleaut32").SysFreeString
         free.argtypes = [ctypes.c_void_p]

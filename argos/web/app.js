@@ -1553,6 +1553,7 @@ function renderVoice(voice) {
   const system = [["", "The one in Windows"]], pick = (list) => [...system, ...list.filter(Boolean).map((n) => [n, n])];
   options($("[data-voice=microphone]"), pick(voice.microphones));
   options($("[data-voice=speaker]"), pick(voice.speakers));
+  options($("[data-voice=call_device]"), [["", "Found by itself"], ...voice.speakers.filter(Boolean).map((n) => [n, n])]);
   options($("[data-voice=voice]"), Array.from({ length: voice.voices }, (_, i) => [i, `Voice ${i + 1}`]));
   options($("[data-voice=language]"), LANGUAGES.map((c) => [c, c ? names.of(c) : "The one in Windows"]));
   for (const field of document.querySelectorAll("[data-voice]")) {
@@ -1561,6 +1562,10 @@ function renderVoice(voice) {
   }
   $("#voice-shortcut").textContent = voice.shortcut_error || "Tap it to be heard once, hold it to talk";
   $("#voice-forget").hidden = !voice.known;
+  $("#call-options").hidden = settings.calls === "off";
+  $("#recent-calls").hidden = !voice.recent_calls.length;
+  $("#call-list").replaceChildren(...voice.recent_calls.map((call) => el("li", {},
+    el("span", { text: `${new Date(call.at * 1000).toLocaleString([], { dateStyle: "short", timeStyle: "short" })}  ${call.app}: ${call.summary}` }))));
   $("#reminders").hidden = !voice.reminders.length;
   $("#reminder-list").replaceChildren(...voice.reminders.map((item) => el("li", {},
     el("span", { text: `${new Date(item.at * 1000).toLocaleString([], { dateStyle: "short", timeStyle: "short" })}  ${item.text || "Timer"}` }),
@@ -1588,6 +1593,14 @@ function voiceLive(now) {
     $("#voice-turn").textContent = title;
     $("#voice-text").textContent = now.error || words || "";
   } else barGoes = setTimeout(() => ($("#voice-bar").hidden = true), 1200);
+  const { call } = now;
+  $("#call-bar").hidden = !call;
+  if (call) {
+    $("#call-title").textContent = call.state === "ringing" ? `${call.app} call` : `On a ${call.app} call`;
+    $("#call-text").textContent = call.text;
+    for (const button of document.querySelectorAll("#call-bar [data-call]"))
+      button.hidden = ["answer", "ignore"].includes(button.dataset.call) !== (call.state === "ringing");
+  }
   $("#toggle-voice").classList.toggle("on", !!now.conversation);
   $("#toggle-voice span").textContent = now.conversation ? "Voice on" : "Voice";
   $("#voice-mode-switch").textContent = now.conversation ? "Turn off voice mode" : "Turn on voice mode";
@@ -1607,6 +1620,7 @@ for (const field of document.querySelectorAll("[data-voice]")) {
   field.onchange = () => voiceCall("", { [field.dataset.voice]: field.type === "checkbox" ? field.checked : field.value });
 }
 $("#voice-on").onchange = (e) => voiceCall("", { enabled: e.target.checked });
+for (const button of document.querySelectorAll("[data-call]")) button.onclick = () => voiceCall("/call", { do: button.dataset.call });
 $("#voice-test").onclick = () => voiceCall("/test");
 $("#voice-hush").onclick = () => voiceCall("/hush");
 $("#voice-stop").onclick = () => voiceCall("/stop");
@@ -2108,7 +2122,7 @@ $("#toggle-system").onclick = () => {
 $("#close-system").onclick = () => ($("#system").hidden = true);
 let noticed = null;
 function reminded(notices) {
-  for (const item of notices.filter((n) => noticed && !noticed.has(n.id))) toast(item.text ? `Reminder: ${item.text}` : "Time's up");
+  for (const item of notices.filter((n) => noticed && !noticed.has(n.id))) toast(item.call ? item.text : item.text ? `Reminder: ${item.text}` : "Time's up");
   noticed = new Set(notices.map((n) => n.id));
 }
 

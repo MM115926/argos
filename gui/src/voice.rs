@@ -36,6 +36,8 @@ pub struct Voice {
     holding: bool,
     shortcut: String,
     speed: f32,
+    call_name: String,
+    call_notes: String,
     /// The slider of Settings while it is being moved
     pub react: Option<f64>,
     noticed: Option<Vec<String>>,
@@ -45,7 +47,7 @@ pub struct Voice {
 impl Default for Voice {
     fn default() -> Self {
         Voice { live: Value::Null, orb: Swarm::new(90), stage: Stage::new(), open: false, bar: None, pressed: None, holding: false, shortcut: String::new(),
-                speed: 1.0, react: None, noticed: None, next_status: None }
+                speed: 1.0, call_name: String::new(), call_notes: String::new(), react: None, noticed: None, next_status: None }
     }
 }
 
@@ -90,6 +92,8 @@ impl App {
     pub fn voice_status(&mut self, status: Value) {
         self.voice.shortcut = text(&status["settings"]["shortcut"]).into();
         self.voice.speed = status["settings"]["speed"].as_f64().unwrap_or(1.0) as f32;
+        self.voice.call_name = text(&status["settings"]["call_name"]).into();
+        self.voice.call_notes = text(&status["settings"]["call_notes"]).into();
         self.state["voice"] = status;
     }
 
@@ -99,7 +103,13 @@ impl App {
         if let Some(before) = &self.voice.noticed {
             if let Some(new) = list(notices).iter().rev().find(|n| !before.iter().any(|id| id == text(&n["id"]))) {
                 let what = text(&new["text"]);
-                let message = if what.is_empty() { "Time's up".to_owned() } else { format!("Reminder: {what}") };
+                let message = if what.is_empty() {
+                    "Time's up".to_owned()
+                } else if new["call"] == true {
+                    what.to_owned()
+                } else {
+                    format!("Reminder: {what}")
+                };
                 self.say(message, false);
             }
         }
@@ -200,7 +210,41 @@ impl App {
         }
     }
 
+    /// A call that rings, or the one Argos is taking part in.
+    fn draw_call_bar(&mut self, ui: &mut Ui) {
+        let call = self.voice.live["call"].clone();
+        if call.is_null() {
+            return;
+        }
+        let ringing = call["state"] == "ringing";
+        let name = text(&call["app"]);
+        let title = if ringing { format!("{name} call") } else { format!("On a {name} call") };
+        frame(SIDE, ACCENT, 22, 0).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.set_height(44.0);
+                ui.add_space(14.0);
+                ui.label(bold(title, 13.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(10.0);
+                    let choices = if ringing { [("Ignore", "ignore"), ("Let Argos answer", "answer")] }
+                                  else { [("Hang up", "hang"), ("I'll take over", "leave")] };
+                    for (label, order) in choices {
+                        if ghost(ui, label).clicked() {
+                            self.voice_call("/call", json!({"do": order}));
+                        }
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(text(&call["text"])).size(13.0).color(SOFT)).truncate());
+                    });
+                });
+            });
+        });
+        ui.add_space(6.0);
+    }
+
     pub fn draw_voice_bar(&mut self, ui: &mut Ui) {
+        self.draw_call_bar(ui);
         let turn = self.voice_turn().to_owned();
         if let Some((title, words)) = self.voice_words() {
             self.voice.bar = Some((Instant::now(), title, words));
@@ -394,7 +438,49 @@ impl App {
                 self.voice_call("/dictate", json!({"on": !dictating}));
             }
         });
+        self.call_settings(ui, &voice);
         self.reminder_list(ui, &voice);
+    }
+
+    fn call_settings(&mut self, ui: &mut Ui, voice: &Value) {
+        ui.add_space(8.0);
+        caption(ui, "Calls");
+        let named = |pairs: &[(&str, &str)]| pairs.iter().map(|(v, l)| (json!(v), (*l).to_owned())).collect::<Vec<_>>();
+        self.voice_choice(ui, "calls", "Discord and WhatsApp calls",
+                          "Argos talks with whoever calls, with the chosen model and without access to your PC. It says it is an AI",
+                          named(&[("off", "Leave them alone"), ("ask", "Ask me first"), ("auto", "Answer by itself")]));
+        if voice["settings"]["calls"] != "off" {
+            let waits = [0, 4, 8, 12, 20, 30].map(|n| (json!(n), format!("{n} seconds"))).to_vec();
+            self.voice_choice(ui, "call_wait", "Wait before answering", "Time for you to answer first", waits);
+            setting(ui, "Answers for", "Your name, as the caller will hear it", |ui| {
+                let field = ui.add(egui::TextEdit::singleline(&mut self.voice.call_name).margin(FIELD).desired_width(170.0));
+                if field.lost_focus() && self.voice.call_name != text(&voice["settings"]["call_name"]) {
+                    self.voice_call("", json!({"call_name": self.voice.call_name}));
+                }
+            });
+            setting(ui, "What to say or ask", "The caller may get to hear anything written here", |ui| {
+                let field = ui.add(egui::TextEdit::multiline(&mut self.voice.call_notes).margin(FIELD).desired_rows(3).desired_width(230.0));
+                if field.lost_focus() && self.voice.call_notes != text(&voice["settings"]["call_notes"]) {
+                    self.voice_call("", json!({"call_notes": self.voice.call_notes}));
+                }
+            });
+            let mut devices = named(&[("", "Found by itself")]);
+            devices.extend(list(&voice["speakers"]).iter().filter(|d| !text(d).is_empty()).map(|d| (d.clone(), text(d).to_owned())));
+            self.voice_choice(ui, "call_device", "Speaks through",
+                              "A virtual cable. Its other end is the microphone chosen in Discord or WhatsApp", devices);
+            setting(ui, "Current call", "Hand Argos the call you are in", |ui| {
+                if ghost(ui, "Let Argos talk").clicked() {
+                    self.voice_call("/call", json!({"do": "join"}));
+                }
+            });
+        }
+        let recent = list(&voice["recent_calls"]);
+        if !recent.is_empty() {
+            ui.label("Last calls");
+            for call in recent {
+                ui.label(dim(format!("{}  {}: {}", clock(call["at"].as_f64().unwrap_or(0.0)), text(&call["app"]), text(&call["summary"]))));
+            }
+        }
     }
 
     fn reminder_list(&mut self, ui: &mut Ui, voice: &Value) {

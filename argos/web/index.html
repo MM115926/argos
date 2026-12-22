@@ -143,6 +143,13 @@
   </section>
 
   <div class="dock">
+    <div id="call-bar" role="status" hidden>
+      <strong id="call-title"></strong><span id="call-text"></span>
+      <button type="button" data-call="answer" class="primary">Let Argos answer</button>
+      <button type="button" data-call="ignore" class="ghost">Ignore</button>
+      <button type="button" data-call="leave" class="ghost">I'll take over</button>
+      <button type="button" data-call="hang" class="ghost danger">Hang up</button>
+    </div>
     <div id="voice-bar" role="status" hidden>
       <canvas id="core-voice" class="core-voice" aria-hidden="true"></canvas>
       <strong id="voice-turn"></strong><span id="voice-text"></span>
@@ -368,6 +375,16 @@
     <label class="toggle"><span><strong>Only my voice</strong><small id="voice-known">Others are ignored. It learns yours from four sentences</small></span><input type="checkbox" data-voice="only_me"><i></i></label>
     <div class="setting"><span><strong>Your voice</strong><small id="voice-enrolling">Say four normal sentences, one after another</small></span><button type="button" id="voice-enroll" class="ghost">Teach</button><button type="button" id="voice-forget" class="ghost">Forget</button></div>
     <div class="setting"><span><strong>Dictation</strong><small>Types what you say in the window in front, until you say stop</small></span><button type="button" id="voice-dictate" class="ghost">Start</button></div>
+    <h3>Calls</h3>
+    <div class="setting"><span><strong>Discord and WhatsApp calls</strong><small>Argos talks with whoever calls, with the chosen model and without access to your PC. It says it is an AI</small></span><select data-voice="calls" aria-label="Discord and WhatsApp calls"><option value="off">Leave them alone</option><option value="ask">Ask me first</option><option value="auto">Answer by itself</option></select></div>
+    <div id="call-options" hidden>
+      <div class="setting"><span><strong>Wait before answering</strong><small>Seconds for you to answer first</small></span><input type="number" data-voice="call_wait" min="0" max="30" aria-label="Wait before answering"></div>
+      <div class="setting"><span><strong>Answers for</strong><small>Your name, as the caller will hear it</small></span><input data-voice="call_name" maxlength="80" aria-label="Answers for"></div>
+      <div class="setting"><span><strong>What to say or ask</strong><small>The caller may get to hear anything written here</small></span><textarea data-voice="call_notes" rows="3" maxlength="4000" aria-label="What to say or ask"></textarea></div>
+      <div class="setting"><span><strong>Speaks through</strong><small>A virtual cable. Its other end is the microphone chosen in Discord or WhatsApp</small></span><select data-voice="call_device" aria-label="Speaks through"></select></div>
+      <div class="setting"><span><strong>Current call</strong><small>Hand Argos the call you are in</small></span><button type="button" data-call="join" class="ghost">Let Argos talk</button></div>
+    </div>
+    <div id="recent-calls" class="custom" hidden><span><strong>Last calls</strong></span><ul id="call-list"></ul></div>
   </div>
   <div id="reminders" class="custom" hidden><span><strong>Reminders</strong></span><ul id="reminder-list"></ul></div>
   <h3>Interface</h3>

@@ -218,7 +218,11 @@ pre:empty { display: none; }
 #voice-bar[hidden] { display: none; }
 .core-voice { width: 44px; height: 44px; flex: none; }
 #voice-text { flex: 1; min-width: 0; color: var(--soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#voice-bar button { min-height: 28px; }
+#voice-bar button, #call-bar button { min-height: 28px; flex: none; }
+#call-bar { display: flex; align-items: center; gap: 10px; width: 100%; max-width: 780px; margin: 0 auto 6px; padding: 7px 12px 7px 16px; border: 1px solid var(--accent); border-radius: 22px; background: var(--side); font-size: 13px; }
+#call-bar[hidden], #call-bar button[hidden] { display: none; }
+#call-text { flex: 1; min-width: 0; color: var(--soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.setting textarea { width: 240px; resize: vertical; }
 #voice-mode { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 6px; padding: 0 20px 18px; text-align: center; background: #04050a; }
 #voice-mode[hidden] { display: none; }
 #voice-mode > :not(canvas) { position: relative; }
