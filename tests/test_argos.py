@@ -2350,6 +2350,17 @@ class N8nWorkflows(Base):
             {"name": "Model", "type": "@n8n/n8n-nodes-langchain.lmChatOllama"}],
             "connections": ["Chat -> Agent", "Model -[ai_languageModel]> Agent"]}, self.known)
         self.assertEqual(agent["connections"]["Model"]["ai_languageModel"][0][0]["node"], "Agent")
+        # Sub-nodes hang under their agent and the branch below makes room for them
+        busy = n8n.build({"name": "Busy", "nodes": [
+            {"name": "Chat", "type": "@n8n/n8n-nodes-langchain.chatTrigger"}, {"name": "If", "type": "if"},
+            {"name": "Agent", "type": "@n8n/n8n-nodes-langchain.agent"}, {"name": "Other", "type": "noOp"},
+            {"name": "M1", "type": "@n8n/n8n-nodes-langchain.lmChatOllama"},
+            {"name": "M2", "type": "@n8n/n8n-nodes-langchain.lmChatOllama"}],
+            "connections": ["Chat -> If", "If:true -> Agent", "If:false -> Other", "M1 -[ai_languageModel]> Agent",
+                            "M2 -[ai_memory]> Agent"]}, self.known)
+        spots = [n["position"] for n in busy["nodes"]]
+        self.assertFalse([(p, q) for i, p in enumerate(spots) for q in spots[i + 1:]
+                          if abs(p[0] - q[0]) < 200 and abs(p[1] - q[1]) < 100])
         for wrong, message in (({"name": "x", "nodes": [{"name": "A", "type": "set"}]}, "no trigger"),
                                ({**self.FLOW, "connections": ["Fetch -> Nowhere"]}, "does not exist"),
                                ({**self.FLOW, "connections": ["Fetch => Down?"]}, "cannot read"),
@@ -2414,6 +2425,56 @@ class N8nWorkflows(Base):
         wrong = Toolbox(self.work, self.config.home, self.skills, n8n_settings={**self.settings, "key": "bad"})
         with self.assertRaisesRegex(ToolError, "refused the API key"):
             wrong.run("n8n", {"action": "list"})
+
+    def test_a_workflow_is_drawn_in_steps_and_then_saved(self):
+        from argos import n8n
+        box = Toolbox(self.work, self.config.home, self.skills, chat="c1", n8n_settings=self.settings)
+        nodes, wires = self.FLOW["nodes"], self.FLOW["connections"]
+        step = lambda **change: box.run("n8n", {"action": "draw", "workflow": change})[0]
+        seen = lambda: n8n.view(n8n.read_flow(self.config.home, "c1"), self.fake.url)
+        self.assertFalse(box.needs_permission("n8n", {"action": "draw"}))
+        with self.assertRaisesRegex(ToolError, "needs workflow"):
+            box.run("n8n", {"action": "create"})
+        with self.assertRaisesRegex(ToolError, "needs the workflow's name"):
+            step(nodes=nodes[:1])
+        self.assertIn("1 node(s)", step(name="Check site", nodes=nodes[1:2]))
+        with self.assertRaisesRegex(ToolError, "no trigger"):  # drawn without one, never saved without one
+            box.run("n8n", {"action": "create"})
+        step(nodes=nodes[:1], connections=wires[:1])
+        self.assertIn("Nothing reaches yet: Alert, Fine", step(nodes=nodes[2:], connections=wires[1:2]))
+        self.assertEqual([n["name"] for n in seen()["nodes"] if n["fresh"]], ["Down?", "Alert", "Fine"])
+        step(connections=wires[2:])
+        shown = seen()
+        self.assertEqual([w["label"] for w in shown["wires"]], ["", "", "true", "false"])
+        self.assertEqual(len({(n["x"], n["y"]) for n in shown["nodes"]}), 5)
+        self.assertFalse(shown["saved"])
+        self.assertEqual(self.fake.workflows, {})  # nothing has reached n8n
+        self.assertIn("Every hour -> Fetch", box.preview("n8n", {"action": "create"}))
+        self.assertIn("(id 1), 5 nodes", box.run("n8n", {"action": "create"})[0])
+        self.assertTrue(seen()["saved"])
+        self.assertEqual(seen()["url"], f"{self.fake.url}/workflow/1")
+        with self.assertRaisesRegex(ToolError, "already in n8n"):
+            box.run("n8n", {"action": "create"})
+        # A node drawn again keeps what is not said; cut and remove take away
+        step(nodes=[{"name": "Fetch", "parameters": {"url": "https://other.example"}}], remove=["Fine"], cut=["Down? -> Alert"])
+        flow = n8n.read_flow(self.config.home, "c1")
+        fetch = next(n for n in flow["nodes"] if n["name"] == "Fetch")
+        self.assertEqual((fetch["typeVersion"], fetch["parameters"]["url"]), (4.2, "https://other.example"))
+        self.assertEqual(len(seen()["wires"]), 2)
+        self.assertFalse(seen()["saved"])
+        self.assertIn("saved", box.run("n8n", {"action": "update"})[0])
+        self.assertEqual(len(self.fake.workflows["1"]["nodes"]), 4)
+        # What the user placed in n8n stays put; the new node goes beside its source, over nobody
+        box.run("n8n", {"action": "get", "id": "1"})
+        before = {n["name"]: (n["x"], n["y"]) for n in seen()["nodes"]}
+        step(nodes=[{"name": "Log", "type": "noOp"}], connections=["Fetch -> Log"])
+        after = {n["name"]: (n["x"], n["y"]) for n in seen()["nodes"]}
+        self.assertEqual({k: after[k] for k in before}, before)
+        self.assertNotIn(after["Log"], before.values())
+        self.assertIsNone(n8n.view(n8n.read_flow(self.config.home, "another chat")))
+        steps = n8n._steps({"data": {"resultData": {"runData": {
+            "A": [{"data": {"main": [[{"json": {}}, {"json": {}}], []]}}], "B": [{"error": {"message": "boom"}}]}}}})
+        self.assertEqual((steps["A"]["items"], steps["A"]["ok"], steps["B"]["ok"], steps["B"]["error"]), (2, True, False, "boom"))
 
     def test_starts_the_n8n_of_this_pc_when_closed(self):
         from argos import n8n

@@ -30,7 +30,11 @@ AI_KINDS = ("ai_languageModel", "ai_memory", "ai_tool", "ai_outputParser", "ai_e
 WIRE = re.compile(r"^\s*(.+?)(?::(\w+))?\s*-(?:\[(\w+)\])?>\s*(.+?)(?::(\d+))?\s*$")
 WRITES = {"create", "update", "activate", "deactivate", "delete", "run"}
 LOCAL = ("localhost", "127.0.0.1", "::1")
+# What the public API takes back; a workflow read from it carries more
+SETTINGS = ("executionOrder", "timezone", "saveExecutionProgress", "saveManualExecutions", "saveDataErrorExecution",
+            "saveDataSuccessExecution", "executionTimeout", "errorWorkflow", "callerPolicy", "callerIds")
 _starting = threading.Lock()
+_flows = threading.Lock()
 
 
 class N8nError(Exception):
@@ -248,6 +252,36 @@ def short_type(name):
     return name[len(BASE):] if name.startswith(BASE) else name
 
 
+def _item(node, known):
+    """One node of the short form → n8n's."""
+    if not isinstance(node, dict) or not str(node.get("name", "")).strip() or not node.get("type"):
+        raise N8nError("every node needs a name and a type")
+    name = str(node["name"]).strip()
+    kind = full_type(node["type"])
+    entry = (known or {}).get(kind)
+    if not entry and not node.get("typeVersion"):
+        raise N8nError(f"Unknown node type {node['type']} (node {name}): search with action nodes, or give "
+                       "typeVersion for a community node" if known else
+                       f"Give typeVersion for node {name}: no n8n is installed on this PC for Argos to read "
+                       "its nodes from (npm install -g n8n, or set its folder in config.json under n8n.folder)")
+    item = {"name": name, "type": kind,
+            "typeVersion": node.get("typeVersion") or entry["version"],
+            "parameters": node.get("parameters") or {}}
+    for key in ("credentials", "disabled", "notes", "webhookId", "onError", "retryOnFail", "alwaysOutputData",
+                "executeOnce", "position", "id"):
+        if key in node:
+            item[key] = node[key]
+    if kind.endswith((".webhook", ".formTrigger")) and "webhookId" not in item:
+        item["webhookId"] = str(item["parameters"].get("path") or name).strip("/")
+    return item
+
+
+def _needs_trigger(nodes):
+    if not any(_trigger(n["type"]) for n in nodes):
+        raise N8nError("the workflow has no trigger: start it with manualTrigger, scheduleTrigger, webhook or "
+                       "another *Trigger node")
+
+
 def build(workflow, known=None):
     """The short form → the JSON n8n stores. Raises N8nError on what n8n would reject or wire wrong."""
     if not isinstance(workflow, dict) or not str(workflow.get("name", "")).strip():
@@ -257,32 +291,12 @@ def build(workflow, known=None):
         raise N8nError("workflow needs a list of nodes")
     built, names = [], set()
     for node in nodes:
-        if not isinstance(node, dict) or not str(node.get("name", "")).strip() or not node.get("type"):
-            raise N8nError("every node needs a name and a type")
-        name = str(node["name"]).strip()
-        if name in names:
-            raise N8nError(f"two nodes are called {name}: names must be unique")
-        names.add(name)
-        kind = full_type(node["type"])
-        entry = (known or {}).get(kind)
-        if not entry and not node.get("typeVersion"):
-            raise N8nError(f"Unknown node type {node['type']} (node {name}): search with action nodes, or give "
-                           "typeVersion for a community node" if known else
-                           f"Give typeVersion for node {name}: no n8n is installed on this PC for Argos to read "
-                           "its nodes from (npm install -g n8n, or set its folder in config.json under n8n.folder)")
-        item = {"name": name, "type": kind,
-                "typeVersion": node.get("typeVersion") or entry["version"],
-                "parameters": node.get("parameters") or {}}
-        for key in ("credentials", "disabled", "notes", "webhookId", "onError", "retryOnFail", "alwaysOutputData",
-                    "executeOnce", "position", "id"):
-            if key in node:
-                item[key] = node[key]
-        if kind.endswith((".webhook", ".formTrigger")) and "webhookId" not in item:
-            item["webhookId"] = str(item["parameters"].get("path") or name).strip("/")
+        item = _item(node, known)
+        if item["name"] in names:
+            raise N8nError(f"two nodes are called {item['name']}: names must be unique")
+        names.add(item["name"])
         built.append(item)
-    if not any(_trigger(n["type"]) for n in built):
-        raise N8nError("the workflow has no trigger: start it with manualTrigger, scheduleTrigger, webhook or "
-                       "another *Trigger node")
+    _needs_trigger(built)
     connections = wire(workflow.get("connections") or [], names)
     _layout(built, connections)
     body = {"name": str(workflow["name"]).strip(), "nodes": built, "connections": connections,
@@ -361,14 +375,32 @@ def _layout(nodes, connections):
         row = rows.get(column, 0)
         rows[column] = row + 1
         node["position"] = [250 + column * 260, 300 + row * 180]
-    taken = {}
-    for node in nodes:
-        if "position" not in node:
-            parent = next((n for n in nodes if n["name"] == below[node["name"]]), None)
-            x, y = parent["position"] if parent and "position" in parent else (250, 300)
-            count = taken.get(below[node["name"]], 0)
-            taken[below[node["name"]]] = count + 1
-            node["position"] = [x - 100 + count * 160, y + 220]
+    # A row of sub-nodes under each node they plug into; the rows below make room for them
+    waiting = [n for n in nodes if "position" not in n]
+    while waiting:
+        hosts = {}
+        for node in waiting:
+            host = next((n for n in nodes if n["name"] == below[node["name"]] and "position" in n), None)
+            if host:
+                hosts.setdefault(host["name"], (host, []))[1].append(node)
+        if not hosts:  # plugged into each other: anywhere will do
+            for count, node in enumerate(waiting):
+                node["position"] = [250 + count * 210, 100]
+            return
+        for y in sorted({host["position"][1] for host, _ in hosts.values()}, reverse=True):
+            for node in nodes:
+                if "position" in node and node["position"][1] > y:
+                    node["position"][1] += 200
+            right = None  # of the row, so that two neighbours' sub-nodes do not overlap
+            for host, plugged in sorted(hosts.values(), key=lambda h: h[0]["position"][0]):
+                if host["position"][1] != y:
+                    continue
+                x = host["position"][0] - 105 * (len(plugged) - 1)
+                x = x if right is None else max(x, right + 210)
+                for count, node in enumerate(plugged):
+                    right = x + count * 210
+                    node["position"] = [right, y + 200]
+        waiting = [n for n in waiting if "position" not in n]
 
 
 class Client:
@@ -463,6 +495,159 @@ def _execution(data):
     return "\n".join(lines)
 
 
+# -- the drawing ---------------------------------------------------------------
+# Each chat keeps the workflow it is working on: the model draws it in steps, the window shows it grow,
+# and it reaches n8n when it is saved.
+def flow_path(home, chat):
+    return Path(home) / "flows" / f"{chat or 'last'}.json"
+
+
+def read_flow(home, chat):
+    try:
+        with _flows:
+            return json.loads(flow_path(home, chat).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def save_flow(home, chat, flow):
+    file = flow_path(home, chat)
+    with _flows:
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(json.dumps(flow, ensure_ascii=False), encoding="utf-8")
+
+
+def _flow(body, number="", saved=False, fresh=()):
+    return {"name": body.get("name", ""), "id": str(number or ""), "saved": saved, "fresh": list(fresh), "run": {},
+            "nodes": body.get("nodes") or [], "connections": body.get("connections") or {},
+            "settings": body.get("settings") or {"executionOrder": "v1"}, "auto": []}
+
+
+def _links(connections):
+    """Every wire as (source, kind, output, link)."""
+    for source, kinds in connections.items():
+        for kind, outputs in kinds.items():
+            for index, output in enumerate(outputs or []):
+                for link in output or []:
+                    yield source, kind, index, link
+
+
+def draw(flow, change, known=None):
+    """The next step of a drawing: nodes added or changed, wires added (connections) or cut, nodes removed."""
+    if not isinstance(change, dict):
+        raise N8nError("draw needs workflow: {name, nodes, connections, remove, cut}")
+    for key in ("nodes", "remove", "cut"):
+        if not isinstance(change.get(key) or [], list):
+            raise N8nError(f"{key} must be a list")
+    name = str(change.get("name") or "").strip()
+    if not flow or (name and name != flow["name"]):  # another name is another workflow
+        if not name:
+            raise N8nError("the first draw needs the workflow's name")
+        flow = _flow({"name": name})
+    nodes = {n["name"]: n for n in flow["nodes"]}
+    auto = set(flow["auto"])
+    links = list(_links(flow["connections"]))
+    for gone in change.get("remove") or []:
+        if gone not in nodes:
+            raise N8nError(f"there is no node called {gone} to remove")
+        del nodes[gone]
+        auto.discard(gone)
+        links = [w for w in links if gone not in (w[0], w[3]["node"])]
+    fresh = []
+    for node in change.get("nodes") or []:
+        if not isinstance(node, dict):
+            raise N8nError("every node needs a name and a type")
+        old = nodes.get(str(node.get("name", "")).strip())
+        item = _item({**old, **node} if old else node, known)
+        if old and "typeVersion" not in node and full_type(node.get("type") or old["type"]) != old["type"]:
+            item = _item({**{k: v for k, v in old.items() if k != "typeVersion"}, **node}, known)
+        if "position" in node:
+            auto.discard(item["name"])
+        elif not old:
+            auto.add(item["name"])
+        nodes[item["name"]] = item
+        fresh.append(item["name"])
+    cut = [(s, k, i, w["node"], w["index"]) for s, k, i, w in _links(wire(change.get("cut") or [], nodes))]
+    links = [w for w in links if (w[0], w[1], w[2], w[3]["node"], w[3].get("index", 0)) not in cut]
+    connections = {}
+    for source, kind, index, link in links + list(_links(wire(change.get("connections") or [], nodes))):
+        outputs = connections.setdefault(source, {}).setdefault(kind, [])
+        while len(outputs) <= index:
+            outputs.append([])
+        if link not in outputs[index]:
+            outputs[index].append(link)
+    flow = {**flow, "nodes": list(nodes.values()), "connections": connections, "auto": sorted(auto),
+            "fresh": fresh, "saved": False, "run": {}}
+    _arrange(flow)
+    return flow
+
+
+def _arrange(flow):
+    """Lays out again what nobody has placed by hand; the rest stays where it is."""
+    auto = set(flow["auto"])
+    loose = [n for n in flow["nodes"] if n["name"] in auto]
+    for node in loose:
+        node.pop("position", None)
+    if len(loose) == len(flow["nodes"]):
+        _layout(flow["nodes"], flow["connections"])
+        return
+    placed = {n["name"]: n["position"] for n in flow["nodes"] if "position" in n}
+    for node in loose:
+        near = next((placed[s] for s, _, _, w in _links(flow["connections"])
+                     if w["node"] == node["name"] and s in placed), None)
+        host = next((placed[w["node"]] for s, k, _, w in _links(flow["connections"])
+                     if s == node["name"] and k != "main" and w["node"] in placed), None)
+        x, y = ([near[0] + 260, near[1]] if near else [host[0], host[1] + 200] if host else
+                [min(p[0] for p in placed.values()), max(p[1] for p in placed.values()) + 180])
+        while any(abs(x - p[0]) < 210 and abs(y - p[1]) < 120 for p in placed.values()):
+            y += 180
+        node["position"] = placed[node["name"]] = [x, y]
+
+
+def _body(flow):
+    """What is sent to n8n to save a drawing."""
+    _needs_trigger(flow["nodes"])
+    settings = {k: v for k, v in (flow.get("settings") or {}).items() if k in SETTINGS}
+    return {"name": flow["name"], "nodes": flow["nodes"], "connections": flow["connections"],
+            "settings": settings or {"executionOrder": "v1"}}
+
+
+def view(flow, url=""):
+    """What the window draws."""
+    if not flow or not flow.get("nodes"):
+        return None
+    kinds = {n["name"]: short_type(n["type"]) for n in flow["nodes"]}
+    names = {"if": ("true", "false"), "splitInBatches": ("done", "loop")}
+    nodes = []
+    for node in flow["nodes"]:
+        parameters = json.dumps(node.get("parameters") or {}, ensure_ascii=False, indent=2)
+        x, y = (node.get("position") or [0, 0])[:2]
+        nodes.append({"name": node["name"], "kind": kinds[node["name"]], "x": x, "y": y,
+                      "trigger": _trigger(node["type"]), "disabled": bool(node.get("disabled")),
+                      "parameters": parameters[:4000], "fresh": node["name"] in flow.get("fresh", []),
+                      "run": (flow.get("run") or {}).get(node["name"])})
+    wires = []
+    for source, kind, index, link in _links(flow["connections"]):
+        outputs = names.get(kinds.get(source), ())
+        label = kind[3:] if kind != "main" else outputs[index] if index < len(outputs) else str(index or "")
+        wires.append({"from": source, "to": link["node"], "ai": kind != "main", "output": index, "label": label})
+    return {"name": flow["name"], "id": flow["id"], "saved": flow["saved"], "nodes": nodes, "wires": wires,
+            "url": f"{str(url).rstrip('/')}/workflow/{flow['id']}" if flow["id"] else ""}
+
+
+def _steps(data):
+    """Each node's outcome in a run, for the drawing."""
+    found = {}
+    for name, runs in (((data.get("data") or {}).get("resultData") or {}).get("runData") or {}).items():
+        for run in runs:
+            outputs = (run.get("data") or {}).get("main") or []
+            error = run.get("error")
+            before = found.get(name) or {"ok": True, "items": 0, "error": ""}
+            found[name] = {"ok": before["ok"] and not error, "items": before["items"] + sum(len(o or []) for o in outputs),
+                           "error": str(error.get("message") or "failed")[:500] if error else before["error"]}
+    return found
+
+
 def run_tool(settings, args):
     """The n8n tool. settings: {"url", "key"}."""
     action = str(args.get("action", ""))
@@ -474,11 +659,36 @@ def run_tool(settings, args):
         if action == "nodes":
             return find_nodes(known, args.get("query"))
         return node_help(known, args.get("type") or "", str(args.get("resource") or ""), str(args.get("operation") or ""))
+    home, chat = settings.get("home"), settings.get("chat", "")
+    flow = read_flow(home, chat) if home else None
+    keep = (lambda f: save_flow(home, chat, f)) if home else (lambda f: None)
+    if action == "draw":  # nor does drawing: it reaches n8n when it is saved
+        flow = draw(flow, args.get("workflow"), known)
+        keep(flow)
+        reached = {w["node"] for _, _, _, w in _links(flow["connections"])}
+        plugged = {s for s, kind, _, _ in _links(flow["connections"]) if kind != "main"}
+        loose = [n["name"] for n in flow["nodes"]
+                 if n["name"] not in reached | plugged and not _trigger(n["type"]) and not n["type"].endswith("stickyNote")]
+        return (f"Drawn: {flow['name']} has {len(flow['nodes'])} node(s)."
+                + (f" Nothing reaches yet: {', '.join(loose)}." if loose else "")
+                + (" Not saved in n8n yet: update with no workflow saves it." if flow["id"]
+                   else " Not in n8n yet: create with no workflow saves it."))
     if not ensure_running(settings):
         raise N8nError(f"n8n is not answering at {settings.get('url')}, and no n8n installed on this PC was found to "
                        "start (npm install -g n8n, or set its folder in config.json under n8n.folder)")
     client = Client(settings.get("url"), settings.get("key"))
     number = str(args.get("id") or "").strip()
+    drawn = action in ("create", "update") and not args.get("workflow")
+    if drawn:
+        if not flow or not flow["nodes"]:
+            raise N8nError(f"{action} needs workflow, or something drawn before with draw")
+        if action == "create" and flow["id"]:
+            raise N8nError(f"It is already in n8n with id {flow['id']}: save the changes with update")
+        if action == "update" and not flow["id"] and not number:
+            raise N8nError("The drawing is not in n8n yet: save it with create")
+        if number and flow["id"] and number != flow["id"]:
+            raise N8nError(f"What is drawn is workflow {flow['id']}, not {number}: get {number} first")
+        number = number or flow["id"]
     if action in ("get", "update", "activate", "deactivate", "delete", "run") and not number:
         raise N8nError(f"{action} needs the workflow id")
     if action == "list":
@@ -487,13 +697,17 @@ def run_tool(settings, args):
             return "There are no workflows yet."
         return "\n".join(f"- {w['id']}: {w['name']} ({'active' if w.get('active') else 'inactive'})" for w in items)
     if action == "get":
-        return describe(client.request("GET", f"/workflows/{number}"), client)
+        found = client.request("GET", f"/workflows/{number}")
+        keep(_flow(found, number, saved=True))
+        return describe(found, client)
     if action in ("create", "update"):
-        body = build(args.get("workflow"), known)
+        body = _body(flow) if drawn else build(args.get("workflow"), known)
         if action == "create":
             made = client.request("POST", "/workflows", body)
         else:
             made = client.request("PUT", f"/workflows/{number}", body)
+        keep({**flow, "id": str(made.get("id") or number), "saved": True} if drawn else
+             _flow(body, made.get("id") or number, saved=True, fresh=[n["name"] for n in body["nodes"]]))
         return (f"Workflow {'created' if action == 'create' else 'saved'}: {made.get('name')} (id {made.get('id')}), "
                 f"{len(made.get('nodes', []))} nodes. Editor: {client.editor(made.get('id'))}\n"
                 "Credentials, if any node needs one, are chosen by the user in the editor.")
@@ -502,6 +716,8 @@ def run_tool(settings, args):
         return f"{made.get('name')} is now {'active' if made.get('active') else 'inactive'}."
     if action == "delete":
         made = client.request("DELETE", f"/workflows/{number}")
+        if flow and flow["id"] == number:
+            keep({**flow, "id": "", "saved": False})
         return f"Deleted {made.get('name')} (id {number})."
     if action == "executions":
         page = client.request("GET", "/executions", query={"workflowId": number or None, "limit": 10})
@@ -512,10 +728,13 @@ def run_tool(settings, args):
         execution = str(args.get("execution") or "").strip()
         if not execution:
             raise N8nError("execution needs the execution id")
-        return _execution(client.request("GET", f"/executions/{execution}", query={"includeData": "true"}))
+        found = client.request("GET", f"/executions/{execution}", query={"includeData": "true"})
+        if flow and flow["id"] and flow["id"] == str(found.get("workflowId")):
+            keep({**flow, "run": _steps(found)})
+        return _execution(found)
     if action == "run":
         return _run(client, client.request("GET", f"/workflows/{number}"), args.get("data"))
-    raise N8nError("action must be nodes, node, list, get, create, update, activate, deactivate, delete, run, executions or execution")
+    raise N8nError("action must be nodes, node, list, get, draw, create, update, activate, deactivate, delete, run, executions or execution")
 
 
 def _run(client, workflow, data):

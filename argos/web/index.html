@@ -146,6 +146,7 @@
       <strong id="voice-turn"></strong><span id="voice-text"></span>
       <button type="button" id="voice-hush" class="ghost">Stop talking</button>
     </div>
+    <button type="button" id="flow-pill" title="See the workflow" hidden><i></i><span></span></button>
     <form id="composer">
       <ul id="queue" aria-label="Queued messages"></ul>
         <div id="thumbs"></div>
@@ -165,6 +166,18 @@
 <aside id="system" aria-label="System" hidden>
   <div class="system-head"><strong>System</strong><button id="close-system" class="icon-button" title="Close"><svg class="icon"><use href="#i-x"/></svg></button></div>
   <div id="system-cards"></div>
+</aside>
+
+<aside id="flow" aria-label="n8n workflow" hidden>
+  <div class="panel-head"><h2 id="flow-name"></h2><span id="flow-state"></span>
+    <button type="button" id="flow-fit" class="icon-button" title="Show it all"><svg class="icon"><use href="#i-expand"/></svg></button>
+    <button type="button" id="close-flow" class="icon-button" title="Close"><svg class="icon"><use href="#i-x"/></svg></button></div>
+  <div id="flow-canvas"></div>
+  <div id="flow-node" hidden></div>
+  <form id="flow-ask">
+    <textarea id="flow-text" rows="2" aria-label="Suggest a change"></textarea>
+    <div><button type="button" id="flow-open" class="ghost">Open in n8n</button><button class="primary">Suggest</button></div>
+  </form>
 </aside>
 
 <aside id="vision" hidden>

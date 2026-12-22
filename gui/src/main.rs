@@ -6,6 +6,7 @@ mod app;
 mod center;
 mod chat;
 mod dialogs;
+mod flow;
 mod markdown;
 mod panels;
 mod side;

@@ -401,7 +401,7 @@ class Agent:
                      "point": self.overlay and (self.vision or box.sees)}
         available["computer"] = box.sees or bool(self.vision)  # without sight, the text on the screen gives the places
         available["task"] = available["memory"] = available["todo"] = not self.helper
-        available["n8n"] = bool(box.n8n.get("url") and box.n8n.get("key"))
+        available["n8n"] = bool(box.n8n.get("url"))  # drawing needs no key
         if box.sandboxed:
             available.update(dict.fromkeys(OUTSIDE, False))
         specs = [s for s in SPECS if available.get(s["name"], True)] + ([] if self.helper else [ASK_USER])

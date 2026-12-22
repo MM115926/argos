@@ -73,6 +73,12 @@ impl App {
                 .frame(egui::Frame::new().fill(SIDE).inner_margin(Margin { left: 16, right: 16, top: 0, bottom: 12 }))
                 .show(ctx, |ui| self.draw_vision(ui));
         }
+        if self.flow.open {
+            egui::SidePanel::right("flow").resizable(true).default_width((ctx.screen_rect().width() * 0.42).min(620.0))
+                .width_range(320.0..=(ctx.screen_rect().width() * 0.6).max(320.0))
+                .frame(egui::Frame::new().fill(SIDE).inner_margin(Margin { left: 16, right: 16, top: 0, bottom: 16 }))
+                .show(ctx, |ui| self.draw_flow(ui));
+        }
         if self.system.open {
             self.draw_system(ctx);
         }
@@ -271,6 +277,7 @@ impl App {
         });
         let mut plan = focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab));
         self.draw_voice_bar(ui);
+        self.draw_flow_pill(ui);
         frame(SURFACE, line, 16, 6).show(ui, |ui| {
             ui.set_width(ui.available_width());
             self.draw_queue(ui);

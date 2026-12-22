@@ -6,6 +6,7 @@ import secrets
 import threading
 import time
 import uuid
+import webbrowser
 
 import requests
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -311,6 +312,12 @@ class App:
             self.stop()
         elif path == "/api/background":
             self.agent.detach.set()
+        elif path == "/api/n8n/open":
+            settings = config.n8n()
+            flow = n8n.view(n8n.read_flow(config.home, self.chat_id), settings["url"])
+            if not settings["url"] or not n8n.ensure_running(settings):
+                raise ValueError("n8n is not answering; check its address in Settings")
+            webbrowser.open(flow["url"] if flow and flow["url"] else settings["url"])
         elif path == "/api/n8n/check":
             try:
                 return {"workflows": n8n.check(self.config.n8n())}
@@ -376,6 +383,7 @@ class App:
             else:
                 self.chat_path(body["id"]).unlink()
                 memory.path(config.home, "chat", body["id"]).unlink(missing_ok=True)
+                n8n.flow_path(config.home, body["id"]).unlink(missing_ok=True)
                 if body["id"] == self.chat_id:
                     self.new_chat()
         elif path == "/api/skills/sync":
@@ -755,6 +763,9 @@ def make_handler(app):
                     return app.voice.watch(show)
                 except OSError:
                     return  # the window was closed
+            if url.path == "/api/n8n/flow":
+                config = app.config
+                return self.reply(200, {"flow": n8n.view(n8n.read_flow(config.home, app.chat_id), config.n8n()["url"])})
             if url.path == "/api/voice":
                 return self.reply(200, app.voice.status())
             if url.path == "/api/voice/shape":

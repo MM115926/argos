@@ -164,6 +164,7 @@ function toolCard(id, name, args, entry) {
     entry = newCard();
     add(entry.card);
   }
+  entry.name = name;
   fillCard(entry, name, args);
   toolCards[id] = entry;
 }
@@ -186,6 +187,7 @@ function toolResult(id, ok, text, images = []) {
   if (!entry) return;
   entry.card.querySelector("button.background")?.remove();
   entry.card.classList.add(ok ? "ok" : "bad");
+  if (entry.name === "n8n" && streaming) loadFlow();
   entry.out.textContent = text;
   entry.shots.replaceChildren(...images.map((data) => {
     const src = "data:image/jpeg;base64," + data;
@@ -517,6 +519,7 @@ async function refresh(chat = false) {
   if (chat) {
     shownRun = state.run.id;
     renderChat(state.chat.messages);
+    loadFlow();
     $("#meter").hidden = true;
     $("#speed").textContent = "– tok/s";
   }
@@ -639,12 +642,14 @@ async function send(text, attached, documents, elapsed = 0) {
             add(item.card);
           }
           item.name = name;
+          if (name === "n8n") flowBusy(true);
           item.json += delta;
           if (!liveFrame) liveFrame = requestAnimationFrame(drawLive);
         } else if (event.type === "tool") {
           // Calls run in the order the model wrote them
           const [index, item] = live.entries().next().value || [];
           live.delete(index);
+          if (event.name === "n8n") flowBusy(true);
           toolCard(event.id, event.name, event.args, item);
           if (event.name === "run_command" || event.args.action === "wait") offerBackground(toolCards[event.id]);
         } else if (event.type === "tool_result") {
@@ -699,6 +704,7 @@ async function send(text, attached, documents, elapsed = 0) {
     waiting.remove();
     Core.remove(mini);
     busy(false);
+    flowBusy(false);
     document.querySelectorAll(".permission").forEach((n) => n.remove());
     if (followed) shownRun = followed;
     await refresh().catch((e) => toast(e.message, true));
@@ -753,6 +759,10 @@ $("#composer").addEventListener("submit", (event) => {
   $("#thumbs").textContent = "";
   input.value = "";
   grow();
+  deliver(message);
+});
+/** Sends a message, or queues it while the model works. */
+function deliver(message) {
   if (!streaming) return send(...message);
   queued.push(message);
   renderQueue();
@@ -761,7 +771,7 @@ $("#composer").addEventListener("submit", (event) => {
   message.id = crypto.randomUUID();
   api("/api/chat/steer", { id: message.id, text: words, images: pictures, files: attached, wait: true })
     .catch(() => {});
-});
+}
 input.addEventListener("keydown", (event) => {
   const sends = state?.app.enter_sends ? !event.shiftKey : event.ctrlKey;
   if (event.key === "Enter" && sends && !event.isComposing) {
@@ -1671,6 +1681,161 @@ function svg(tag, attributes, ...children) {
   node.append(...children);
   return node;
 }
+// -- n8n workflow -------------------------------------------------------------
+const NODE = { width: 190, height: 64 };
+let flow = null, flowBuilding = false, flowChosen = "", flowView = null, flowMoved = false;
+const flowSeen = new Set();
+
+async function loadFlow() {
+  flow = (await api("/api/n8n/flow").catch(() => ({}))).flow || null;
+  if (!flow?.nodes.some((n) => n.name === flowChosen)) flowChosen = "";
+  renderFlow();
+}
+
+function flowBusy(value) {
+  if (flowBuilding === value) return;
+  flowBuilding = value;
+  renderFlow();
+}
+
+function flowFit() {
+  const box = $("#flow-canvas").getBoundingClientRect();
+  if (!flow || !box.width) return;
+  const xs = flow.nodes.map((n) => n.x), ys = flow.nodes.map((n) => n.y);
+  const left = Math.min(...xs) - 40, top = Math.min(...ys) - 40;
+  const width = Math.max(...xs) + NODE.width + 40 - left, height = Math.max(...ys) + NODE.height + 40 - top;
+  const zoom = Math.min(box.width / width, box.height / height, 1.2);
+  flowView = { zoom, x: (box.width - width * zoom) / 2 - left * zoom, y: (box.height - height * zoom) / 2 - top * zoom };
+  flowMoved = false;
+}
+
+function placeFlow() {
+  if (flowView) $("#flow-canvas g")?.setAttribute("transform", `translate(${flowView.x} ${flowView.y}) scale(${flowView.zoom})`);
+}
+
+const shorten = (text, limit) => text.length > limit ? text.slice(0, limit - 1) + "…" : text;
+
+function renderFlow() {
+  const pill = $("#flow-pill"), panel = $("#flow");
+  pill.hidden = !flow && !flowBuilding;
+  pill.classList.toggle("busy", flowBuilding);
+  pill.lastChild.textContent = (flowBuilding ? "Creating in n8n" : "n8n workflow")
+    + (flow ? ` · ${flow.name} · ${flow.nodes.length} node${flow.nodes.length > 1 ? "s" : ""}` : "…");
+  if (panel.hidden) return;
+  $("#flow-name").textContent = flow ? flow.name : "n8n workflow";
+  $("#flow-state").textContent = flowBuilding ? "Creating…" : !flow ? "" : flow.saved ? "Saved in n8n" : "Draft";
+  const canvas = $("#flow-canvas"), about = $("#flow-node");
+  $("#flow-text").placeholder = flowChosen ? `Suggest a change to “${flowChosen}”` : "Suggest a change, or pick a node first";
+  if (!flow) {
+    canvas.replaceChildren();
+    about.hidden = true;
+    return;
+  }
+  const at = Object.fromEntries(flow.nodes.map((n) => [n.name, n]));
+  const drawing = svg("g", {});
+  for (const wire of flow.wires) {
+    const from = at[wire.from], to = at[wire.to];
+    let a, b, line;
+    if (wire.ai) {
+      a = [from.x + NODE.width / 2, from.y];
+      b = [to.x + NODE.width / 2, to.y + NODE.height];
+      const bend = Math.max(Math.abs(a[1] - b[1]) / 2, 30);
+      line = `M${a} C${a[0]},${a[1] - bend} ${b[0]},${b[1] + bend} ${b}`;
+    } else {
+      const outputs = Math.max(...flow.wires.filter((w) => !w.ai && w.from === wire.from).map((w) => w.output)) + 1;
+      a = [from.x + NODE.width, from.y + NODE.height * (wire.output + 1) / (outputs + 1)];
+      b = [to.x, to.y + NODE.height / 2];
+      const bend = Math.max(Math.abs(b[0] - a[0]) / 2, 40);
+      line = `M${a} C${a[0] + bend},${a[1]} ${b[0] - bend},${b[1]} ${b}`;
+    }
+    drawing.append(svg("path", { class: "wire" + (wire.ai ? " ai" : ""), d: line }));
+    if (wire.label) {
+      const text = svg("text", wire.ai ? { class: "small", "text-anchor": "middle", x: a[0], y: a[1] - 8 }
+        : { class: "small", x: a[0] + 8, y: a[1] - 6 });
+      text.textContent = wire.label;
+      drawing.append(text);
+    }
+  }
+  for (const node of flow.nodes) {
+    const key = `${flow.name}\n${node.name}`;
+    const classes = ["node", node.trigger && "trigger", node.disabled && "off", node.fresh && flowBuilding && "fresh",
+      node.run && (node.run.ok ? "good" : "bad"), node.name === flowChosen && "chosen", !flowSeen.has(key) && "new"];
+    flowSeen.add(key);
+    const title = svg("text", { x: 12, y: 27 }), kind = svg("text", { class: "small", x: 12, y: 48 }), tip = svg("title", {});
+    title.textContent = shorten(node.name, 19);
+    kind.textContent = shorten(node.run ? (node.run.ok ? `${node.run.items} item(s)` : "Failed") : node.kind.split(".").pop(), 22);
+    tip.textContent = node.name;
+    const group = svg("g", { class: classes.filter(Boolean).join(" "), transform: `translate(${node.x} ${node.y})` },
+      svg("rect", { width: NODE.width, height: NODE.height, rx: 10 }), title, kind, tip);
+    group.dataset.node = node.name;
+    drawing.append(group);
+  }
+  canvas.replaceChildren(svg("svg", {}, drawing));
+  if (!flowMoved) flowFit();
+  placeFlow();
+  const chosen = at[flowChosen];
+  about.hidden = !chosen;
+  if (chosen) about.replaceChildren(el("strong", { text: chosen.name }), ` ${chosen.kind}`,
+    ...(chosen.run?.error ? [el("div", { class: "error", text: chosen.run.error })] : []),
+    el("pre", { text: chosen.parameters }));
+}
+
+{
+  const canvas = $("#flow-canvas");
+  let drag = null;
+  canvas.addEventListener("pointerdown", (event) => {
+    drag = { x: event.clientX, y: event.clientY, moved: false, node: event.target.closest(".node")?.dataset.node || "" };
+    canvas.setPointerCapture(event.pointerId);
+  });
+  canvas.addEventListener("pointermove", (event) => {
+    if (!drag || !flowView) return;
+    const x = event.clientX - drag.x, y = event.clientY - drag.y;
+    if (!drag.moved && Math.hypot(x, y) < 4) return;
+    flowView.x += x;
+    flowView.y += y;
+    Object.assign(drag, { x: event.clientX, y: event.clientY, moved: true });
+    flowMoved = true;
+    placeFlow();
+  });
+  canvas.addEventListener("pointerup", () => {
+    if (drag && !drag.moved) {
+      flowChosen = drag.node === flowChosen ? "" : drag.node;
+      renderFlow();
+      if (flowChosen) $("#flow-text").focus();
+    }
+    drag = null;
+  });
+  canvas.addEventListener("pointercancel", () => (drag = null));
+  canvas.addEventListener("wheel", (event) => {
+    if (!flowView) return;
+    event.preventDefault();
+    const box = canvas.getBoundingClientRect(), x = event.clientX - box.left, y = event.clientY - box.top;
+    const zoom = Math.min(Math.max(flowView.zoom * Math.exp(-event.deltaY / 600), 0.15), 2.5), part = zoom / flowView.zoom;
+    flowView = { zoom, x: x - (x - flowView.x) * part, y: y - (y - flowView.y) * part };
+    flowMoved = true;
+    placeFlow();
+  }, { passive: false });
+  new ResizeObserver(() => { if (!flowMoved) { flowFit(); placeFlow(); } }).observe(canvas);
+  $("#flow-pill").onclick = () => { $("#flow").hidden = !$("#flow").hidden; renderFlow(); };
+  $("#close-flow").onclick = () => ($("#flow").hidden = true);
+  $("#flow-fit").onclick = () => { flowFit(); placeFlow(); };
+  $("#flow-open").onclick = safe(() => api("/api/n8n/open", {}));
+  $("#flow-text").addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      $("#flow-ask").requestSubmit();
+    }
+  });
+  $("#flow-ask").onsubmit = (event) => {
+    event.preventDefault();
+    const words = $("#flow-text").value.trim();
+    if (!words) return;
+    $("#flow-text").value = "";
+    const where = flow ? `In the n8n workflow "${flow.name}"${flowChosen ? `, node "${flowChosen}"` : ""}: ` : "";
+    deliver([where + words, [], []]);
+  };
+}
+
 const facts = (pairs) => pairs.filter(([, value]) => value != null).map(([what, value, color]) =>
   el("p", { text: what }, Object.assign(el("b", {}, value), color ? { style: `color:${color}` } : {})));
 function meterCard(title, name, used, pairs) {

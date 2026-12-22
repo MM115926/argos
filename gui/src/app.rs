@@ -149,6 +149,7 @@ pub struct App {
     pub logs: Logs,
     pub system: crate::system::System,
     pub vision: Vision,
+    pub flow: crate::flow::Flow,
     pub shot: Option<TextureHandle>,
 
     pub hero: Swarm,
@@ -174,7 +175,7 @@ impl App {
             rename: None, served: Default::default(), probed: String::new(), dot: (0, "Checking…".into()),
             loaded: Vec::new(), download: Value::Null, log_alert: false,
             toast: None, confirm: None, profile: None, hub: Hub::default(), settings: SettingsDialog::default(),
-            logs: Logs::default(), system: Default::default(), vision: Vision::default(), shot: None,
+            logs: Logs::default(), system: Default::default(), vision: Vision::default(), flow: Default::default(), shot: None,
             hero: Swarm::new(1300), small: Swarm::new(110), mini: Swarm::new(90),
             voice: Voice::default(),
             next_activity: Instant::now(), asking_activity: false, focused: true,
@@ -267,6 +268,7 @@ impl App {
             self.vision.confidence = self.config()["vision"]["confidence"].as_f64().unwrap_or(0.4);
         }
         if draw_chat {
+            self.load_flow();
             if only.is_none() {
                 self.shown_run = self.state["run"]["id"].as_u64().unwrap_or(0);
                 self.context = None;
@@ -426,6 +428,18 @@ impl App {
         let mut message = std::mem::replace(&mut self.attached, empty_message());
         message.text = value;
         self.input.clear();
+        self.deliver(message);
+    }
+
+    /// Words from another part of the window, as if written in the composer.
+    pub fn say_to_agent(&mut self, words: String) {
+        let mut message = empty_message();
+        message.text = words;
+        self.deliver(message);
+    }
+
+    /// Sends a message, or queues it while the model works.
+    fn deliver(&mut self, mut message: Message) {
         if !self.streaming {
             return self.send(message);
         }
@@ -584,6 +598,7 @@ impl App {
             "call" => {
                 let call = &event["text"];
                 let index = call["index"].as_u64().unwrap_or(0);
+                self.flow.building |= call["name"] == "n8n";
                 let key = match self.live.iter().find(|(i, _)| *i == index) {
                     Some(&(_, key)) => key,
                     None => {
@@ -602,6 +617,7 @@ impl App {
             "tool" => {
                 // Calls run in the order the model wrote them
                 let (name, args) = (text(&event["name"]), &event["args"]);
+                self.flow.building |= name == "n8n";
                 let key = if self.live.is_empty() {
                     self.add(Item::Tool(Box::new(Tool::new(name, args))))
                 } else {
@@ -620,6 +636,9 @@ impl App {
                 let images = list(&event["images"]).to_vec();
                 self.tool_result(text(&event["id"]), event["ok"] == true, text(&event["text"]), &images);
                 self.waiting = true;
+                if self.flow.building {
+                    self.load_flow();
+                }
             }
             "permission" => {
                 self.add(Item::permission(&event));
@@ -694,6 +713,7 @@ impl App {
         self.waiting = false;
         self.streaming = false;
         self.watching = false;
+        self.flow.building = false;
         for entry in &mut self.chat {
             if let Item::Tool(tool) = &mut entry.item {
                 tool.background = false;

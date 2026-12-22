@@ -125,8 +125,9 @@ SPECS = [
     _spec("clipboard", "Read the text on the user's clipboard (action read) or put text on it (action write, with "
           "text).", ["action"], action=_S, text=_S),
     _spec("n8n", "The user's n8n automations. action: nodes (query: find node types); node (type, optional "
-          "resource and operation: the parameters it takes; look before using a node you are unsure of); list; get (id); create (workflow); update (id, workflow: "
-          "the whole new version); activate / deactivate / delete (id); run (id, data: sent to its Webhook "
+          "resource and operation: the parameters it takes; look before using a node you are unsure of); list; get (id: also opens it as the drawing); "
+          "draw (workflow: a step of the drawing the user watches grow in the n8n panel; nothing reaches n8n); create / "
+          "update (saves the drawing in n8n; or give workflow whole, with id for update); activate / deactivate / delete (id); run (id, data: sent to its Webhook "
           "trigger; the workflow must be active); executions (optional id); execution (execution: its id, to "
           "see each node's output and the error where it stopped). workflow is short: {name, nodes: [{name, "
           "type, parameters}], connections: [\"A -> B\"]}. type without its package (httpRequest, code, if, "
@@ -134,7 +135,11 @@ SPECS = [
           "versions and layout are filled in. Outputs by number or name: \"Check:true -> Send\", \"Check:false -> "
           "Log\", \"Loop:done -> Report\"; a second input: \"Extra -> Merge:1\"; AI sub-nodes: \"Model "
           "-[ai_languageModel]> Agent\". Start with a trigger. Leave credentials out: the user picks them in "
-          "the editor. To fix a workflow, get it, change it and update it with every node. After building, "
+          "the editor. Build with "
+          "draw, one to three nodes at a time with their connections, so the user can follow it and suggest changes; a "
+          "node drawn again under its name changes only the keys you give; remove: [names] and cut: [\"A -> B\"] take "
+          "away; another workflow name starts another drawing. Then create or update without workflow. To fix one: "
+          "get, draw what changes, update. After building, "
           "run it or read its last execution to check it.",
           ["action"], action=_S, id=_S, execution=_S, query=_S, type=_S, resource=_S, operation=_S,
           workflow={"type": "object"}, data={"type": "object"}),
@@ -327,7 +332,7 @@ class Toolbox:
         self.detach = threading.Event()  # set by the user: stop waiting for the current command
         self.announce = set()  # background commands whose end the model has not heard of
         self.sandboxed = sandboxed
-        self.n8n = n8n_settings or {}
+        self.n8n = {"home": self.home, "chat": chat, **(n8n_settings or {})}
         self.processes = {} if processes is None else processes  # id: [process, log, bytes read]
         self.backups = Backups(self.home / "backups", chat)
         self.phrases = Phrases(self.home)
@@ -426,11 +431,13 @@ class Toolbox:
         if name == "n8n":
             action = args.get("action")
             if action in ("create", "update"):
-                body = args.get("workflow") or {}
+                body = args.get("workflow") or n8n.read_flow(self.n8n.get("home"), self.n8n.get("chat")) or {}
                 nodes = ", ".join(f"{n.get('name')} [{n8n.short_type(n8n.full_type(n.get('type', '?')))}]"
                                   for n in body.get("nodes", []) if isinstance(n, dict))
                 wires = "\n".join(f"  {w}" for w in body.get("connections", []) if isinstance(w, str))
-                where = "Create" if action == "create" else f"Replace workflow {args.get('id')} with"
+                if isinstance(body.get("connections"), dict):
+                    wires = "\n".join(f"  {s} -> {w['node']}" for s, _, _, w in n8n._links(body["connections"]))
+                where = "Create" if action == "create" else f"Replace workflow {args.get('id') or body.get('id')} with"
                 return f"{where} the n8n workflow \"{body.get('name')}\"\nNodes: {nodes}\n{wires}".rstrip()
             if action == "run":
                 return f"Run n8n workflow {args.get('id')} with:\n{json.dumps(args.get('data') or {}, ensure_ascii=False)[:1500]}"
