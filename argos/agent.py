@@ -297,6 +297,11 @@ class _Speed:
         return round(count / max(now - self.asked, 0.001), 1), False
 
 
+def _own_words(text):
+    """A message without what goes with it: files and reports of images come after it, each with its mark."""
+    return re.split(r"(?:\A|\n\n)\[", text, maxsplit=1)[0]
+
+
 class Agent:
     """One conversation. emit(event) informs the interface; ask(...) requests permission."""
 
@@ -345,6 +350,7 @@ class Agent:
         box.called = lambda: bool(self.steering)
         box.may_look = lambda: data["free_mode"] or "screen" in self.always
         box.rings = data["voice"]["overlay"]
+        box.ask_sends = lambda: data["app"].get("ask_sends", True)
         return box
 
     def run(self, text, images, emit, ask):
@@ -386,6 +392,8 @@ class Agent:
             raise ToolError(f"The working folder does not exist: {box.workspace}")
         active = [s for s in self.skills.list() if s["name"] not in box.disabled]
 
+        if not self.helper:  # a helper is asked by the model, not by the user
+            box.request(_own_words(text))
         # A leading /skill-name loads the skill without relying on the model to decide
         if text.startswith("/"):
             name, _, rest = text[1:].partition(" ")
@@ -454,6 +462,7 @@ class Agent:
                 overhead = (len(system) + len(json.dumps(specs))) // CHARS_PER_TOKEN
             while self.steering:
                 number, added, pictures = self.steering.popleft()
+                box.request(_own_words(added))
                 self.messages.append({"role": "user", "content": added, "images": pictures, "steer": True,
                                       "time": time.time()})
                 emit({"type": "steered", "id": number, "text": added[:4000]})

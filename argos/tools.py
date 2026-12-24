@@ -16,6 +16,7 @@ from .instant import Apps, launch
 from .phrases import Phrases
 
 # Key combos that close, delete or quit need a yes every time, even in free mode
+SEND_KEYS = {"enter", "ctrl+enter"}
 RISKY_KEYS = {"alt+f4", "ctrl+w", "ctrl+shift+w", "shift+delete", "delete", "ctrl+shift+delete", "ctrl+alt+delete"}
 BUTTON_NAME = 60  # characters: anything longer under the pointer is content, not the name of a button
 
@@ -374,6 +375,8 @@ class Toolbox:
         self.called = lambda: False  # whether the user has said something in the meantime
         self.rings = True  # show where a click is going
         self.under = ""  # name of what the last click checked by forced() would hit
+        self.ask_sends = lambda: True  # whether sending a message waits for a yes
+        self.sends = 0  # messages the user has asked for and are still to be sent
 
     def resolve(self, path):
         path = Path(os.path.expandvars(str(path or "."))).expanduser()
@@ -391,7 +394,7 @@ class Toolbox:
 
     def forced(self, name, args):
         """Needs the user's yes even in free mode, and "always" does not skip it: a control whose name says
-        it deletes, sends or buys, a password field, and keys that close or delete."""
+        it deletes, sends or buys, a password field, keys that close or delete, and a message nobody asked for."""
         self.under = ""
         if name != "computer":
             return False
@@ -404,8 +407,11 @@ class Toolbox:
             return True
         if self._names_risk(args):
             return True
+        if action == "fill":
+            return self._sends(args, [str(args.get("name") or "")])
         if action not in ("click", "double_click", "type", "key"):
             return False
+        names, password = [], False
         try:
             if action in ("type", "key") and "x" not in args:
                 if self.used and windows.in_front(self.used):
@@ -416,15 +422,44 @@ class Toolbox:
                 point = control.real_point(screen.monitors(), int(args["monitor"]), int(args["x"]), int(args["y"]))
                 names, password = uia.at(*point)
         except (KeyError, TypeError, ValueError, OSError):
-            return False  # a bad point fails by itself when it runs; a window that tells nothing cannot be checked
+            pass  # a bad point fails by itself when it runs; a window that tells nothing cannot be checked
         if password and action == "type":
             self.under = "a password field"
             return True
         risky = [n for n in names if len(n) <= BUTTON_NAME and self.phrases.risky(n)]
         # Writing in "Send a message" sends nothing: only a click that stops there does
-        if action in ("type", "key") or not risky:
+        if action in ("type", "key"):
+            return self._sends(args, names)
+        if not risky:
             return False
         self.under = f'"{risky[0]}"'
+        return True
+
+    def request(self, words):
+        """What the user has just asked for. Asking for a message is the yes to one, not to those that follow."""
+        self.sends = int(self.phrases.asks_to_send(words))
+
+    def _sends(self, args, names):
+        """Whether Enter would send a message to someone that the user has not asked for."""
+        text = str(args.get("text") or "")
+        enter = control.normal_combo(text) in SEND_KEYS if args.get("action") == "key" else "\n" in text
+        if not enter or not self.ask_sends() or names and self.phrases.searches(names[0]):
+            return False
+        try:
+            if "x" in args:
+                window = windows.under(*control.real_point(screen.monitors(), int(args["monitor"]), int(args["x"]), int(args["y"])))
+            elif args.get("window"):
+                window = windows.named(str(args["window"]))
+            else:
+                window = uia.foreground() if args.get("action") == "fill" else self.used
+            if not window or not self.phrases.messaging(windows.purpose(window)):
+                return False
+        except (KeyError, TypeError, ValueError, OSError):
+            return False  # it fails by itself when it runs
+        if self.sends:
+            self.sends -= 1
+            return False
+        self.under = f'"{windows.program(window)}": Enter sends the message'
         return True
 
     def _names_risk(self, args):
@@ -479,7 +514,7 @@ class Toolbox:
         if name == "computer" and args.get("action") == "click_name":
             return f"click the control named \"{args.get('text') or args.get('name', '')}\" in {where}"
         if name == "computer" and args.get("action") == "fill":
-            return f"replace the text of \"{args.get('name', '')}\" in {where} with\n{args.get('text', '')}"
+            return f"replace the text of \"{args.get('name', '')}\" in {where} with" + (f"\non {self.under}" if self.under else "") + f"\n{args.get('text', '')}"
         if name == "computer" and args.get("action") == "open":
             return f"open {args.get('text') or args.get('name', '')} and bring it to the front"
         if name == "computer" and args.get("action") == "front":

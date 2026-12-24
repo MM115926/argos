@@ -22,6 +22,16 @@ DEFAULTS = {
     # Contain a risky word but lose nothing the user keeps
     "harmless": ["clear formatting", "clear format", "remove format", "remove formatting", "format painter",
                  "sort order"],
+    # Where Enter sends to someone. apps: programs, and pages by their title. A request with one of "asked", and not
+    # only one of "unasked", is the user's yes to one message. search: how the fields start where Enter sends nothing
+    "messages": {"apps": ["whatsapp", "discord", "telegram", "signal", "slack", "teams", "messenger", "instagram",
+                          "skype", "outlook", "olk", "thunderbird", "gmail"],
+                 "asked": ["send", "tell", "reply", "answer", "respond", "write to", "let him know", "let her know",
+                           "let them know"],
+                 "unasked": ["tell me", "tell us", "send me", "don't send", "do not send", "don't tell", "do not tell",
+                             "without sending", "before sending", "don't reply", "do not reply", "don't answer",
+                             "do not answer", "the answer", "an answer", "the reply", "a reply"],
+                 "search": ["search", "find", "address"]},
     "joins": [", and then ", " and then ", ", then ", " then ", ", and ", " and ", ", "],  # between two commands
     "corrections": {},  # what the recognizer gets wrong: what was said
     "numbers": {"zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
@@ -184,6 +194,25 @@ class Phrases:
         self._load()
         text = fold(str(name or ""))
         return bool(self._risky.search(self._harmless.sub(" ", text)))
+
+    def _said(self, kind, text):
+        return re.search(rf"(?<!\w)(?:{_words(self.data['messages'][kind])})(?!\w)", text)
+
+    def messaging(self, name):
+        """Whether a program or the title of a page is one to write to people."""
+        self._load()
+        return bool(self._said("apps", fold(name)))
+
+    def searches(self, name):
+        """Whether a field with this name looks for something instead of sending it."""
+        self._load()
+        return fold(name).startswith(tuple(fold(w) for w in self.data["messages"]["search"]))
+
+    def asks_to_send(self, request):
+        """Whether these words of the user ask for a message to be sent."""
+        self._load()
+        text = re.sub(rf"(?<!\w)(?:{_words(self.data['messages']['unasked'])})(?!\w)", " ", fold(request))
+        return bool(self._said("asked", text))
 
     def reply(self, key, **values):
         self._load()

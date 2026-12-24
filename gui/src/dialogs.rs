@@ -1240,6 +1240,7 @@ impl App {
                 }
             });
         });
+        self.switch(ui, "ask_sends", "Ask before sending messages", "In chat and mail programs, unless you have just asked for that message");
         self.switch(ui, "hide_secrets", "Hide secrets from cloud models",
                "API keys, tokens, private keys and card numbers are masked before they leave this PC; files still get the real value");
         group(ui, "What it knows about you");

@@ -14,6 +14,10 @@ _ADDRESS = re.compile(r"https?:|www\.")
 _PROC = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM) if hasattr(ctypes, "WINFUNCTYPE") else None
 
 
+# Programs that hold others: what matters is the page or the app they show
+PAGES = {"chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc", "applicationframehost"}
+
+
 def listing():
     """[(handle, title)] from front to back, without those of Argos and the ones Windows keeps hidden."""
     user32, found = control._user32(), []
@@ -146,6 +150,19 @@ def browse(url):
     before = dict(listing())
     webbrowser.open(url)
     return arrives(before, url)
+
+
+def under(x, y):
+    """The whole window under a point in real pixels."""
+    user32 = control._user32()
+    with control._real_pixels(user32):
+        return root(user32.WindowFromPoint(wintypes.POINT(int(x), int(y))))
+
+
+def purpose(window):
+    """What it is used for: the name of its program and, where that says nothing, the title of its page."""
+    name = program(window)
+    return f"{name} {control._title(control._user32(), window)}" if name in PAGES else name
 
 
 def monitor(window):

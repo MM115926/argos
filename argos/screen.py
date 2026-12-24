@@ -81,7 +81,10 @@ def differ(one, other):
 def _take(number, found):
     from PIL import ImageGrab
 
-    return ImageGrab.grab(bbox=found[number - 1] if number else None, all_screens=True).convert("RGB")
+    try:
+        return ImageGrab.grab(bbox=found[number - 1] if number else None, all_screens=True).convert("RGB")
+    except OSError:
+        raise OSError("Windows does not let the screen be seen now: the screen saver is on or the session is locked") from None
 
 
 def holding(x, y):
