@@ -76,13 +76,51 @@ def belongs(pid, top, running):
     return False
 
 
+def _enumerator(ole):
+    out = ctypes.c_void_p()
+    if ole.CoCreateInstance(ctypes.byref(_ENUMERATOR), None, _ALL, ctypes.byref(_DEVICES), ctypes.byref(out)) < 0:
+        raise OSError("The sound devices cannot be listed")
+    return _Com(out.value)
+
+
+def _name(device):
+    value = (ctypes.c_ulonglong * 3)()  # a PROPVARIANT: its type and then the text
+    device.object(4, (wintypes.DWORD, 0)).call(5, (ctypes.c_void_p, ctypes.addressof(_NAME)),
+                                               (ctypes.c_void_p, ctypes.addressof(value)))
+    name = ctypes.wstring_at(value[1])
+    ctypes.WinDLL("ole32").PropVariantClear(ctypes.byref(value))
+    return name
+
+
+def _identifier(device):
+    pointer = device.get(5, ctypes.c_void_p)
+    try:
+        return ctypes.wstring_at(pointer)
+    finally:
+        ctypes.WinDLL("ole32").CoTaskMemFree(ctypes.c_void_p(pointer))
+
+
+def devices(flow):
+    """{name: identifier} of the speakers (0) or microphones (1) that are connected."""
+    with com() as ole:
+        found = _enumerator(ole).object(3, (ctypes.c_int, flow), (wintypes.DWORD, 1))
+        each = [found.object(4, (ctypes.c_uint, number)) for number in range(found.get(3, ctypes.c_uint))]
+        return {_name(device): _identifier(device) for device in each}
+
+
+def default_speaker():
+    """The name of the one chosen in Windows, or "" if there is none."""
+    with com() as ole:
+        try:
+            return _name(_enumerator(ole).object(4, (ctypes.c_int, 0), (ctypes.c_int, 0)))
+        except OSError:
+            return ""
+
+
 def _active(flow, top, running, each):
     """each(session, device) of a program and its children, in every speaker (flow 0) or microphone (1) it is using now."""
     with com() as ole:
-        out = ctypes.c_void_p()
-        if ole.CoCreateInstance(ctypes.byref(_ENUMERATOR), None, _ALL, ctypes.byref(_DEVICES), ctypes.byref(out)) < 0:
-            raise OSError("The sound devices cannot be listed")
-        devices = _Com(out.value).object(3, (ctypes.c_int, flow), (wintypes.DWORD, 1))  # those connected
+        devices = _enumerator(ole).object(3, (ctypes.c_int, flow), (wintypes.DWORD, 1))  # those connected
         for number in range(devices.get(3, ctypes.c_uint)):
             try:
                 device = devices.object(4, (ctypes.c_uint, number))
@@ -107,15 +145,13 @@ def sounding(top, running):
 def speakers(top, running):
     """The names of those a program is using now."""
     names = []
+    _active(0, top, running, lambda session, device: names.append(_name(device)))
+    return names
 
-    def each(session, device):
-        value = (ctypes.c_ulonglong * 3)()  # a PROPVARIANT: its type and then the text
-        device.object(4, (wintypes.DWORD, 0)).call(5, (ctypes.c_void_p, ctypes.addressof(_NAME)),
-                                                   (ctypes.c_void_p, ctypes.addressof(value)))
-        names.append(ctypes.wstring_at(value[1]))
-        ctypes.WinDLL("ole32").PropVariantClear(ctypes.byref(value))
 
-    _active(0, top, running, each)
+def microphones(top, running):
+    names = []
+    _active(1, top, running, lambda session, device: names.append(_name(device)))
     return names
 
 
@@ -240,3 +276,11 @@ class AppSound:
             capture.call(4, (ctypes.c_uint, frames.value))
             out.append(sound)
         return out
+
+class DeviceSound(AppSound):
+    """The same with everything that sounds in one speaker, by its identifier. For the programs whose own sound Windows
+    does not hand over, in a speaker that nobody else uses."""
+
+    def _open(self):
+        with_device = _enumerator(ctypes.WinDLL("ole32")).object(5, (ctypes.c_wchar_p, self.pid))
+        return with_device.object(3, _reference(_CLIENT), (wintypes.DWORD, _ALL), (ctypes.c_void_p, None))

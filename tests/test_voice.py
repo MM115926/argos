@@ -872,6 +872,21 @@ class Guide(Base):
             self.assertEqual(places.box({"x": 300, "y": 105}, 1), (90, 90, 300, 60))
             self.assertEqual(places.box({"x": 900, "y": 700}, 1), (886, 686, 28, 28))
 
+    def test_the_user_chooses_whether_captures_show_the_drawings(self):
+        drawn = self.toolbox.overlay
+        with drawn.unseen():  # nothing drawn yet, and nothing to hide
+            pass
+        drawn.capture(True)
+        self.assertEqual((drawn.captured, self.sent), (True, []))
+        drawn.process, drawn.pipe = mock.Mock(), mock.Mock(**{"poll.side_effect": [False, True]})
+        with drawn.unseen():  # the model never sees them
+            self.assertEqual(self.sent, [("capture", False, True)])
+        self.assertEqual(self.sent[-1], ("capture", True, False))
+        drawn.capture(False)
+        self.sent.clear()
+        with drawn.unseen():
+            self.assertEqual(self.sent, [])
+
     def test_the_ring_before_a_click_can_be_turned_off(self):
         self.toolbox._aim(5, 6)
         self.toolbox.rings = False

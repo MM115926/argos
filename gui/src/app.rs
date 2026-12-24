@@ -94,6 +94,7 @@ pub struct App {
     pub api: Api,
     jobs: Receiver<Job>,
     pub ctx: egui::Context,
+    canvas: Option<Canvas>,
     /// /api/state without the messages, which live in `chat`
     pub state: Value,
     pub ready: bool,
@@ -175,6 +176,7 @@ pub enum Wide {
 impl App {
     pub fn new(api: Api, jobs: Receiver<Job>, ctx: egui::Context) -> Self {
         let mut app = App {
+            canvas: None,
             api, jobs, ctx, state: Value::Null, ready: false, gone: None, closed: false,
             chat: Vec::new(), next_key: 0, tool_keys: HashMap::new(), streaming: false, watching: false,
             in_flight: None, waiting: false, answer: None, thinking: None, live: Vec::new(), followed: 0, shown_run: 0,
@@ -833,27 +835,86 @@ fn stats_line(stats: &Value) -> String {
     parts.join("  ·  ")
 }
 
-/// Some drivers show the picture while it is being made, above all with the window maximized, and eframe starts each one
-/// by clearing it: the whole window went dark for an instant. So nothing is cleared, every frame is painted over
-/// the one before, and it is handed over only when the graphics card has finished it.
-fn whole_frames(ctx: &egui::Context, frame: &eframe::Frame) {
+/// Where each frame is painted before it is shown.
+pub struct Canvas {
+    size: [i32; 2],
+    buffer: eframe::glow::Framebuffer,
+    pixels: eframe::glow::Renderbuffer,
+}
+
+impl Canvas {
+    unsafe fn new(gl: &eframe::glow::Context, size: [i32; 2]) -> Option<Self> {
+        use eframe::glow::{self, HasContext};
+
+        unsafe {
+            let pixels = gl.create_renderbuffer().ok()?;
+            let buffer = gl.create_framebuffer().ok()?;
+            gl.bind_renderbuffer(glow::RENDERBUFFER, Some(pixels));
+            gl.renderbuffer_storage(glow::RENDERBUFFER, glow::RGBA8, size[0], size[1]);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(buffer));
+            gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::RENDERBUFFER, Some(pixels));
+            let canvas = Canvas { size, buffer, pixels };
+            if gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE {
+                return Some(canvas);
+            }
+            canvas.delete(gl);
+        }
+        None
+    }
+
+    unsafe fn delete(&self, gl: &eframe::glow::Context) {
+        use eframe::glow::{self, HasContext};
+
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.delete_framebuffer(self.buffer);
+            gl.delete_renderbuffer(self.pixels);
+        }
+    }
+}
+
+/// Some drivers show the picture while it is being made. eframe starts each one by clearing it, and a dialog darkens what
+/// was painted bright before it: the window flashed. So it is painted apart and handed over at once, finished.
+fn whole_frames(canvas: &mut Option<Canvas>, ctx: &egui::Context, frame: &eframe::Frame) {
     use eframe::glow::{self, HasContext};
 
     let Some(gl) = frame.gl() else { return };
-    unsafe { gl.draw_buffer(glow::BACK) };
+    let size = (ctx.screen_rect().size() * ctx.pixels_per_point()).round();
+    let size = [(size.x as i32).max(1), (size.y as i32).max(1)];
+    unsafe {
+        if canvas.as_ref().is_none_or(|c| c.size != size) {
+            if let Some(old) = canvas.take() {
+                old.delete(gl);
+            }
+            *canvas = Canvas::new(gl, size);
+        }
+        match canvas {
+            Some(canvas) => gl.bind_framebuffer(glow::FRAMEBUFFER, Some(canvas.buffer)),
+            None => gl.draw_buffer(glow::BACK),
+        }
+    }
+    let made = canvas.as_ref().map(|c| c.buffer);
     let last = egui::LayerId::new(egui::Order::Debug, egui::Id::new("whole frames"));
     ctx.layer_painter(last).add(egui::PaintCallback {
         rect: ctx.screen_rect(),
-        callback: std::sync::Arc::new(eframe::egui_glow::CallbackFn::new(|_, painter| unsafe {
-            painter.gl().finish();
-            painter.gl().draw_buffer(glow::NONE); // until the next one begins, after eframe has tried to clear
+        callback: std::sync::Arc::new(eframe::egui_glow::CallbackFn::new(move |_, painter| unsafe {
+            let gl = painter.gl();
+            if made.is_some() {
+                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+                gl.draw_buffer(glow::BACK);
+                gl.disable(glow::SCISSOR_TEST);
+                gl.blit_framebuffer(0, 0, size[0], size[1], 0, 0, size[0], size[1], glow::COLOR_BUFFER_BIT, glow::NEAREST);
+                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            }
+            gl.finish();
+            gl.draw_buffer(glow::NONE); // until the next one is ready: eframe tries to clear it before
         })),
     });
 }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        whole_frames(ctx, frame);
+        whole_frames(&mut self.canvas, ctx, frame);
         while let Ok(job) = self.jobs.try_recv() {
             job(self);
         }

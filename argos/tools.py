@@ -89,19 +89,26 @@ SPECS = [
           id=_I, action=_S, text=_S, timeout=_I),
     _spec("web_search", "Search the web.", ["query"], query=_S),
     _spec("web_fetch", "Read a web page or a PDF from a public address.", ["url"], url=_S),
-    _spec("computer", "Use a mouse and a keyboard of your own: the user keeps theirs and can go on working. Take a screenshot of the monitor first: x and y are pixels "
-          "of that screenshot. action: open, front, screenshot, controls, click_name, click, double_click, right_click, move, "
-          "type, key or scroll. open opens an app by its name or a web page by its address (text) and brings it to the front: "
+    _spec("computer", "Use a mouse and a keyboard of your own: the user keeps theirs and can go on working. x and y are pixels "
+          "of the last picture of that monitor. Every action answers with a picture of how the monitor ends up: do not ask for another. "
+          "action: steps, open, front, screenshot, controls, click_name, fill, click, double_click, right_click, move, "
+          "type, key or scroll. steps does several in a row with one picture at the end, and is much faster: use it for everything you "
+          "already know how to do. Example, to write to someone in a chat app: open it; then steps: [{action: key, text: \"ctrl+f\"}, "
+          "{action: type, text: \"Ana\"}] to see the results; then steps: [{action: click, x: 200, y: 300}, {action: type, text: "
+          "\"hello\\n\"}]. A line break at the end of text presses Enter, which sends in a chat, searches or accepts a form: do "
+          "that instead of looking for its button. Prefer the keyboard and the shortcuts of each program to clicks. open opens an app by its name or a web page by its address (text) and brings it to the front: "
           "use it instead of a command. front brings an open window to the front, also a minimized one (window, part of its "
           "title): do it when a screenshot does not show the window you want. Both say which monitor it is on. controls lists the named buttons, links and menus of the active window. "
           "click_name presses the control with that exact name (text) and fill replaces what the text field called "
           "name holds with text; amount picks which one if several share it. With window (part of its title) these "
           "three work in a window behind others, so the user can go on with something else; windows lists them. "
-          "open, front and screenshot need no x or y; the others need monitor, x and y. type and key click at x,y first. text "
+          "open, front and screenshot need no x or y. type and key click at x,y first; without them they go where the caret already is, in the window you last used. The others need monitor, x and y. text "
           "is what to type or a shortcut such as ctrl+s. amount scrolls (negative: down). Some programs (games, "
           "some terminals) ignore your mouse and keyboard: if a screenshot shows that nothing happened, repeat with "
           "borrow=true, which takes the user's own for a moment and asks them first.",
-          ["action"], borrow=_B, action=_S, monitor=_I, x=_I, y=_I, text=_S, amount=_I, window=_S, name=_S),
+          ["action"], borrow=_B, action=_S, monitor=_I, x=_I, y=_I, text=_S, amount=_I, window=_S, name=_S,
+          steps={"type": "array", "items": {"type": "object", "properties": {
+              "action": _S, "x": _I, "y": _I, "text": _S, "amount": _I, "window": _S, "name": _S, "monitor": _I}}}),
     _spec("point", "Draw over the user's screen to show and explain things, without touching them, while you say it. "
           "steps is the whole explanation in order: each has say, what you say aloud, and the drawing that appears "
           "as those words start. Several drawings for the same words: leave say out in the ones after the first. "
@@ -135,7 +142,7 @@ SPECS = [
     _spec("look", "Take a picture with the camera (turning it on if needed) to see what is in front of it. "
           "frames (2-8) takes a sequence, half a second apart, to see movement.", [], question=_S, frames=_I),
     _spec("screen", "Take a screenshot. monitor is a monitor number; omit it or use 0 for all monitors at "
-          "once. The result lists the monitors, so you can then pick one to see it in detail.", [],
+          "once, which does not serve for clicks. The result lists the monitors, so you can then pick one to see it in detail.", [],
           monitor=_I, question=_S),
     _spec("skill", "Load a skill's instructions before doing a task it covers.", ["name"], name=_S),
     _spec("todo", "Keep the plan of a task with three or more steps where the user sees it. Send the whole list "
@@ -166,7 +173,7 @@ SPECS = [
           workflow={"type": "object"}, data={"type": "object"}),
     _spec("memory", "Keep something for later conversations. action: add (text), replace (old by text) or "
           "remove (old). scope: chat (only this conversation) or global (every conversation). What is saved "
-          "is already in your instructions.", ["action", "scope"], action=_S, scope=_S, text=_S, old=_S),
+          "is already in your instructions. Not for the progress of a small task.", ["action", "scope"], action=_S, scope=_S, text=_S, old=_S),
 ]
 
 # Everything that changes something or sends something out. A web address can carry data away.
@@ -174,6 +181,8 @@ ASK = {"write_file", "edit_file", "run_command", "process", "web_search", "web_f
        "clipboard"}
 # Not offered in the sandbox: they would reach outside it
 OUTSIDE = ("web_search", "web_fetch", "computer", "screen", "look", "point", "clipboard", "n8n")
+STEPS = {"open", "front", "click_name", "fill", "click", "double_click", "right_click", "move", "type", "key", "scroll"}
+MOST_STEPS = 12
 TODO_MARKS = {"pending": "[ ]", "active": "[>]", "done": "[x]"}
 # A rule for one command must not let another ride along: chains, pipes, redirection, and PowerShell's
 # subexpressions and script blocks, which run inside the arguments
@@ -360,6 +369,7 @@ class Toolbox:
         self.backups = Backups(self.home / "backups", chat)
         self.phrases = Phrases(self.home)
         self.reminders = self.overlay = self.orb = self.narrator = None
+        self.used = self.touched = None  # the window it is working in, and the last point it used there
         self.may_look = lambda: False  # whether the user already lets it see the screen without asking
         self.called = lambda: False  # whether the user has said something in the meantime
         self.rings = True  # show where a click is going
@@ -386,18 +396,25 @@ class Toolbox:
         if name != "computer":
             return False
         action = args.get("action")
+        if action == "steps":
+            steps = self._read_steps(args)
+            return bool(steps) and any([self.forced(name, step) if n == 0 else self._names_risk(step) for n, step in enumerate(steps)])
         if args.get("borrow"):
             self.under = "with your own mouse and keyboard, for a moment"
             return True
-        if action == "click_name":
-            return self.phrases.risky(args.get("text") or args.get("name"))
-        if action == "key" and control.normal_combo(args.get("text")) in RISKY_KEYS:
+        if self._names_risk(args):
             return True
         if action not in ("click", "double_click", "type", "key"):
             return False
         try:
-            point = control.real_point(screen.monitors(), int(args["monitor"]), int(args["x"]), int(args["y"]))
-            names, password = uia.at(*point)
+            if action in ("type", "key") and "x" not in args:
+                if self.used and windows.in_front(self.used):
+                    names, password = uia.focused()
+                else:
+                    names, password = uia.at(*self.touched)
+            else:
+                point = control.real_point(screen.monitors(), int(args["monitor"]), int(args["x"]), int(args["y"]))
+                names, password = uia.at(*point)
         except (KeyError, TypeError, ValueError, OSError):
             return False  # a bad point fails by itself when it runs; a window that tells nothing cannot be checked
         if password and action == "type":
@@ -409,6 +426,21 @@ class Toolbox:
             return False
         self.under = f'"{risky[0]}"'
         return True
+
+    def _names_risk(self, args):
+        """What can be told without looking at the screen."""
+        if args.get("action") == "click_name":
+            return self.phrases.risky(args.get("text") or args.get("name"))
+        return args.get("action") == "key" and control.normal_combo(args.get("text")) in RISKY_KEYS
+
+    @staticmethod
+    def _read_steps(args):
+        """The steps of a call, each with the monitor of the call; [] if they are not well written."""
+        steps = args.get("steps")
+        if not isinstance(steps, list) or not all(isinstance(s, dict) for s in steps):
+            return []
+        shared = {"monitor": args["monitor"]} if "monitor" in args else {}
+        return [{**shared, **{k: v for k, v in s.items() if k != "borrow"}} for s in steps]
 
     def needs_permission(self, name, args):
         """Writing, running and screenshots always; the camera only if it is off; reading only outside
@@ -441,6 +473,8 @@ class Toolbox:
             return str(args.get("query") or args.get("url"))
         if name == "computer" and args.get("action") == "screenshot":
             name = "screen"
+        if name == "computer" and args.get("action") == "steps":
+            return "\n".join(f"{n}. " + self.preview(name, step).strip().replace("\n", " ") for n, step in enumerate(self._read_steps(args), 1))
         where = f"the window \"{args['window']}\"" if args.get("window") else "the active window"
         if name == "computer" and args.get("action") == "click_name":
             return f"click the control named \"{args.get('text') or args.get('name', '')}\" in {where}"
@@ -452,6 +486,8 @@ class Toolbox:
             return f"bring the window \"{args.get('window') or args.get('text', '')}\" to the front"
         if name == "computer" and args.get("action") in ("controls", "windows"):
             return f"read the names of the {args['action']}" + (f" of {where}" if args["action"] == "controls" else "")
+        if name == "computer" and args.get("action") in ("type", "key") and "x" not in args:
+            return f"{args['action']} where the caret is" + (f"\non {self.under}" if self.under else "") + f"\n{args.get('text', '')}"
         if name == "computer":
             return (f"{args.get('action')} at monitor {args.get('monitor')}, x={args.get('x')}, y={args.get('y')}"
                     + (f"\n{'' if args.get('borrow') else 'on '}{self.under}" if self.under else "") + f"\n{args.get('text', '')}")
@@ -800,42 +836,107 @@ class Toolbox:
     def _computer(self, args):
         if not self.sees and not self.vision:
             raise ToolError("The model cannot see and local vision is disabled")
-        if args["action"] == "screenshot":  # models ask for it here as often as with the screen tool
-            return self._screen(args)
-        if args["action"] == "windows":
+        action = args["action"]
+        if action == "screenshot":  # models ask for it here as often as with the screen tool
+            return self._screen({"monitor": self._watched(), **args})
+        if action == "windows":
             return self._windows(), []
-        if args["action"] in ("open", "front"):
-            self._let_finish()
-            return (self._open(str(args.get("text") or args.get("name") or "")) if args["action"] == "open"
-                    else self._bring(str(args.get("window") or args.get("text") or ""))), []
-        if args["action"] in ("controls", "click_name", "fill"):
-            if args["action"] != "controls":
-                self._let_finish()
+        if action == "controls":
             return self._named(args)
         self._let_finish()
-        missing = [k for k in ("monitor", "x", "y") if k not in args]
-        if missing:
-            raise ToolError(f"Missing arguments: {', '.join(missing)}")
         try:
-            point = control.real_point(screen.monitors(), int(args["monitor"]), int(args["x"]), int(args["y"]))
-            what = str(args["action"]), point, str(args.get("text", "")), args.get("amount", 0)
-            if args.get("borrow"):
-                self._aim(*point)
-                control.perform(*what)
-            else:
-                hands.perform(*what, show=self._aim)
-        except hands.NeedsMouse as refused:
-            raise ToolError(f"{refused}. Repeat it with borrow=true if it is worth asking the user") from None
+            if action != "steps":
+                before = self._before(args)
+                return self._shown(self._act(args), before)
+            return self._steps(args)
         except control.Stopped as stop:  # Esc twice or the mouse: the user wants the whole run to end
             if self.cancel:
                 self.cancel.set()
             raise ToolError(str(stop)) from None
-        time.sleep(0.5)
-        number = int(args["monitor"])
-        image = screen.grab(number, screen.monitors())
+
+    def _steps(self, args):
+        steps = self._read_steps(args)
+        if not 1 <= len(steps) <= MOST_STEPS or any(s.get("action") not in STEPS for s in steps):
+            raise ToolError(f"steps must be a list of 1 to {MOST_STEPS}, each with an action among: {', '.join(sorted(STEPS))}")
+        done, before = "Done.", None
+        for number, step in enumerate(steps, 1):
+            if self._stopped():
+                done = f"Stopped before step {number}: the user wants something else."
+                break
+            # The user accepted what could be told beforehand; what is under a point is only known on getting there
+            if number > 1 and not self._names_risk(step) and self.forced("computer", step):
+                done = f"Steps before {number} are done. Step {number} ({self.preview('computer', step).strip()}) needs the user's yes: ask for it as a call of its own."
+                break
+            before = self._before(step)
+            try:
+                text = self._act(step)
+            except ToolError as error:
+                done = f"Step {number} failed: {error}. The ones before it are done, the rest are not."
+                break
+            if number < len(steps) and step["action"] not in ("type", "key", "move"):
+                screen.settled(self._watched(), screen.monitors(), before, 0.8)  # what it opens has to be there
+            elif number == len(steps) and step["action"] in ("open", "front"):
+                done = text
+        return self._shown(done, before)
+
+    def _before(self, args):
+        """How the monitor looks before an action, to notice when it has answered."""
+        number = args.get("monitor") or self._watched()
+        found = screen.monitors()
+        return screen.picture(screen.grab(int(number), found)) if self.sees and 1 <= int(number) <= len(found) else None
+
+    def _watched(self):
+        """The monitor of the window it is using, or else of the front one that is not Argos."""
+        window = self.used or next((w for w, _ in windows.listing()), None)
+        return windows.monitor(window) if window else 1
+
+    def _shown(self, text, before=None):
+        """What an action did and how the monitor ends up."""
+        number, found = self._watched(), screen.monitors()
+        image = screen.settled(number, found, before)
         if not self.sees:  # no picture for it: the text on the screen and where it is
-            return "Done. What the monitor shows now:\n" + self._describe(image), []
-        return "Done. The image shows the monitor afterwards.", [screen.encode(image)]
+            return f"{text} What monitor {number} shows now:\n" + self._describe(image), []
+        return f"{text} The image shows monitor {number} afterwards.", [screen.encode(image)]
+
+    def _act(self, args):
+        """One action, without looking at what comes of it."""
+        action, text = str(args["action"]), str(args.get("text") or "")
+        if action == "open":
+            return self._open(text or str(args.get("name") or ""))
+        if action == "front":
+            return self._bring(str(args.get("window") or text))
+        if action in ("click_name", "fill"):
+            return self._named(args)[0]
+        point = None
+        if action not in ("type", "key") or "x" in args or "y" in args:
+            missing = [k for k in ("monitor", "x", "y") if k not in args]
+            if missing:
+                raise ToolError(f"Missing arguments: {', '.join(missing)}")
+        elif args.get("window"):
+            try:
+                self.used = windows.named(str(args["window"]))
+            except ValueError as error:
+                raise ToolError(str(error)) from None
+        elif not self.used:
+            raise ToolError("Say where with monitor, x and y, or bring the window to the front first")
+        try:
+            if "x" in args:
+                point = control.real_point(screen.monitors(), int(args["monitor"]), int(args["x"]), int(args["y"]))
+            what = action, point, text, args.get("amount", 0)
+            if args.get("borrow") and not point:
+                control.keyboard(action, text)
+            elif args.get("borrow"):
+                self._aim(*point)
+                control.perform(*what)
+            elif point:
+                self.used, self.touched = hands.perform(*what, show=self._aim), point
+            else:
+                hands.perform(*what, window=self.used)
+        except hands.NeedsMouse as refused:
+            raise ToolError(f"{refused}. Repeat it with borrow=true if it is worth asking the user") from None
+        except (ValueError, OSError) as error:
+            raise ToolError(str(error)) from None
+        return "Done."
 
     def _open(self, what):
         what = what.strip()
@@ -850,6 +951,7 @@ class Toolbox:
             what, window = app[0], launch(app)
         if not window:
             raise ToolError(f"{what} was opened, but no window of it came to the front. " + self._windows())
+        self.used, self.touched = window, None
         return f"Opened: {windows.place(window)}."
 
     def _bring(self, title):
@@ -859,6 +961,7 @@ class Toolbox:
             raise ToolError(str(error)) from None
         if not windows.front(window):
             raise ToolError("Windows did not let it come to the front (it may be running as administrator)")
+        self.used, self.touched = window, None
         return f"{windows.place(window)}."
 
     @staticmethod
@@ -890,8 +993,12 @@ class Toolbox:
                     raise ToolError("fill needs name, the text field as the controls action lists it, and text")
                 target = uia.find(items, str(args["name"]), args.get("amount") or None)
                 self._aim(target["x"], target["y"])
-                if not uia.fill(hwnd, target, str(args["text"])):
+                self.used, self.touched = hwnd, (target["x"], target["y"])
+                text = str(args["text"])
+                if not uia.fill(hwnd, target, text.removesuffix("\n")):
                     raise ToolError("That field does not accept it: click it and use type")
+                if text.endswith("\n"):
+                    hands.perform("key", self.touched, "enter")
                 hands.stay(before, hwnd)
                 return f"\"{target['name']}\" now holds the text.", []
             wanted = args.get("text") or args.get("name")  # models put it in either
@@ -906,14 +1013,10 @@ class Toolbox:
                     raise ToolError("That control can only be used with the mouse: bring its window to the front with the front action")
                 hands.perform("click", (target["x"], target["y"]))
             hands.stay(before, hwnd)
-        except control.Stopped as stop:
-            if self.cancel:
-                self.cancel.set()
-            raise ToolError(str(stop)) from None
+            self.used, self.touched = hwnd, (target["x"], target["y"])
         except (ValueError, OSError) as error:
             raise ToolError(str(error)) from None
-        time.sleep(0.5)
-        return f"Clicked {target['type']} \"{target['name']}\". Take a screenshot or list the controls to check.", []
+        return f"Clicked {target['type']} \"{target['name']}\".", []
 
     def _aim(self, x, y):
         """Let the user see where the pointer is going."""

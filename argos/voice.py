@@ -232,7 +232,7 @@ class Voice:
         except OSError:
             microphones, speakers = [], []
         return {**self.live(), "settings": settings, "installed": speech.installed(), "models": self.download.status(),
-                "microphones": microphones, "speakers": speakers, "voices": 10, "own_voice": own_voice.exists(self.home, self.download.folder),
+                "microphones": microphones, "speakers": speakers, "voices": 10, "line": self.calls.ready() if self.settings["calls"] != "off" else None, "own_voice": own_voice.exists(self.home, self.download.folder),
                 "known": self._profile() is not None, "shortcut_error": self.hotkey_error,
                 "reminders": self.app.reminders.list(), "language": settings["language"] or windows_language()}
 
@@ -319,9 +319,10 @@ class Voice:
 
     def save(self, body):
         settings = self.settings
-        for key in ("wake", "only_me", "overlay", "follow_up"):
+        for key in ("wake", "only_me", "overlay", "captured", "call_aloud", "follow_up"):
             if key in body:
                 settings[key] = body[key] is True
+        self.app.overlay.capture(settings["captured"])
         for key in ("microphone", "speaker"):
             if key in body:
                 settings[key] = str(body[key])[:100]

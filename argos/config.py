@@ -60,11 +60,13 @@ DEFAULTS = {
         "only_me": False,
         "conversation": False,  # voice mode, with no button; the name is needed only with "wake"
         "overlay": True,  # the small companion on the screen
+        "captured": False,  # whether captures and streams show what is drawn on the screen
         "calls": "off",  # of Discord and WhatsApp: off, ask before answering, or auto
         "call_wait": 8,  # seconds left for the user to answer first
         "call_device": "",  # where it speaks: the other end is the microphone of the call. Empty: found by itself
         "call_name": "",  # who it answers for
         "call_notes": "",  # what it may say, or has to ask
+        "call_aloud": True,  # whether the user hears the calls that sound in a silent speaker
         "call_voice": "",  # "mine": the user's own, from my-voice.wav. Empty: the usual one
     },
     "vision": {

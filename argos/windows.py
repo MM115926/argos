@@ -148,10 +148,14 @@ def browse(url):
     return arrives(before, url)
 
 
-def place(window):
-    """Its title and the monitor it is on, to tell the model where to look."""
+def monitor(window):
+    """Number of the monitor it is on."""
     user32, rect = control._user32(), wintypes.RECT()
     with control._real_pixels(user32):
         user32.GetWindowRect(wintypes.HWND(window), ctypes.byref(rect))
-    number = screen.holding((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
-    return f"\"{control._title(user32, window)[:80]}\" is in front, on monitor {number}"
+    return screen.holding((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
+
+
+def place(window):
+    """Its title and the monitor it is on, to tell the model where to look."""
+    return f"\"{control._title(control._user32(), window)[:80]}\" is in front, on monitor {monitor(window)}"

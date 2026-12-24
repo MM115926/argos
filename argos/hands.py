@@ -13,6 +13,9 @@ from . import control, uia, windows
 
 # Plain text fields of Windows: what is typed goes where their caret is
 FIELDS = ("edit", "richedit", "scintilla", "windowsforms10.edit", "windowsforms10.richedit")
+# Pages, also inside other programs: text put in them by UI Automation goes unnoticed by many editors
+PAGES = ("chrome_", "mozillawindowclass")
+_ENTER, _SHIFT = 0x0D, 0x10
 _MOVE, _LEFT, _RIGHT, _WHEEL = 0x200, (0x201, 0x202, 0x203, 1), (0x204, 0x205, 0x206, 2), 0x20A
 _KEYDOWN, _KEYUP, _CHAR = 0x100, 0x101, 0x102
 _MODIFIERS = {0x10, 0x11, 0x12, 0x5B}
@@ -110,29 +113,44 @@ def _press(user32, window, codes):
 
 
 def _type(user32, window, point, text):
+    """The line break at the end is the Enter key, which sends or accepts; those inside only start a new line."""
+    text = text.replace("\r\n", "\n")
+    text, enter = text.removesuffix("\n"), text.endswith("\n")
     target, _ = _focus(user32, window)
     plain = next((w for w in (window, target) if _class(user32, w).startswith(FIELDS)), None)
-    if not plain and uia.write(*point, text):
-        return
-    encoded = text.replace("\r\n", "\n").replace("\n", "\r").encode("utf-16-le")
-    for at in range(0, len(encoded), 2):
-        _post(user32, plain or target, _CHAR, int.from_bytes(encoded[at:at + 2], "little"), 1)
-        if at % 64 == 62:
-            time.sleep(0.005)  # a queue holds 10,000 messages: it must not fill up
+    page = any(_class(user32, w).startswith(PAGES) for w in (window, target))
+    if text and (plain or page or not point or not uia.write(*point, text)):
+        for number, line in enumerate(text.split("\n") if page else [text.replace("\n", "\r")]):
+            if number:
+                _press(user32, window, [_SHIFT, _ENTER])  # Enter alone would send half a message
+            encoded = line.encode("utf-16-le")
+            for at in range(0, len(encoded), 2):
+                _post(user32, plain or target, _CHAR, int.from_bytes(encoded[at:at + 2], "little"), 1)
+                if at % 64 == 62:
+                    time.sleep(0.005)  # a queue holds 10,000 messages: it must not fill up
+    if enter:
+        time.sleep(0.08)  # the program takes the text in first
+        _press(user32, window, [_ENTER])
 
 
-def perform(action, point, text="", amount=0, show=None):
-    """One action at a point in real pixels. show(x, y) takes Argos' pointer there and returns when it
-    has arrived. Esc twice stops it."""
+def perform(action, point, text="", amount=0, show=None, window=None):
+    """One action at a point in real pixels; without it, type and key go where the caret of window is. show(x, y)
+    takes Argos' pointer there and returns when it has arrived. Esc twice stops it. Returns the window it used."""
     if action not in control.ACTIONS:
         raise ValueError(f"action must be one of: {', '.join(control.ACTIONS)}")
     codes = control.parse_keys(text) if action == "key" else []
     if action == "type" and not text:
         raise ValueError("type needs text")
+    if not point and (action not in ("type", "key") or not window):
+        raise ValueError(f"{action} needs a place")
     user32 = control._user32()
     with control._real_pixels(user32), watching() as guard:
-        before, window = user32.GetForegroundWindow(), _under(user32, point)
-        if show:
+        before = user32.GetForegroundWindow()
+        if point:
+            window = _under(user32, point)
+        else:
+            control._guard(user32, window)
+        if show and point:
             show(*point)
             window = _under(user32, point)  # it may have changed meanwhile
         guard.check()
@@ -143,13 +161,16 @@ def perform(action, point, text="", amount=0, show=None):
         elif action == "double_click":
             _click(user32, window, point, _LEFT, double=True)
         elif action in ("click", "type", "key"):
-            if not uia.touch(*point):
-                _click(user32, window, point, _LEFT)
+            if point:
+                if not uia.touch(*point):
+                    _click(user32, window, point, _LEFT)
+                guard.wait(0.1)
             if action != "click":
-                guard.wait(0.2)
                 _type(user32, window, point, text) if action == "type" else _press(user32, window, codes)
-        stay(before, windows.root(window))
-        guard.wait(0.4)
+        used = windows.root(window)
+        stay(before, used)
+        guard.check()
+    return used
 
 
 @contextmanager

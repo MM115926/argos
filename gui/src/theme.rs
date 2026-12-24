@@ -50,6 +50,10 @@ pub mod icon {
     pub const BOLT: &str = "\u{E945}";
     pub const MIC: &str = "\u{E720}";
     pub const COPY: &str = "\u{E8C8}";
+    pub const CALL: &str = "\u{E717}";
+    pub const PHONE: &str = "\u{E8EA}";
+    pub const LINK: &str = "\u{E71B}";
+    pub const LOOKS: &str = "\u{E790}";
 }
 
 pub fn install(ctx: &egui::Context) {

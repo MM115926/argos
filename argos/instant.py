@@ -169,7 +169,7 @@ class Instant:
         ctypes.windll.user32.LockWorkStation()
 
     def _screenshot(self, values, say):
-        self.save_picture(screen.grab(0, screen.monitors()))
+        self.save_picture(screen.grab(0, screen.monitors(), drawings=True))
         return say("done")
 
     def _open(self, values, say):

@@ -47,7 +47,8 @@ def real_point(found, monitor, x, y):
     scale = max(max(right - left, bottom - top) / screen.MAX_SIDE, 1)
     point = (left + round(x * scale), top + round(y * scale))
     if not (left <= point[0] < right and top <= point[1] < bottom):
-        raise ValueError("That point is outside the monitor's screenshot")
+        raise ValueError(f"That point is outside the screenshot of monitor {monitor}, which is {round((right - left) / scale)}x"
+                         f"{round((bottom - top) / scale)}. One of all the monitors does not serve for clicks")
     return point
 
 

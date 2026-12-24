@@ -6,15 +6,19 @@ from unittest import mock
 
 import numpy as np
 
-from argos import calls, ears, own_voice, sound
+from argos import calls, ears, own_voice, route, sound
 from tests.test_voice import Voiced, until
 
 SPEAKERS = ["Speaker", "CABLE Input (VB-Audio Virtual C"]
+DEVICES = ({"Speaker (Card)": "s1", "CABLE Input (VB-Audio Virtual Cable)": "s2", "Speakers (Steam Streaming Speakers)": "s3"},
+           {"Microphone (Card)": "m1", "CABLE Output (VB-Audio Virtual Cable)": "m2"})
 
 
 class Calls(Voiced):
     def setUp(self):
         self.used, self.loud, self.shown, self.pressed = False, 0.0, True, []
+        self.heard, self.played, self.changed = ["CABLE Output (VB-Audio Virtual Cable)"], [], []
+        self.patch(mock.patch.object(route, "change", lambda pids, flow, device: self.changed.append((flow, device)) or "before"))
 
         def press(window, names):
             self.pressed.append(names[0])
@@ -23,6 +27,9 @@ class Calls(Voiced):
 
         for name, fake in (("on_microphone", lambda top, running: self.used),
                            ("sounding", lambda top, running: self.loud),
+                           ("microphones", lambda top, running: self.heard),
+                           ("speakers", lambda top, running: self.played),
+                           ("devices", lambda flow: DEVICES[flow]), ("default_speaker", lambda: "Speaker (Card)"),
                            ("processes", lambda: {7: (1, "discord.exe")})):
             self.patch(mock.patch.object(calls.appsound, name, fake))
         self.patch(mock.patch.object(calls.uia, "shows", lambda window, *names: self.shown))
@@ -61,12 +68,16 @@ class Calls(Voiced):
         self.assertEqual(self.pressed, [])
         self.voice._answer(True)
         until(lambda: self.orders("dial"))
-        self.assertEqual(self.orders("dial"), [(7, SPEAKERS[1], None)])
+        self.assertEqual(self.orders("dial"), [(7, SPEAKERS[1], None, None)])
         self.voice._event("call_open")
         until(lambda: self.orders("call_say"))
         greeting = self.orders("call_say")[0][1]
         self.assertTrue("AI" in greeting and "Ada" in greeting)
         self.assertFalse(self.voice.microphone)  # what the user says to the caller is not for Argos
+        self.assertEqual(self.changed, [(1, "m2")])  # its microphone, before picking up; its speaker stays
+        self.used = False
+        self.calls.finish(False)
+        self.assertEqual(self.changed[1:], [(0, ""), (1, "before")])
 
     def whatsapp(self, windows, slow=()):
         """WhatsApp with these windows: {number: whether it has the buttons of a call}."""
@@ -101,25 +112,62 @@ class Calls(Voiced):
         self.calls.look()
         self.assertIsNone(self.calls.ringing)
 
-    def test_whatsapp_is_heard_through_a_cable_of_its_own(self):
-        microphones = ["Microphone", "CABLE Output (VB-Audio Virtual "]
-        with mock.patch.object(sound, "devices", lambda flow: microphones):
-            self.assertIsNone(self.calls.cable("discord", "CABLE Input (VB-Audio Virtual C"))
-            self.assertEqual(self.calls.cable("whatsapp", "Voicemeeter Input (VB-Audio Voi"), microphones[1])
-            with self.assertRaises(ValueError):  # the cable Argos speaks into would give it back its own voice
-                self.calls.cable("whatsapp", "CABLE Input (VB-Audio Virtual C")
-            microphones.pop()
-            with self.assertRaises(ValueError):
-                self.calls.cable("whatsapp", "Voicemeeter Input (VB-Audio Voi")
+    def join_whatsapp(self):
+        self.patch(mock.patch.object(calls.appsound, "processes", lambda: {9: (1, "whatsapp.root.exe")}))
+        self.connect()
 
-    def test_whatsapp_in_another_speaker_is_told(self):
-        self.calls.program, self.calls.talking = "whatsapp", True
-        self.addCleanup(setattr, self.calls, "talking", False)
-        for name, told in (("CABLE Input (VB-Audio Virtual Cable)", False), ("Headphones", True)):
-            self.voice.error = ""
-            with mock.patch.object(calls.appsound, "speakers", lambda top, running: [name]):
-                self.calls._check_cable()
-            self.assertEqual("CABLE Input" in self.voice.error, told)
+    def test_whatsapp_is_connected_by_itself_and_heard_in_a_silent_speaker(self):
+        self.played = ["Speakers (Steam Streaming Speakers)"]
+        self.join_whatsapp()
+        self.assertEqual(self.changed, [(0, "s3"), (1, "m2")])
+        # Heard there, spoken into the cable, and passed on to the speaker of the user
+        self.assertEqual(self.orders("dial"), [(9, SPEAKERS[1], "s3", "")])
+        self.assertEqual(self.orders("tune"), [(9, SPEAKERS[1], "s3", "")])
+        self.assertTrue(self.calls.ready()["ok"])
+
+    def test_the_user_goes_on_with_the_call_through_the_cable(self):
+        self.played = ["Speakers (Steam Streaming Speakers)"]
+        self.join_whatsapp()
+        self.calls.order("leave")
+        self.assertEqual((len(self.orders("bridge")), self.orders("hang"), len(self.changed)), (1, [], 2))
+        self.used, self.calls.seen = False, 0.0  # they hang up
+        self.calls.look()
+        self.calls.look()
+        self.assertEqual((len(self.orders("hang")), self.changed[2:]), (1, [(0, "before"), (1, "before")]))
+
+    def test_a_program_with_devices_of_its_own_choice(self):
+        # The ones it uses are followed if they are cables
+        self.heard, self.played = ["Voicemeeter Out B1 (VB-Audio Voicemeeter VAIO)"], ["CABLE Input (VB-Audio Virtual Cable)"]
+        with mock.patch.object(sound, "devices", return_value=[*SPEAKERS, "Voicemeeter Input (VB-Audio Voi"]):
+            self.join_whatsapp()
+            self.assertEqual(self.orders("tune")[0][1:3], ("Voicemeeter Input (VB-Audio Voi", "s2"))
+            # and otherwise the user is told
+            for heard, played, told in ((["Microphone (Card)"], self.played, "cannot hear Argos"),
+                                        (["CABLE Output (VB)"], ["Speaker (Card)"], "cannot hear the caller")):
+                self.heard, self.played, self.voice.error = heard, played, ""
+                self.calls._check_devices()
+                self.assertIn(told, self.voice.error)
+        self.assertEqual(len(self.orders("tune")), 1)
+
+    def test_the_devices_are_given_back_after_a_sudden_end(self):
+        path = self.config.home / "call-devices.json"
+        route.Routes(path).connect("discord", [7], None, "m2")
+        again = route.Routes(path)
+        self.assertEqual(again.kept, {"discord": ["", "before"]})
+        self.calls.routes = again
+        self.calls.look()
+        self.assertEqual(self.changed[1:], [(0, ""), (1, "before")])
+        self.assertFalse(path.exists())
+
+    def test_the_speaker_to_hear_a_call_is_not_the_cable_argos_speaks_into(self):
+        names = ["Speaker", "CABLE In 16ch (VB-Audio Virtual Cable)", "CABLE Input (VB-Audio Virtual Cable)"]
+        self.assertIsNone(route.silent(names, "CABLE Input (VB-Audio Virtual C"))
+        self.assertEqual(route.silent(names, "Voicemeeter Input (VB-Audio Voi"), names[2])
+        with self.assertRaises(ValueError):
+            self.calls.silent("whatsapp", "CABLE Input (VB-Audio Virtual C", names)
+        self.assertIsNone(self.calls.silent("discord", "CABLE Input (VB-Audio Virtual C", names))
+        self.voice.settings["speaker"] = SPEAKERS[1]
+        self.assertIsNone(self.calls._aloud("s3"))  # the caller would hear themselves
 
     def test_whatsapp_a_second_call_does_not_interrupt_the_one_of_the_user(self):
         windows = {1: False}

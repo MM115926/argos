@@ -352,12 +352,95 @@
 
 <dialog id="settings">
   <div class="panel-head"><h2>Settings</h2><button type="button" id="settings-close" class="icon-button" title="Close"><svg class="icon"><use href="#i-x"/></svg></button></div>
-  <h3>General</h3>
+  <div class="pages">
+    <nav aria-label="Sections of Settings">
+      <input type="search" id="settings-search" placeholder="Search settings" aria-label="Search settings">
+      <button type="button" data-go="general">General</button>
+      <button type="button" data-go="assistant">Assistant</button>
+      <button type="button" data-go="voice">Voice</button>
+      <button type="button" data-go="calls">Calls</button>
+      <button type="button" data-go="appearance">Appearance</button>
+      <button type="button" data-go="phone">Phone</button>
+      <button type="button" data-go="connections">Connections</button>
+    </nav>
+    <div id="settings-body">
+    <section data-page="general">
+      <h3 class="page-name">General</h3><p class="page-about">How Argos starts and where it keeps its things</p>
   <label class="toggle"><span><strong>Start with Windows</strong><small>Launch Argos when you sign in</small></span><input type="checkbox" data-app="start_with_windows"><i></i></label>
   <label class="toggle"><span><strong>Start silently</strong><small>At sign-in, stay in the background without a window</small></span><input type="checkbox" data-app="start_minimized"><i></i></label>
   <label class="toggle"><span><strong>Keep running when closed</strong><small>Reopening is instant; models stay loaded</small></span><input type="checkbox" data-app="keep_running"><i></i></label>
+  <label class="toggle"><span><strong>Enter sends</strong><small>Otherwise Ctrl+Enter sends</small></span><input type="checkbox" data-app="enter_sends"><i></i></label>
+  <h4>This computer</h4>
   <div class="setting"><span><strong>Desktop shortcut</strong><small>Opens Argos without any console</small></span><button type="button" id="make-shortcut" class="ghost">Create</button></div>
-  <h3>Phone</h3>
+  <div class="setting"><span><strong>Data folder</strong><small id="data-folder"></small></span><button type="button" id="open-folder" class="ghost">Open</button></div>
+  <div class="setting"><span><strong>Quit Argos</strong><small id="version"></small></span><button type="button" id="quit" class="ghost danger">Quit</button></div>
+    </section>
+    <section data-page="assistant">
+      <h3 class="page-name">Assistant</h3><p class="page-about">The model, its limits and what it remembers</p>
+  <div class="setting"><span><strong>Maximum steps</strong><small>Tool rounds before the agent pauses; 0 = no limit</small></span><input type="number" data-app="step_limit" min="0" max="100000" aria-label="Maximum steps"></div>
+  <div class="setting"><span><strong>Backup model</strong><small>Goes on with the answer when the chosen model cannot be reached</small></span><select id="fallback" aria-label="Backup model"></select></div>
+  <label class="toggle"><span><strong>Hide secrets from cloud models</strong><small>API keys, tokens, private keys and card numbers are masked before they leave this PC; files still get the real value</small></span><input type="checkbox" data-app="hide_secrets"><i></i></label>
+  <h4>What it knows about you</h4>
+  <div class="setting"><span><strong>Custom instructions</strong><small data-md-size="instructions"></small></span><button type="button" class="ghost" data-md="instructions">Open</button></div>
+  <div class="setting"><span><strong>Memory</strong><small data-md-size="global"></small></span><button type="button" class="ghost" data-md="global">Open</button></div>
+  <div class="setting"><span><strong>Memory of this chat</strong><small data-md-size="chat"></small></span><button type="button" class="ghost" data-md="chat">Open</button></div>
+  <div id="rules" class="custom" hidden><span><strong>Always allowed</strong><small>Given with "Always allow" in a permission request, for every chat</small></span><ul id="rule-list"></ul></div>
+    </section>
+    <section data-page="voice">
+      <h3 class="page-name">Voice</h3><p class="page-about">Talking with Argos</p>
+  <label class="toggle"><span><strong>Talk with Argos</strong><small id="voice-about">Everything is recognized and spoken on this PC, without the GPU</small></span><input type="checkbox" id="voice-on"><i></i></label>
+  <div id="voice-get" class="setting" hidden><span><strong>Voice models</strong><small id="voice-progress"></small></span><button type="button" id="voice-download" class="ghost">Download</button></div>
+  <div id="voice-options" hidden>
+  <h4>Conversation</h4>
+  <label class="toggle"><span><strong>Listen for its name</strong><small>Say "Argos" and what you need, also in voice mode. Off: voice mode answers everything</small></span><input type="checkbox" data-voice="wake"><i></i></label>
+  <label class="toggle"><span><strong>Keep the conversation open</strong><small>After answering it listens a few seconds without its name</small></span><input type="checkbox" data-voice="follow_up"><i></i></label>
+  <div class="setting"><span><strong>Read replies aloud</strong></span><select data-voice="speak" aria-label="Read replies aloud"><option value="voice">When I ask by voice</option><option value="always">Always</option><option value="never">Never</option></select></div>
+  <div class="setting"><span><strong>Shortcut</strong><small id="voice-shortcut">Tap it to be heard once, hold it to talk</small></span><input data-voice="shortcut" spellcheck="false" aria-label="Shortcut"></div>
+  <h4>Its voice</h4>
+  <div class="setting"><span><strong>Voice</strong></span><select data-voice="voice" aria-label="Voice"></select><button type="button" id="voice-test" class="ghost">Listen</button></div>
+  <div class="setting"><span><strong>Language of the voice</strong></span><select data-voice="language" aria-label="Language of the voice"></select></div>
+  <div class="setting"><span><strong>Speed</strong></span><input type="range" data-voice="speed" min="0.7" max="1.6" step="0.05" aria-label="Speed"></div>
+  <h4>Microphone and speaker</h4>
+  <div class="setting"><span><strong>Microphone</strong></span><select data-voice="microphone" aria-label="Microphone"></select></div>
+  <div class="setting"><span><strong>Speaker</strong></span><select data-voice="speaker" aria-label="Speaker"></select></div>
+  <h4>Your voice</h4>
+  <label class="toggle"><span><strong>Only my voice</strong><small id="voice-known">Others are ignored. It learns yours from four sentences</small></span><input type="checkbox" data-voice="only_me"><i></i></label>
+  <div class="setting"><span><strong>Your voice</strong><small id="voice-enrolling">Say four normal sentences, one after another</small></span><button type="button" id="voice-enroll" class="ghost">Teach</button><button type="button" id="voice-forget" class="ghost">Forget</button></div>
+  <div class="setting"><span><strong>Dictation</strong><small>Types what you say in the window in front, until you say stop</small></span><button type="button" id="voice-dictate" class="ghost">Start</button></div>
+  </div>
+  <div id="reminders" class="custom" hidden><span><strong>Reminders</strong></span><ul id="reminder-list"></ul></div>
+    </section>
+    <section data-page="calls">
+      <h3 class="page-name">Calls</h3><p class="page-about">Argos answers Discord and WhatsApp for you</p>
+  <div id="call-voice-off" class="setting" hidden><span><strong>Calls need the voice of Argos</strong></span><button type="button" id="call-voice-on" class="ghost">Turn on the voice</button></div>
+  <div id="call-choice">
+  <div class="setting"><span><strong>Discord and WhatsApp calls</strong><small>Argos talks with whoever calls, with the chosen model and without access to your PC. It says it is an AI</small></span><select data-voice="calls" aria-label="Discord and WhatsApp calls"><option value="off">Leave them alone</option><option value="ask">Ask me first</option><option value="auto">Answer by itself</option></select></div>
+  <div id="call-options" hidden>
+  <p id="call-line" class="page-about"></p>
+  <div class="setting"><span><strong>Current call</strong><small>Hand Argos the call you are in</small></span><button type="button" data-call="join" class="ghost">Let Argos talk</button></div>
+  <h4>What Argos says</h4>
+  <div class="setting"><span><strong>Wait before answering</strong><small>Seconds for you to answer first</small></span><input type="number" data-voice="call_wait" min="0" max="30" aria-label="Wait before answering"></div>
+  <div class="setting"><span><strong>Answers for</strong><small>Your name, as the caller will hear it</small></span><input data-voice="call_name" maxlength="80" aria-label="Answers for"></div>
+  <div class="setting"><span><strong>What to say or ask</strong><small>The caller may get to hear anything written here</small></span><textarea data-voice="call_notes" rows="3" maxlength="4000" aria-label="What to say or ask"></textarea></div>
+  <div class="setting" id="call-voice" hidden><span><strong>Voice in calls</strong><small>With yours it still says that it is an AI</small></span><select data-voice="call_voice" aria-label="Voice in calls"><option value="">The usual one</option><option value="mine">My voice</option></select></div>
+  <h4>Sound</h4>
+  <label class="toggle"><span><strong>Let me hear the call</strong><small>Also when WhatsApp sounds where only Argos can hear it</small></span><input type="checkbox" data-voice="call_aloud"><i></i></label>
+  <div class="setting"><span><strong>Speaks through</strong><small>The virtual cable that reaches the call</small></span><select data-voice="call_device" aria-label="Speaks through"></select></div>
+  </div>
+  </div>
+    </section>
+    <section data-page="appearance">
+      <h3 class="page-name">Appearance</h3><p class="page-about">The window and what is drawn on the screen</p>
+  <div class="setting"><span><strong>Animations</strong><small>Lower them while the GPU is busy elsewhere</small></span>
+    <select data-app="animations" aria-label="Animations"><option value="full">Full</option><option value="calm">Calm</option><option value="off">Off</option></select></div>
+  <div class="setting"><span><strong>Reactivity</strong><small>How much the particles follow the voices</small></span><input type="range" data-app="reactivity" min="0" max="100" step="5" aria-label="Reactivity"></div>
+  <label class="toggle"><span><strong>Open tool cards</strong><small>Show code, output and images without clicking</small></span><input type="checkbox" data-app="open_tools"><i></i></label>
+  <h4>On the screen</h4>
+  <label class="toggle"><span><strong>Companion on the screen</strong><small>Follows your voice and shows where it is going to click</small></span><input type="checkbox" data-voice="overlay"><i></i></label>
+  <label class="toggle"><span><strong>Show the drawings in captures</strong><small>Screenshots, recordings and streams include what Argos draws on the screen</small></span><input type="checkbox" data-voice="captured"><i></i></label>
+    </section>
+    <section data-page="phone">
+      <h3 class="page-name">Phone</h3><p class="page-about">Argos from your phone</p>
   <label class="toggle"><span><strong>Access from your phone</strong><small>Tailscale or the same Wi-Fi, while Argos is open. Whoever scans the code controls the agent</small></span><input type="checkbox" id="phone"><i></i></label>
   <div id="phone-info" class="custom" hidden>
     <img id="phone-qr" alt="QR code to open Argos on the phone" width="200" height="200">
@@ -365,57 +448,19 @@
     <small id="phone-how"></small>
     <div><button type="button" id="phone-renew" class="ghost">New code</button></div>
   </div>
-  <h3>Voice</h3>
-  <label class="toggle"><span><strong>Talk with Argos</strong><small id="voice-about">Everything is recognized and spoken on this PC, without the GPU</small></span><input type="checkbox" id="voice-on"><i></i></label>
-  <div id="voice-get" class="setting" hidden><span><strong>Voice models</strong><small id="voice-progress"></small></span><button type="button" id="voice-download" class="ghost">Download</button></div>
-  <div id="voice-options" hidden>
-    <label class="toggle"><span><strong>Listen for its name</strong><small>Say "Argos" and what you need, also in voice mode. Off: voice mode answers everything</small></span><input type="checkbox" data-voice="wake"><i></i></label>
-    <label class="toggle"><span><strong>Keep the conversation open</strong><small>After answering it listens a few seconds without its name</small></span><input type="checkbox" data-voice="follow_up"><i></i></label>
-    <div class="setting"><span><strong>Read replies aloud</strong></span><select data-voice="speak" aria-label="Read replies aloud"><option value="voice">When I ask by voice</option><option value="always">Always</option><option value="never">Never</option></select></div>
-    <div class="setting"><span><strong>Microphone</strong></span><select data-voice="microphone" aria-label="Microphone"></select></div>
-    <div class="setting"><span><strong>Speaker</strong></span><select data-voice="speaker" aria-label="Speaker"></select></div>
-    <div class="setting"><span><strong>Voice</strong></span><select data-voice="voice" aria-label="Voice"></select><button type="button" id="voice-test" class="ghost">Listen</button></div>
-    <div class="setting"><span><strong>Language of the voice</strong></span><select data-voice="language" aria-label="Language of the voice"></select></div>
-    <div class="setting"><span><strong>Speed</strong></span><input type="range" data-voice="speed" min="0.7" max="1.6" step="0.05" aria-label="Speed"></div>
-    <div class="setting"><span><strong>Shortcut</strong><small id="voice-shortcut">Tap it to be heard once, hold it to talk</small></span><input data-voice="shortcut" spellcheck="false" aria-label="Shortcut"></div>
-    <label class="toggle"><span><strong>Only my voice</strong><small id="voice-known">Others are ignored. It learns yours from four sentences</small></span><input type="checkbox" data-voice="only_me"><i></i></label>
-    <div class="setting"><span><strong>Your voice</strong><small id="voice-enrolling">Say four normal sentences, one after another</small></span><button type="button" id="voice-enroll" class="ghost">Teach</button><button type="button" id="voice-forget" class="ghost">Forget</button></div>
-    <div class="setting"><span><strong>Dictation</strong><small>Types what you say in the window in front, until you say stop</small></span><button type="button" id="voice-dictate" class="ghost">Start</button></div>
-    <h3>Calls</h3>
-    <div class="setting"><span><strong>Discord and WhatsApp calls</strong><small>Argos talks with whoever calls, with the chosen model and without access to your PC. It says it is an AI</small></span><select data-voice="calls" aria-label="Discord and WhatsApp calls"><option value="off">Leave them alone</option><option value="ask">Ask me first</option><option value="auto">Answer by itself</option></select></div>
-    <div id="call-options" hidden>
-      <div class="setting"><span><strong>Wait before answering</strong><small>Seconds for you to answer first</small></span><input type="number" data-voice="call_wait" min="0" max="30" aria-label="Wait before answering"></div>
-      <div class="setting"><span><strong>Answers for</strong><small>Your name, as the caller will hear it</small></span><input data-voice="call_name" maxlength="80" aria-label="Answers for"></div>
-      <div class="setting"><span><strong>What to say or ask</strong><small>The caller may get to hear anything written here</small></span><textarea data-voice="call_notes" rows="3" maxlength="4000" aria-label="What to say or ask"></textarea></div>
-      <div class="setting" id="call-voice" hidden><span><strong>Voice in calls</strong><small>With yours it still says that it is an AI</small></span><select data-voice="call_voice" aria-label="Voice in calls"><option value="">The usual one</option><option value="mine">My voice</option></select></div>
-      <div class="setting"><span><strong>Speaks through</strong><small>A virtual cable. Its other end is the microphone chosen in Discord or WhatsApp</small></span><select data-voice="call_device" aria-label="Speaks through"></select></div>
-      <div class="setting"><span><strong>Current call</strong><small>Hand Argos the call you are in</small></span><button type="button" data-call="join" class="ghost">Let Argos talk</button></div>
-    </div>
-  </div>
-  <div id="reminders" class="custom" hidden><span><strong>Reminders</strong></span><ul id="reminder-list"></ul></div>
-  <h3>Interface</h3>
-  <label class="toggle"><span><strong>Companion on the screen</strong><small>Follows your voice and shows where it is going to click</small></span><input type="checkbox" data-voice="overlay"><i></i></label>
-  <div class="setting"><span><strong>Animations</strong><small>Lower them while the GPU is busy elsewhere</small></span>
-    <select data-app="animations" aria-label="Animations"><option value="full">Full</option><option value="calm">Calm</option><option value="off">Off</option></select></div>
-  <div class="setting"><span><strong>Reactivity</strong><small>How much the particles follow the voices</small></span><input type="range" data-app="reactivity" min="0" max="100" step="5" aria-label="Reactivity"></div>
-  <label class="toggle"><span><strong>Open tool cards</strong><small>Show code, output and images without clicking</small></span><input type="checkbox" data-app="open_tools"><i></i></label>
-  <label class="toggle"><span><strong>Enter sends</strong><small>Otherwise Ctrl+Enter sends</small></span><input type="checkbox" data-app="enter_sends"><i></i></label>
-  <h3>Agent</h3>
-  <div class="setting"><span><strong>Maximum steps</strong><small>Tool rounds before the agent pauses; 0 = no limit</small></span><input type="number" data-app="step_limit" min="0" max="100000" aria-label="Maximum steps"></div>
-  <div class="setting"><span><strong>Backup model</strong><small>Goes on with the answer when the chosen model cannot be reached</small></span><select id="fallback" aria-label="Backup model"></select></div>
-  <label class="toggle"><span><strong>Hide secrets from cloud models</strong><small>API keys, tokens, private keys and card numbers are masked before they leave this PC; files still get the real value</small></span><input type="checkbox" data-app="hide_secrets"><i></i></label>
-  <div id="rules" class="custom" hidden><span><strong>Always allowed</strong><small>Given with "Always allow" in a permission request, for every chat</small></span><ul id="rule-list"></ul></div>
-  <div class="setting"><span><strong>Custom instructions</strong><small data-md-size="instructions"></small></span><button type="button" class="ghost" data-md="instructions">Open</button></div>
-  <div class="setting"><span><strong>Memory</strong><small data-md-size="global"></small></span><button type="button" class="ghost" data-md="global">Open</button></div>
-  <div class="setting"><span><strong>Memory of this chat</strong><small data-md-size="chat"></small></span><button type="button" class="ghost" data-md="chat">Open</button></div>
+    </section>
+    <section data-page="connections">
+      <h3 class="page-name">Connections</h3><p class="page-about">Other programs, accounts and your own commands</p>
+  <div class="setting"><span><strong>Hugging Face token</strong><small id="hf-state"></small></span><input type="password" id="hf-token" autocomplete="new-password" aria-label="Hugging Face token"><button type="button" id="hf-save" class="ghost">Save</button></div>
+  <div class="setting n8n"><span><strong>n8n</strong><small id="n8n-state"></small></span><input type="url" id="n8n-url" placeholder="http://localhost:5678" aria-label="n8n address"><input type="password" id="n8n-key" autocomplete="new-password" placeholder="API key" aria-label="n8n API key"><button type="button" id="n8n-save" class="ghost">Save</button></div>
+  <h4>Extend Argos</h4>
   <div class="setting"><span><strong>Commands</strong><small id="commands-info">Saved prompts: type /name. Markdown files; $ARGUMENTS takes what follows the name</small></span><button type="button" id="open-commands" class="ghost">Open folder</button></div>
   <div class="setting"><span><strong>Hooks</strong><small>Your own commands before or after its tools, in hooks.json. Before: exit code 2 stops the call</small></span><button type="button" id="edit-hooks" class="ghost">Edit</button></div>
   <div class="setting"><span><strong>MCP servers</strong><small>Extra tools, listed in mcp.json</small></span><button type="button" id="edit-mcp" class="ghost">Edit</button></div>
-  <div class="setting n8n"><span><strong>n8n</strong><small id="n8n-state"></small></span><input type="url" id="n8n-url" placeholder="http://localhost:5678" aria-label="n8n address"><input type="password" id="n8n-key" autocomplete="new-password" placeholder="API key" aria-label="n8n API key"><button type="button" id="n8n-save" class="ghost">Save</button></div>
-  <div class="setting"><span><strong>Hugging Face token</strong><small id="hf-state"></small></span><input type="password" id="hf-token" autocomplete="new-password" aria-label="Hugging Face token"><button type="button" id="hf-save" class="ghost">Save</button></div>
-  <h3>System</h3>
-  <div class="setting"><span><strong>Data folder</strong><small id="data-folder"></small></span><button type="button" id="open-folder" class="ghost">Open</button></div>
-  <div class="setting"><span><strong>Quit Argos</strong><small id="version"></small></span><button type="button" id="quit" class="ghost danger">Quit</button></div>
+    </section>
+    <p id="settings-none" class="page-about" hidden>Nothing in Settings has those words</p>
+    </div>
+  </div>
 </dialog>
 
 <section id="logs" hidden aria-label="Logs">

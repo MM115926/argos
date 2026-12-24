@@ -12,18 +12,16 @@ import threading
 import time
 from ctypes import wintypes
 
-from . import appsound, providers, sound, uia
+from . import appsound, providers, route, sound, uia
 from .phrases import DEFAULTS, fold
 
 log = logging.getLogger("argos")
 # Name for people and its files
 APPS = {"discord": ("Discord", ("discord.exe",)), "whatsapp": ("WhatsApp", ("whatsapp.root.exe", "whatsapp.exe"))}
 APART = {"whatsapp"}  # shows its calls in a window of their own, and reading its main one takes many seconds
-SHIELDED = {"whatsapp"}  # Windows gives silence to whoever takes the sound of its calls: they need a cable of their own
+SHIELDED = {"whatsapp"}  # Windows gives silence to whoever takes the sound of its calls: they are heard in a silent speaker
 SLOW = 2  # seconds reading a window: it is the main one, and it is not read again
 SHELL = "shellexperiencehost.exe"  # draws the notifications, which is where a hidden app shows its calls
-OWN_CABLES = {"CABLE Output": "CABLE Input", "CABLE-A Output": "CABLE-A Input", "CABLE-B Output": "CABLE-B Input"}
-CABLES = ("Voicemeeter Input", "CABLE Input")  # what comes out of the other end is a microphone
 LOOK = 0.7  # seconds between two looks
 RINGS = 0.6  # seconds sounding before looking for the buttons: a message is shorter
 AGAIN = 3  # seconds between two searches for them
@@ -59,6 +57,8 @@ class Calls:
         self.lock = threading.RLock()
         self.ringing = None  # {"app", "window", "since", "asked"}
         self.program, self.talking = "", False  # the call it is in
+        self.bridging = ""  # the program whose call the user goes on with, through the cable
+        self.routes = route.Routes(self.app.config.home / "call-devices.json")
         self.began = self.answered = self.seen = 0.0
         self.messages, self.answer = [], None
         self.saying = collections.OrderedDict()  # sentences waiting to sound or sounding
@@ -145,7 +145,7 @@ class Calls:
     def _watch(self):
         while not getattr(self.voice, "closed", False):
             time.sleep(LOOK)
-            if self.talking or self.voice.worker and self.voice.ready and self.settings["calls"] != "off":
+            if self.talking or self.bridging or self.routes.kept or self.voice.worker and self.voice.ready and self.settings["calls"] != "off":
                 try:
                     self.look()
                 except Exception:  # the next look may go well
@@ -162,6 +162,15 @@ class Calls:
                 self.finish(False)
             elif now - self.began > LONGEST and not self.ends:
                 self._goodbye()
+            return
+        if self.bridging:
+            if now - self.seen > GONE and not connected(self.bridging):
+                self.bridging = ""
+                self.voice._call("hang")
+            return
+        for program in list(self.routes.kept):  # the call has ended, or Argos was closed during it
+            self._give_back(program)
+        if self.settings["calls"] == "off":
             return
         running = appsound.processes()
         for program, (_, names) in APPS.items():
@@ -273,21 +282,59 @@ class Calls:
             if chosen not in there:
                 raise ValueError(f"The device for calls is missing: {chosen}")
             return chosen
-        found = next((d for cable in CABLES for d in there if d.startswith(cable)), None)
+        found = next((d for cable in route.CABLES for d in there if d.startswith(cable)), None)
         if not found:
-            raise ValueError("To speak in a call Argos needs a virtual cable, such as VB-CABLE or Voicemeeter")
+            raise ValueError("To speak in a call Argos needs a virtual cable, such as VB-CABLE")
         return found
 
-    def cable(self, program, device):
-        """Where the caller is heard, for a program that cannot be heard by itself; not the cable Argos speaks into."""
+    def silent(self, program, device, names):
+        """The speaker where the caller is heard, for a program that cannot be heard by itself; not the cable Argos
+        speaks into, which would give it back its own voice."""
         if program not in SHIELDED:
             return None
-        found = next((d for d in sound.devices("in") for out, into in OWN_CABLES.items()
-                      if d.startswith(out) and not device.startswith(into)), None)
+        found = route.silent(names, device)
         if not found:
-            raise ValueError(f"To hear {APPS[program][0]} Argos needs a virtual cable only for it, such as VB-CABLE, "
-                             "and another one to speak")
+            raise ValueError(f"To hear {APPS[program][0]} Argos needs a speaker that nobody uses, such as Steam Streaming "
+                             "Speakers or a second virtual cable")
         return found
+
+    def ready(self):
+        """For Settings: what the calls go through, or what is missing."""
+        try:
+            device = self.device()
+            there = self.silent("whatsapp", device, appsound.devices(route.SPEAKERS))
+        except (ValueError, OSError) as error:
+            return {"ok": False, "text": str(error)}
+        return {"ok": True, "text": f"It speaks through {_short(device)} and hears WhatsApp in {_short(there)}"}
+
+    def _connect(self, program, device):
+        """Gives the program the microphone and, if it needs it, the speaker of the call. Before it opens them: the
+        microphone is not changed once it is in use. Returns where to hear it."""
+        running = appsound.processes()
+        speakers, end = appsound.devices(route.SPEAKERS), route.pair(device)
+        there = self.silent(program, device, speakers)
+        microphone = next((i for name, i in appsound.devices(route.MICROPHONES).items() if end and name.startswith(end)), None)
+        if microphone:
+            try:
+                self.routes.connect(program, _family(program, running), speakers.get(there), microphone)
+            except OSError as error:  # the user can still choose them in the program
+                log.warning("The devices of %s were not changed: %s", APPS[program][0], error)
+        return speakers.get(there)
+
+    def _give_back(self, program):
+        try:
+            self.routes.restore(program, _family(program, appsound.processes()))
+        except OSError as error:
+            log.warning("%s did not get its sound devices back: %s", APPS.get(program, (program,))[0], error)
+
+    def _aloud(self, there):
+        """The speaker where the user hears a call that sounds in a silent one; None if there is no need or no way."""
+        if not there or not self.settings["call_aloud"]:
+            return None
+        chosen = self.voice.settings["speaker"]
+        name = chosen if chosen in sound.devices("out") else ""
+        # A virtual one could give the caller back what they say
+        return None if any(s in (name or appsound.default_speaker()) for s in route.SILENT) else name
 
     def _answer(self):
         with self.lock:
@@ -297,10 +344,11 @@ class Calls:
         self._asked()
         self.ignored.add(ringing["app"])  # whatever happens, not again for the same call
         device = self.device()  # before picking up: nobody should be left listening to nothing
-        self.cable(ringing["app"], device)
+        there = self._connect(ringing["app"], device)
         if not uia.press_button(ringing["window"], self._names("answer")):
+            self._give_back(ringing["app"])
             raise ValueError("The button to answer is no longer there")
-        self._join(ringing["app"], device)
+        self._join(ringing["app"], device, there)
 
     def _join_open(self):
         """The user is already in a call and hands it over."""
@@ -310,22 +358,22 @@ class Calls:
         program = next((p for p in APPS if connected(p)), None)
         if not program:
             raise ValueError("There is no call open in Discord or WhatsApp")
-        self._join(program, self.device())
+        device = self.device()
+        self._join(program, device, self._connect(program, device))
 
-    def _join(self, program, device):
+    def _join(self, program, device, there):
         top = process(program, appsound.processes())
         if not top:
             raise ValueError(f"{APPS[program][0]} is not running")
-        cable = self.cable(program, device)
         with self.lock:
-            self.program, self.talking, self.ends = program, True, False
+            self.program, self.talking, self.ends, self.bridging = program, True, False, ""
             self.began = self.answered = self.seen = time.monotonic()
             self.messages, self.answer, self.partial = [], None, ""
             self.saying.clear()
         log.info("In a call of %s, speaking into %s", APPS[program][0], device)
         self.voice.hush()
         self.voice._microphone()
-        self.voice._call("dial", top, device, cable)
+        self.voice._call("dial", top, device, there, self._aloud(there))
 
     # -- talking ---------------------------------------------------------------------
     def event(self, kind, *values):
@@ -343,22 +391,37 @@ class Calls:
             while not connected(self.program) and time.monotonic() < until and self.talking:
                 time.sleep(0.2)
             time.sleep(0.8)  # the first sounds after connecting are lost
-            self._check_cable()
+            self._check_devices()
             if self.talking and attempt == self.attempt and not self.messages:
                 self._say(reply("call_hello", name=self.settings["call_name"] or reply("call_nobody")))
 
         threading.Thread(target=greet, daemon=True).start()
 
-    def _check_cable(self):
-        """Whether the program sounds in its cable: with another speaker Argos would talk without hearing."""
-        if self.program not in SHIELDED or not self.talking:
+    def _check_devices(self):
+        """What the program really uses: one with a device of its own choice does not take the ones it was given."""
+        if not self.talking:
             return
-        running = appsound.processes()
-        there = appsound.speakers(process(self.program, running), running)
-        if there and not any(name.startswith(tuple(OWN_CABLES.values())) for name in there):
-            log.warning("The call sounds in %s and not in a cable: the caller is not heard", ", ".join(there))
-            self.voice.error = f"Argos cannot hear the caller: choose CABLE Input as the speaker in {APPS[self.program][0]}"
-            self.voice._touch()
+        program, name, running = self.program, APPS[self.program][0], appsound.processes()
+        top, outs = process(program, running), sound.devices("out")
+        heard, played = appsound.microphones(top, running), appsound.speakers(top, running)
+        log.info("%s uses %s as microphone and %s as speaker", name, ", ".join(heard) or "none", ", ".join(played) or "none")
+        device = next((d for d in outs for m in heard if (route.pair(d) or "\0") in m), None)
+        if heard and not device:
+            return self._wrong(f"The caller cannot hear Argos: choose the default microphone in the settings of {name}")
+        device = device or self.device()
+        if program not in SHIELDED:
+            return self.voice._call("tune", top, device, None, None)
+        there = route.silent(played, device)
+        if played and not there:
+            return self._wrong(f"Argos cannot hear the caller: choose the default speaker in the settings of {name}")
+        speakers = appsound.devices(route.SPEAKERS)
+        there = speakers.get(there or self.silent(program, device, speakers))
+        self.voice._call("tune", top, device, there, self._aloud(there))
+
+    def _wrong(self, reason):
+        log.warning("Call: %s", reason)
+        self.voice.error = reason
+        self.voice._touch()
 
     def _on_lost(self, reason):
         self.voice.error = reason
@@ -495,11 +558,16 @@ class Calls:
             program, messages, seconds = self.program, self.messages, round(time.monotonic() - self.began)
         log.info("Out of the call after %s s: %s turns of the caller, %s of Argos", seconds,
                  *(sum(m["role"] == who for m in messages) for who in ("user", "assistant")))
-        self.voice._call("hang")
         self.ignored.discard(program)
         self.loud.pop(program, None)
         if hang and connected(program) and not self._put_down(program):
             self.voice.error = f"Argos is out of the call but could not end it: do it in {APPS[program][0]}"
+        if not hang and program in self.routes.kept and connected(program):
+            self.bridging, self.seen = program, time.monotonic()
+            self.voice._call("bridge")
+        else:
+            self.voice._call("hang")
+            self._give_back(program)
         self.voice._microphone()
         self.voice._touch()
         threading.Thread(target=self._keep, args=(program, messages, seconds), daemon=True).start()
@@ -543,6 +611,15 @@ class Calls:
 def process(program, running):
     """The main process of Discord or WhatsApp, or None."""
     return next((pid for pid in (appsound.root(name, running) for name in APPS[program][1]) if pid), None)
+
+
+def _family(program, running):
+    top = process(program, running)
+    return [pid for pid in running if top and appsound.belongs(pid, top, running)]
+
+
+def _short(name):
+    return name.split(" (VB-Audio")[0] if name else ""
 
 
 def connected(program):

@@ -347,12 +347,20 @@ class Ears:
         self.send("enrolled", (mean / np.linalg.norm(mean)).tolist())
 
     # -- a call -----------------------------------------------------------
-    def dial(self, pid, device, cable=None):
+    def dial(self, pid, device, there=None, aloud=None):
         from .line import Line
 
         if not self.line:
             self.line = Line(self)
-        self.line.open(pid, device, cable)
+        self.line.open(pid, device, there, aloud)
+
+    def tune(self, pid, device, there=None, aloud=None):
+        if self.line and self.line.hearing:
+            self.line.tune(pid, device, there, aloud)
+
+    def bridge(self):
+        if self.line and self.line.hearing:
+            self.line.bridge(self.settings.get("microphone", ""))
 
     def hang(self):
         if self.line:

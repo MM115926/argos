@@ -102,6 +102,10 @@ pub struct SettingsDialog {
     /// The Markdown file being edited in a window of its own: which one (MD) and its text
     pub md: Option<(usize, String)>,
     pub step_limit: String,
+    section: usize,
+    /// The section on the screen, to start it from the top when it changes
+    shown: Option<usize>,
+    search: String,
     hf_token: String,
     /// n8n: the address while it is being typed, the key, and the answer of the last check
     n8n_url: Option<String>,
@@ -110,6 +114,17 @@ pub struct SettingsDialog {
     phone_url: String,
     qr: Option<TextureHandle>,
 }
+
+/// The sections of Settings: name, icon and what they are about
+const SECTIONS: [(&str, &str, &str); 7] = [
+    ("General", icon::COG, "How Argos starts and where it keeps its things"),
+    ("Assistant", icon::BOLT, "The model, its limits and what it remembers"),
+    ("Voice", icon::MIC, "Talking with Argos"),
+    ("Calls", icon::CALL, "Argos answers Discord and WhatsApp for you"),
+    ("Appearance", icon::LOOKS, "The window and what is drawn on the screen"),
+    ("Phone", icon::PHONE, "Argos from your phone"),
+    ("Connections", icon::LINK, "Other programs, accounts and your own commands"),
+];
 
 /// The Markdown files of Settings: key, title, what it is, size limit
 const MD: [(&str, &str, &str, usize); 3] = [
@@ -205,8 +220,46 @@ fn field(ui: &mut Ui, label: &str, value: &mut String, hint: &str, password: boo
         .margin(FIELD))
 }
 
+thread_local! {
+    /// What is being looked for in Settings, and the section whose name goes before its first result
+    static SEARCH: std::cell::RefCell<(String, Option<&'static str>)> = const { std::cell::RefCell::new((String::new(), None)) };
+}
+
+pub fn searching() -> bool {
+    SEARCH.with_borrow(|s| !s.0.is_empty())
+}
+
+/// Whether a row of Settings is shown: all of them, unless something else is being looked for.
+pub fn wanted(ui: &mut Ui, title: &str, detail: &str) -> bool {
+    if !searching() {
+        return true;
+    }
+    let row = format!("{title} {detail}").to_lowercase();
+    let section = SEARCH.with_borrow_mut(|(words, section)| {
+        words.split_whitespace().all(|word| row.contains(word)).then(|| section.take())
+    });
+    if let Some(Some(name)) = section {
+        ui.add_space(8.0);
+        caption(ui, name);
+    }
+    section.is_some()
+}
+
+/// The name of some rows that go together.
+pub fn group(ui: &mut Ui, name: &str) {
+    if !searching() {
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(4.0);
+        caption(ui, name);
+    }
+}
+
 /// One row of Settings: a title, its explanation and a control on the right.
 pub fn setting(ui: &mut Ui, title: &str, detail: &str, control: impl FnOnce(&mut Ui)) {
+    if !wanted(ui, title, detail) {
+        return;
+    }
     let width = ui.available_width();
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
@@ -994,30 +1047,91 @@ impl App {
 
     fn draw_settings(&mut self, ctx: &egui::Context) {
         let mut close = false;
-        let height = ctx.screen_rect().height() * 0.92 - 70.0;
-        let escaped = modal(ctx, "settings", 516.0, |ui| {
+        // The same size in every section: the window does not jump from one to another
+        let height = (ctx.screen_rect().height() * 0.92 - 80.0).min(620.0);
+        let escaped = modal(ctx, "settings", 860.0, |ui| {
             close |= head(ui, "Settings");
-            egui::ScrollArea::vertical().id_salt("settings").max_height(height).min_scrolled_height(height).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                self.settings_body(ui);
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(egui::vec2(178.0, height), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.set_min_height(height);
+                    ui.add(egui::TextEdit::singleline(&mut self.settings.search).hint_text("Search settings").margin(FIELD)
+                        .desired_width(f32::INFINITY));
+                    ui.add_space(6.0);
+                    for (i, (name, code, _)) in SECTIONS.iter().enumerate() {
+                        let here = self.settings.search.is_empty() && self.settings.section == i;
+                        if section_button(ui, code, name, here) {
+                            self.settings.section = i;
+                            self.settings.search.clear();
+                        }
+                    }
+                });
+                ui.add_space(14.0);
+                let section = self.settings.section;
+                let place = if self.settings.search.trim().is_empty() { section } else { SECTIONS.len() };
+                let mut area = egui::ScrollArea::vertical().id_salt(("settings", place)).max_height(height).auto_shrink([false, false]);
+                if self.settings.shown.replace(place) != Some(place) {
+                    area = area.vertical_scroll_offset(0.0);  // egui remembers the last one, also after closing the window
+                }
+                area.show(ui, |ui| {
+                    ui.vertical(|ui| {  // it takes the direction of the row it is in
+                        ui.set_width(ui.available_width() - 8.0);
+                        ui.spacing_mut().item_spacing.y = 9.0;
+                        self.settings_body(ui, section);
+                    });
+                });
             });
         });
         if close || (escaped && self.confirm.is_none()) {
             self.settings.open = false;
+            self.settings.shown = None;
+            self.settings.search.clear();
         }
     }
 
-    fn settings_body(&mut self, ui: &mut Ui) {
-        let switch = |app: &mut App, ui: &mut Ui, name: &str, title: &str, detail: &str| {
-            let mut on = app.option(name) == true;
-            if toggle(ui, &mut on, title, detail, ACCENT, false) {
-                app.app_setting(name, json!(on));
-            }
-        };
-        caption(ui, "General");
-        switch(self, ui, "start_with_windows", "Start with Windows", "Launch Argos when you sign in");
-        switch(self, ui, "start_minimized", "Start silently", "At sign-in, stay in the background without a window");
-        switch(self, ui, "keep_running", "Keep running when closed", "Reopening is instant; models stay loaded");
+    fn settings_body(&mut self, ui: &mut Ui, section: usize) {
+        let words = self.settings.search.trim().to_lowercase();
+        if words.is_empty() {
+            let (name, _, about) = SECTIONS[section];
+            ui.label(bold(name, 17.0));
+            ui.label(dim(about));
+            ui.add_space(4.0);
+            return self.settings_section(ui, section);
+        }
+        let mut found = false;
+        for (i, (name, _, _)) in SECTIONS.iter().enumerate() {
+            SEARCH.set((words.clone(), Some(name)));
+            self.settings_section(ui, i);
+            found |= SEARCH.with_borrow(|s| s.1.is_none());
+        }
+        SEARCH.set((String::new(), None));
+        if !found {
+            ui.label(dim("Nothing in Settings has those words"));
+        }
+    }
+
+    fn settings_section(&mut self, ui: &mut Ui, section: usize) {
+        match section {
+            0 => self.general_settings(ui),
+            1 => self.agent_settings(ui),
+            2 => self.voice_settings(ui),
+            3 => self.call_settings(ui),
+            4 => self.looks_settings(ui),
+            5 => self.phone_settings(ui),
+            _ => self.connection_settings(ui),
+        }
+    }
+
+    fn switch(&mut self, ui: &mut Ui, name: &str, title: &str, detail: &str) {
+        let mut on = self.option(name) == true;
+        if wanted(ui, title, detail) && toggle(ui, &mut on, title, detail, ACCENT, false) {
+            self.app_setting(name, json!(on));
+        }
+    }
+
+    fn general_settings(&mut self, ui: &mut Ui) {
+        self.switch(ui, "start_with_windows", "Start with Windows", "Launch Argos when you sign in");
+        self.switch(ui, "start_minimized", "Start silently", "At sign-in, stay in the background without a window");
+        self.switch(ui, "keep_running", "Keep running when closed", "Reopening is instant; models stay loaded");
         setting(ui, "Desktop shortcut", "Opens Argos without any console", |ui| {
             if ghost(ui, "Create").clicked() {
                 self.send_then("/api/system/shortcut", json!({}), |app, data| {
@@ -1025,14 +1139,33 @@ impl App {
                 });
             }
         });
+        self.switch(ui, "enter_sends", "Enter sends", "Otherwise Ctrl+Enter sends");
+        group(ui, "This computer");
+        let folder = text(self.option("data_folder")).to_owned();
+        setting(ui, "Data folder", &folder, |ui| {
+            if ghost(ui, "Open").clicked() {
+                self.send_then("/api/system/folder", json!({}), |_, _| {});
+            }
+        });
+        let version = format!("Version {}", text(self.option("version")));
+        setting(ui, "Quit Argos", &version, |ui| {
+            if danger(ui, "Quit").clicked() {
+                self.settings.open = false;
+                self.confirm = Some(Confirm::new("Quit Argos",
+                    "The agent, the camera and the image model will stop.".into(), "Quit", |app| app.quit()));
+            }
+        });
+    }
 
-        ui.add_space(8.0);
-        caption(ui, "Phone");
+    fn phone_settings(&mut self, ui: &mut Ui) {
         let phone = self.state["phone"].clone();
         let mut running = phone["running"] == true;
-        if toggle(ui, &mut running, "Access from your phone",
-                  "Tailscale or the same Wi-Fi, while Argos is open. Whoever scans the code controls the agent", ACCENT, false) {
+        let about = "Tailscale or the same Wi-Fi, while Argos is open. Whoever scans the code controls the agent";
+        if wanted(ui, "Access from your phone", about) && toggle(ui, &mut running, "Access from your phone", about, ACCENT, false) {
             self.set_phone(running, false);
+        }
+        if searching() {
+            return;
         }
         if phone["running"] == true {
             ui.vertical_centered(|ui| {
@@ -1052,11 +1185,9 @@ impl App {
         } else if !text(&phone["error"]).is_empty() {
             ui.add(egui::Label::new(dim(text(&phone["error"]))).wrap());
         }
+    }
 
-        self.voice_settings(ui);
-
-        ui.add_space(8.0);
-        caption(ui, "Interface");
+    fn looks_settings(&mut self, ui: &mut Ui) {
         setting(ui, "Animations", "Lower them while the GPU is busy elsewhere", |ui| {
             let modes = [("full", "Full"), ("calm", "Calm"), ("off", "Off")];
             let current = text(self.option("animations")).to_owned();
@@ -1078,13 +1209,15 @@ impl App {
                 self.app_setting("reactivity", json!(value));
             }
         });
+        self.switch(ui, "open_tools", "Open tool cards", "Show code, output and images without clicking");
+        group(ui, "On the screen");
         self.voice_switch(ui, "overlay", "Companion on the screen",
                           "Follows your voice and shows where it is going to click");
-        switch(self, ui, "open_tools", "Open tool cards", "Show code, output and images without clicking");
-        switch(self, ui, "enter_sends", "Enter sends", "Otherwise Ctrl+Enter sends");
+        self.voice_switch(ui, "captured", "Show the drawings in captures",
+                          "Screenshots, recordings and streams include what Argos draws on the screen");
+    }
 
-        ui.add_space(8.0);
-        caption(ui, "Agent");
+    fn agent_settings(&mut self, ui: &mut Ui) {
         setting(ui, "Maximum steps", "Tool rounds before the agent pauses; 0 = no limit", |ui| {
             let field = ui.add(egui::TextEdit::singleline(&mut self.settings.step_limit).margin(FIELD).desired_width(80.0));
             if field.lost_focus() {
@@ -1107,11 +1240,21 @@ impl App {
                 }
             });
         });
-        switch(self, ui, "hide_secrets", "Hide secrets from cloud models",
+        self.switch(ui, "hide_secrets", "Hide secrets from cloud models",
                "API keys, tokens, private keys and card numbers are masked before they leave this PC; files still get the real value");
+        group(ui, "What it knows about you");
+        for (i, (_, title, about, _)) in MD.iter().enumerate() {
+            let lines = self.md_text(i).trim().lines().count();
+            let size = match lines { 0 => "empty".to_owned(), 1 => "1 line".to_owned(), n => format!("{n} lines") };
+            setting(ui, title, &format!("{about} · {size}"), |ui| {
+                if ghost(ui, "Open").clicked() {
+                    self.settings.md = Some((i, self.md_text(i)));
+                }
+            });
+        }
         let rules = self.config()["allow_rules"].as_array().cloned().unwrap_or_default();
-        if !rules.is_empty() {
-            ui.label("Always allowed");
+        if !rules.is_empty() && !searching() {
+            group(ui, "Always allowed");
             ui.label(dim("Given with \"Always allow\" in a permission request, for every chat"));
             for (index, rule) in rules.iter().enumerate() {
                 let (tool, matched) = (text(&rule["tool"]), text(&rule["match"]));
@@ -1129,15 +1272,48 @@ impl App {
                 });
             }
         }
-        for (i, (_, title, about, _)) in MD.iter().enumerate() {
-            let lines = self.md_text(i).trim().lines().count();
-            let size = match lines { 0 => "empty".to_owned(), 1 => "1 line".to_owned(), n => format!("{n} lines") };
-            setting(ui, title, &format!("{about} · {size}"), |ui| {
-                if ghost(ui, "Open").clicked() {
-                    self.settings.md = Some((i, self.md_text(i)));
-                }
-            });
-        }
+    }
+
+    fn connection_settings(&mut self, ui: &mut Ui) {
+        let token = if self.config()["has_hf_token"] == true {
+            "Saved. Empty and Save to remove it"
+        } else {
+            "For private or gated models"
+        };
+        setting(ui, "Hugging Face token", token, |ui| {
+            if ghost(ui, "Save").clicked() {
+                let value = std::mem::take(&mut self.settings.hf_token);
+                self.send_then("/api/hub/token", json!({"token": value}), |app, _| app.refresh());
+            }
+            ui.add(egui::TextEdit::singleline(&mut self.settings.hf_token).margin(FIELD).password(true).desired_width(100.0));
+        });
+        let saved_url = text(&self.config()["n8n"]["url"]).to_owned();
+        let state = if !self.settings.n8n_state.is_empty() {
+            self.settings.n8n_state.clone()
+        } else if self.config()["n8n"]["has_key"] == true {
+            "Connected: Argos can build and run your workflows".to_owned()
+        } else {
+            "From n8n → Settings → n8n API".to_owned()
+        };
+        setting(ui, "n8n", "Its address, to let Argos build your workflows", |ui| {
+            let url = self.settings.n8n_url.get_or_insert_with(|| saved_url.clone());
+            ui.add(egui::TextEdit::singleline(url).margin(FIELD).hint_text("http://localhost:5678").desired_width(150.0));
+        });
+        setting(ui, "n8n API key", &state, |ui| {
+            if ghost(ui, "Save").clicked() {
+                let url = self.settings.n8n_url.take().unwrap_or_else(|| saved_url.clone());
+                let key = std::mem::take(&mut self.settings.n8n_key);
+                self.send_then("/api/settings", json!({"n8n": {"url": url, "key": key}}), |app, _| {
+                    app.send_then("/api/n8n/check", json!({}), |app, found| {
+                        app.settings.n8n_state = format!("Connected: {} workflow(s)", found["workflows"]);
+                        app.refresh();
+                    });
+                });
+            }
+            ui.add(egui::TextEdit::singleline(&mut self.settings.n8n_key).margin(FIELD).password(true)
+                .hint_text("API key").desired_width(90.0));
+        });
+        group(ui, "Extend Argos");
         let names: Vec<String> = list(&self.state["commands"]).iter().map(|c| format!("/{}", text(&c["name"]))).collect();
         let about = if names.is_empty() { "Saved prompts: type /name".to_owned() } else { format!("Type {}", names.join(", ")) };
         setting(ui, "Commands", &format!("{about}. Markdown files; $ARGUMENTS takes what follows the name"), |ui| {
@@ -1155,58 +1331,20 @@ impl App {
                 self.send_then("/api/system/mcp", json!({}), |_, _| {});
             }
         });
-        let saved_url = text(&self.config()["n8n"]["url"]).to_owned();
-        let state = if !self.settings.n8n_state.is_empty() {
-            self.settings.n8n_state.clone()
-        } else if self.config()["n8n"]["has_key"] == true {
-            "Connected: Argos can build and run your workflows".to_owned()
-        } else {
-            "Address and API key (n8n → Settings → n8n API) to let Argos build your workflows".to_owned()
-        };
-        setting(ui, "n8n", &state, |ui| {
-            if ghost(ui, "Save").clicked() {
-                let url = self.settings.n8n_url.take().unwrap_or_else(|| saved_url.clone());
-                let key = std::mem::take(&mut self.settings.n8n_key);
-                self.send_then("/api/settings", json!({"n8n": {"url": url, "key": key}}), |app, _| {
-                    app.send_then("/api/n8n/check", json!({}), |app, found| {
-                        app.settings.n8n_state = format!("Connected: {} workflow(s)", found["workflows"]);
-                        app.refresh();
-                    });
-                });
-            }
-            ui.add(egui::TextEdit::singleline(&mut self.settings.n8n_key).margin(FIELD).password(true)
-                .hint_text("API key").desired_width(90.0));
-            let url = self.settings.n8n_url.get_or_insert_with(|| saved_url.clone());
-            ui.add(egui::TextEdit::singleline(url).margin(FIELD).hint_text("http://localhost:5678").desired_width(150.0));
-        });
-        let token = if self.config()["has_hf_token"] == true {
-            "Saved. Empty and Save to remove it"
-        } else {
-            "For private or gated models"
-        };
-        setting(ui, "Hugging Face token", token, |ui| {
-            if ghost(ui, "Save").clicked() {
-                let value = std::mem::take(&mut self.settings.hf_token);
-                self.send_then("/api/hub/token", json!({"token": value}), |app, _| app.refresh());
-            }
-            ui.add(egui::TextEdit::singleline(&mut self.settings.hf_token).margin(FIELD).password(true).desired_width(100.0));
-        });
-
-        ui.add_space(8.0);
-        caption(ui, "System");
-        let folder = text(self.option("data_folder")).to_owned();
-        setting(ui, "Data folder", &folder, |ui| {
-            if ghost(ui, "Open").clicked() {
-                self.send_then("/api/system/folder", json!({}), |_, _| {});
-            }
-        });
-        let version = format!("Version {}", text(self.option("version")));
-        setting(ui, "Quit Argos", &version, |ui| {
-            if danger(ui, "Quit").clicked() {
-                self.settings.open = false;
-                self.confirm = Some(Confirm::new("Quit Argos",
-                    "The agent, the camera and the image model will stop.".into(), "Quit", |app| app.quit()));
-            }
-        });
     }
+}
+
+/// A section in the list of Settings.
+fn section_button(ui: &mut Ui, code: &str, name: &str, here: bool) -> bool {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), Sense::click());
+    if here || response.hovered() {
+        ui.painter().rect_filled(rect, 8.0, if here { soft_fill(ACCENT) } else { RAISED });
+    }
+    let color = if here { ACCENT } else { DIM };
+    let at = rect.left_center();
+    ui.painter().text(at + egui::vec2(20.0, 0.0), egui::Align2::CENTER_CENTER, code,
+                      egui::FontId::new(14.0, egui::FontFamily::Name("icons".into())), color);
+    ui.painter().text(at + egui::vec2(38.0, 0.0), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(13.5),
+                      if here { TEXT } else { SOFT });
+    response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }

@@ -1,14 +1,15 @@
 """What Argos draws over the screen: its companion, which moves with the voice, the place where it is about
 to act and the marks it leaves to guide the user.
 
-The windows let every click through, never take the focus and stay out of screenshots, so neither the
-user nor the model trips over them. They live in their own process: drawing never delays the app."""
+The windows let every click through, never take the focus and stay out of what the model sees, so neither it
+nor the user trips over them. The user chooses whether other captures and streams show them. They live in their own process: drawing never delays the app."""
 import ctypes
 import math
 import multiprocessing
 import os
 import threading
 import time
+from contextlib import contextmanager
 from ctypes import wintypes
 
 COLORS = {"listening": (72, 214, 255), "thinking": (164, 108, 255), "speaking": (255, 184, 76),
@@ -20,7 +21,7 @@ LINGERS = 10  # seconds the drawings stay after the explanation
 TRAVEL = 0.18  # seconds the pointer takes to the beginning of each drawing
 LINGER = 1.2  # the companion waits before it goes: between one turn and the next it must not blink
 TARGET_SECONDS = 0.9
-HAND = (0.25, 0.8, 1800)  # seconds the pointer takes at least and at most, and its speed in pixels a second
+HAND = (0.15, 0.45, 3500)  # seconds the pointer takes at least and at most, and its speed in pixels a second
 HAND_STAYS = 4.0  # after its last move
 BROWSERS = {"chrome.exe", "msedge.exe", "brave.exe", "firefox.exe"}  # the interface may be open in one
 TEXT = 70  # characters of what is heard or said
@@ -39,6 +40,14 @@ class _Bitmap(ctypes.Structure):
 
 class Layer:
     """A picture with transparency floating over everything."""
+
+    captured, all = False, []  # whether captures and streams show them
+
+    @classmethod
+    def capture(cls, on):
+        cls.captured = on
+        for layer in cls.all:
+            layer.user.SetWindowDisplayAffinity(layer.window, 0 if on else 0x11)
 
     def __init__(self):
         self.user, self.gdi = ctypes.WinDLL("user32"), ctypes.WinDLL("gdi32")
@@ -64,7 +73,8 @@ class Layer:
         self.window = self.user.CreateWindowExW(style, "STATIC", "", 0x80000000, 0, 0, 1, 1, None, None, None, None)
         if not self.window:
             raise OSError("The overlay could not be created")
-        self.user.SetWindowDisplayAffinity(self.window, 0x11)  # not in any screenshot
+        self.user.SetWindowDisplayAffinity(self.window, 0 if self.captured else 0x11)
+        self.all.append(self)
         self.shown = False
         self.context, self.bitmap, self.size, self.bits = self.gdi.CreateCompatibleDC(None), None, None, None
 
@@ -99,6 +109,7 @@ class Layer:
             self.shown = False
 
     def close(self):
+        self.all.remove(self)
         self.user.DestroyWindow(self.window)
         if self.bitmap:
             self.gdi.SelectObject(self.context, self.before)
@@ -390,8 +401,9 @@ class Mark:
             self.layer.draw(self.drawing.frame(now), self.drawing.left, self.drawing.top, 255 * light)
 
 
-def serve(pipe):
+def serve(pipe, captured=False):
     """Main function of the overlay process."""
+    Layer.captured = captured
     user = ctypes.WinDLL("user32")
     user.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
     user.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
@@ -425,6 +437,10 @@ def serve(pipe):
                         pointer = pointer or Layer()
                     aim = (*values, now + own_hand.go(*values, now))
                     pipe.send(aim[2] - now)
+                elif kind == "capture":
+                    Layer.capture(values[0])
+                    if values[1]:
+                        pipe.send(0.0)
                 elif kind == "clear":
                     for mark in marks:
                         mark.until = min(mark.until, time.monotonic())
@@ -528,6 +544,7 @@ class Overlay:
 
     def __init__(self):
         self.lock, self.process, self.pipe, self.before = threading.Lock(), None, None, None
+        self.captured = False
         self.steps, self.marked, self.turn = 0, 0.0, 0  # turn: changes when the drawings so far no longer count
 
     def _send(self, *order):
@@ -538,13 +555,36 @@ class Overlay:
                 if not self.process or not self.process.is_alive():
                     context = multiprocessing.get_context("spawn")
                     self.pipe, child = context.Pipe()
-                    self.process = context.Process(target=serve, args=(child,), daemon=True)
+                    self.process = context.Process(target=serve, args=(child, self.captured), daemon=True)
                     self.process.start()
                     child.close()
                 self.pipe.send(order)
                 return True
             except OSError:
                 return False
+
+    def capture(self, on):
+        """Whether captures and streams show the drawings."""
+        if on != self.captured:
+            self.captured = on
+            if self.process:
+                self._send("capture", on, False)
+
+    @contextmanager
+    def unseen(self):
+        """The model never sees them: they would cover what it looks at."""
+        hide = self.captured and self.process and self.process.is_alive()
+        if hide:
+            while self.pipe.poll():
+                self.pipe.recv()
+            if self._send("capture", False, True) and self.pipe.poll(1):
+                self.pipe.recv()
+                time.sleep(0.04)  # the next time Windows paints the screen
+        try:
+            yield
+        finally:
+            if hide:
+                self._send("capture", self.captured, False)
 
     def show(self, turn, level, text):
         """turn is empty to hide the companion."""

@@ -15,6 +15,7 @@ import threading
 import time
 import unittest
 import zipfile
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -1379,7 +1380,8 @@ class ComputerScreenshot(Base):
         with mock.patch("argos.screen.monitors", return_value=[]), mock.patch("argos.screen.grab", return_value=picture), \
                 mock.patch("argos.screen.encode", return_value="picture") as encode, \
                 mock.patch("argos.control.real_point", return_value=(412, 88)), \
-                mock.patch("argos.hands.perform") as act, mock.patch("argos.tools.time.sleep"):
+                mock.patch("argos.screen.settled", return_value=picture), mock.patch("argos.windows.monitor", return_value=1), \
+                mock.patch("argos.hands.perform") as act:
             blind = Toolbox(self.work, self.config.home, self.skills, vision=Eyes(), sees=False)
             text, images = blind.run("computer", dict(args))
             self.assertIn("Save (412, 88)", text)
@@ -1408,7 +1410,9 @@ class ComputerScreenshot(Base):
 
         with mock.patch("argos.uia.foreground", return_value=7), mock.patch("argos.control._guard"), \
                 mock.patch("argos.control._user32"), mock.patch("argos.uia.controls", return_value=items), \
-                mock.patch("argos.hands.perform") as perform, mock.patch("argos.tools.time.sleep"), \
+                mock.patch("argos.hands.perform") as perform, mock.patch("argos.screen.settled"), mock.patch("argos.screen.grab"), \
+                mock.patch("argos.screen.picture"), mock.patch("argos.screen.encode", return_value="picture"), \
+                mock.patch("argos.windows.monitor", return_value=1), \
                 mock.patch("argos.hands.watching"), mock.patch("argos.hands.stay"), \
                 mock.patch("argos.uia.press", return_value=False):
             Agent(self.config, self.skills).run("delete it", [], [].append, ask)
@@ -1515,6 +1519,76 @@ class OwnHands(Base):
         self.user32.SetForegroundWindow.assert_not_called()
         self.assertEqual([m for m in self.sent if m in (0x102, 0x100, 0x101, 0x20A)], [0x20A, 0x102, 0x102, 0x100, 0x101])
 
+    def test_a_line_break_at_the_end_presses_enter_and_those_inside_do_not_send(self):
+        keys, held = [], []
+
+        @contextmanager
+        def down(user32, thread, codes):
+            held.extend(codes)
+            yield
+            held.clear()
+
+        self.user32.PostMessageW.side_effect = lambda window, message, first, second: keys.append((message, getattr(first, "value", first), *held)) or 1
+        with mock.patch.object(self.hands, "_class", return_value="chrome_renderwidgethosthwnd"), \
+                mock.patch.object(self.hands, "_keys_down", down):
+            self.hands.perform("type", (10, 20), "a\nb\n")
+        self.assertEqual([chr(key[1]) for key in keys if key[0] == 0x102], ["a", "b"])
+        self.assertEqual([key[1:] for key in keys if key[0] == 0x100], [(0x0D, 0x10), (0x0D,)])  # a new line with Shift, and Enter by itself
+
+    def test_it_types_where_the_caret_is_without_a_click(self):
+        self.assertEqual(self.hands.perform("type", None, "a", window=9), 9)
+        self.assertEqual([m for m in self.sent if m in (0x102, 0x201)], [0x102])
+        with self.assertRaises(ValueError):
+            self.hands.perform("click", None, window=9)
+
+    def _steps(self, steps, **more):
+        """What the actions of a call were, with the screen simulated."""
+        box = Toolbox(self.work, self.config.home, self.skills, sees=True)
+        box.used = 9
+        with mock.patch("argos.screen.monitors", return_value=[(0, 0, 1920, 1080)]), mock.patch("argos.screen.grab"), \
+                mock.patch("argos.screen.picture"), mock.patch("argos.screen.settled") as seen, \
+                mock.patch("argos.screen.encode", return_value="picture"), mock.patch("argos.windows.monitor", return_value=1), \
+                mock.patch("argos.windows.in_front", return_value=True), \
+                mock.patch("argos.uia.focused", return_value=([], False)), \
+                mock.patch("argos.uia.at", side_effect=lambda x, y: (["Delete"] if x > 500 else ["Chat"], False)), \
+                mock.patch("argos.hands.perform", return_value=9) as act:
+            text, images = box.run("computer", {"action": "steps", "monitor": 1, "steps": steps, **more})
+        return text, images, [call.args[0] for call in act.call_args_list], seen.call_count
+
+    def test_several_steps_go_in_one_call_with_one_picture(self):
+        text, images, done, _ = self._steps([{"action": "click", "x": 20, "y": 30}, {"action": "type", "text": "hello\n"}])
+        self.assertEqual((images, done), (["picture"], ["click", "type"]))
+        self.assertIn("Done", text)
+
+    def test_a_step_that_needs_the_user_stops_the_others(self):
+        text, _, done, _ = self._steps([{"action": "click", "x": 20, "y": 30}, {"action": "click", "x": 900, "y": 30},
+                                        {"action": "key", "text": "enter"}])
+        self.assertEqual(done, ["click"])
+        self.assertIn("Step 2", text)
+        box = Toolbox(self.work, self.config.home, self.skills, sees=True)
+        named = {"action": "steps", "steps": [{"action": "key", "text": "tab"}, {"action": "click_name", "text": "Delete account"}]}
+        self.assertTrue(box.forced("computer", named))  # told beforehand: asked before any of them
+        self.assertIn("2. ", box.preview("computer", named))
+
+    def test_steps_do_not_take_the_users_mouse_nor_other_actions(self):
+        box = Toolbox(self.work, self.config.home, self.skills, sees=True)
+        self.assertNotIn("borrow", box._read_steps({"steps": [{"action": "click", "borrow": True}]})[0])
+        for wrong in ([], "click", [{"action": "steps"}], [{"action": "key"}] * 13):
+            with self.assertRaises(ToolError):
+                box.run("computer", {"action": "steps", "steps": wrong})
+
+    def test_the_picture_waits_for_the_screen_to_settle(self):
+        import numpy
+        from PIL import Image
+
+        from argos import screen
+
+        still, moved = Image.new("RGB", (200, 200)), Image.new("RGB", (200, 200), (200, 200, 200))
+        frames = iter([still, still, moved, moved])
+        with mock.patch("argos.screen._take", side_effect=lambda *a: next(frames)):
+            self.assertIs(screen.settled(1, [], screen.picture(still)), moved)
+        self.assertFalse(screen.differ(numpy.zeros((40, 40, 3)), numpy.zeros((40, 40, 3))))
+
     def test_the_pointer_gets_there_before_the_click(self):
         self.hands.perform("click", (10, 20), show=lambda x, y: self.sent.append((x, y)))
         self.assertEqual(self.sent, [(10, 20), 0x200, 0x201, 0x202])
@@ -1530,8 +1604,8 @@ class OwnHands(Base):
         self.assertTrue(box.forced("computer", args))
         self.assertIn("your own mouse", box.preview("computer", args))
         with mock.patch("argos.control.real_point", return_value=(1, 1)), mock.patch("argos.control.perform") as mouse, \
-                mock.patch("argos.screen.monitors"), mock.patch("argos.screen.grab"), mock.patch("argos.screen.encode"), \
-                mock.patch("argos.tools.time.sleep"):
+                mock.patch("argos.screen.monitors", return_value=[]), mock.patch("argos.screen.settled"), \
+                mock.patch("argos.screen.encode"), mock.patch("argos.windows.monitor", return_value=1):
             box.run("computer", dict(args))
             mouse.assert_called_once()
             box.run("computer", {**args, "borrow": False})
@@ -1544,7 +1618,7 @@ class OwnHands(Base):
         hand = overlay.Hand((0, 0), 100.0)
         seconds = hand.go(1600, 0, 100.0)
         path = [hand.at(100 + seconds * n / 40) for n in range(41)]
-        self.assertTrue(0.25 <= seconds <= 0.8)
+        self.assertTrue(0.15 <= seconds <= 0.45)
         self.assertEqual((round(path[-1][0]), round(path[-1][1])), (1600, 0))
         self.assertLess(max(b[0] - a[0] for a, b in zip(path, path[1:])), 100)
         self.assertEqual(hand.light(100 + seconds + 10), 0)
@@ -1780,12 +1854,14 @@ class NamedControls(Base):
         box = Toolbox(self.work, self.config.home, self.skills, sees=True)
         with mock.patch("argos.uia.foreground", return_value=77), mock.patch("argos.control._guard"), \
                 mock.patch("argos.control._user32"), mock.patch("argos.uia.controls", return_value=self.ITEMS), \
-                mock.patch("argos.hands.perform") as perform, mock.patch("argos.tools.time.sleep"), \
+                mock.patch("argos.hands.perform") as perform, mock.patch("argos.screen.settled"), mock.patch("argos.screen.grab"), \
+                mock.patch("argos.screen.picture"), mock.patch("argos.screen.encode", return_value="picture"), \
+                mock.patch("argos.windows.monitor", return_value=1), \
                 mock.patch("argos.hands.watching"), mock.patch("argos.hands.stay"), \
                 mock.patch("argos.uia.press", return_value=False):
             text, images = box.run("computer", {"action": "click_name", "text": "Save", "amount": 1})
         perform.assert_called_once_with("click", (412, 88))
-        self.assertEqual(images, [])
+        self.assertEqual(images, ["picture"])
         self.assertIn('Clicked Button "Save"', text)
         with mock.patch("argos.uia.foreground", return_value=77), mock.patch("argos.control._guard"), \
                 mock.patch("argos.control._user32"), mock.patch("argos.uia.controls", return_value=self.ITEMS):

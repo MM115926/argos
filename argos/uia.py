@@ -23,7 +23,7 @@ _BOUNDS, _TYPE, _NAME, _PASSWORD, _OFFSCREEN = 30001, 30003, 30005, 30019, 30022
 _DESCENDANTS = 4
 # Places in each interface's table of functions (UIAutomationClient.h)
 _RELEASE = 2
-_FROM_HANDLE, _FROM_POINT, _CONTROL_WALKER, _CACHE, _PROPERTY_CONDITION = 6, 7, 14, 20, 23
+_FROM_HANDLE, _FROM_POINT, _FOCUSED, _CONTROL_WALKER, _CACHE, _PROPERTY_CONDITION = 6, 7, 8, 14, 20, 23
 _CONDITION_ANY_CASE, _BOTH, _EITHER = 24, 25, 28
 _ADD_PROPERTY = 3
 _PARENT = 3
@@ -291,7 +291,14 @@ def at(x, y):
     """What is under a point of the desktop: ([names], whether it is a password field). The text inside a
     button answers with its own name, so the controls around it count too."""
     with _automation() as automation:
-        found = _at(automation, x, y)
+        found = _around(automation, automation.object(_FROM_POINT, (wintypes.POINT, wintypes.POINT(int(x), int(y)))))
+    return found
+
+
+def focused():
+    """The same, of the control that has the caret in the window in front."""
+    with _automation() as automation:
+        found = _around(automation, automation.object(_FOCUSED))
     return found
 
 
@@ -339,8 +346,7 @@ def _append(item, text):
     return True
 
 
-def _at(automation, x, y):
-    item = automation.object(_FROM_POINT, (wintypes.POINT, wintypes.POINT(int(x), int(y))))
+def _around(automation, item):
     walker, names, password = automation.object(_CONTROL_WALKER), [], False
     for _ in range(4):
         if not item:

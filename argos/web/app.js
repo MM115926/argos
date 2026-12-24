@@ -1449,6 +1449,35 @@ $("#md-file").onchange = safe(async (e) => {
   mdCount();
   if (file) toast("Loaded: press Save to use it");
 });
+// One section at a time, or the rows of all of them that have what is written in the search
+let page = "general";
+function showSettings() {
+  const words = $("#settings-search").value.trim().toLowerCase().split(/\s+/).filter(Boolean), body = $("#settings-body");
+  body.classList.toggle("looking", words.length > 0);
+  let any = false;
+  for (const section of body.querySelectorAll("section")) {
+    let found = false;
+    for (const row of section.querySelectorAll(".setting, .toggle, .custom")) {
+      const wanted = words.every((word) => row.textContent.toLowerCase().includes(word));
+      row.classList.toggle("unwanted", words.length > 0 && !wanted);
+      found ||= wanted && !row.closest("[hidden]:not(section)");
+    }
+    section.classList.toggle("found", found);
+    section.hidden = words.length ? !found : section.dataset.page !== page;
+    any ||= found;
+  }
+  $("#settings-none").hidden = !words.length || any;
+  for (const button of document.querySelectorAll("[data-go]")) button.classList.toggle("on", !words.length && button.dataset.go === page);
+}
+for (const button of document.querySelectorAll("[data-go]")) button.onclick = () => {
+  page = button.dataset.go;
+  $("#settings-search").value = "";
+  showSettings();
+  $("#settings-body").scrollTop = 0;
+};
+$("#settings-search").oninput = showSettings;
+$("#call-voice-on").onclick = () => voiceCall("", { enabled: true });
+showSettings();
 $("#open-settings").onclick = safe(async () => {
   $("#settings").showModal();
   await refresh();  // Argos, or an editor, may have changed the memory
@@ -1564,7 +1593,11 @@ function renderVoice(voice) {
   }
   $("#voice-shortcut").textContent = voice.shortcut_error || "Tap it to be heard once, hold it to talk";
   $("#voice-forget").hidden = !voice.known;
+  $("#call-voice-off").hidden = on;
+  $("#call-choice").hidden = !on;
   $("#call-options").hidden = settings.calls === "off";
+  $("#call-line").textContent = `${voice.line?.text || ""}. Argos connects them by itself during the call: in Discord and WhatsApp leave the microphone and the speaker on their default ones`;
+  $("#call-line").classList.toggle("bad", !voice.line?.ok);
   $("#call-voice").hidden = !voice.own_voice;
   $("#reminders").hidden = !voice.reminders.length;
   $("#reminder-list").replaceChildren(...voice.reminders.map((item) => el("li", {},

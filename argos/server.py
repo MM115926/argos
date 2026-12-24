@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from .remote import Feed, Remote
-from . import __version__, applog, codemap, commands, desktop, hooks, documents, local, mcp, memory, n8n, overlay, providers, sandbox, shapes, system, vision as vision_module, windows
+from . import __version__, applog, codemap, commands, desktop, hooks, documents, local, mcp, memory, n8n, overlay, providers, sandbox, screen, shapes, system, vision as vision_module, windows
 from . import voice as voice_module
 from .agent import Agent
 from .config import seal
@@ -57,6 +57,8 @@ class App:
         self.waiting = {}  # the same for this computer's window, which keeps its own list
         self.remote = Remote(self)
         self.overlay = overlay.Overlay()
+        self.overlay.captured = self.config.data["voice"]["captured"]
+        screen.without = self.overlay.unseen
         self.system = system.System()
         self.notices = []  # reminders that came due, for the windows
         self.reminders = Reminders(config.home, self.remind)

@@ -6,7 +6,7 @@ use eframe::egui::{self, RichText, Sense, Ui};
 use serde_json::{json, Value};
 
 use crate::app::{clock, list, text, App};
-use crate::dialogs::{buttons_row, setting};
+use crate::dialogs::{buttons_row, group, searching, setting, wanted};
 use crate::stage::Stage;
 use crate::swarm::Swarm;
 use crate::theme::*;
@@ -317,7 +317,7 @@ impl App {
 
     pub fn voice_switch(&mut self, ui: &mut Ui, name: &str, title: &str, detail: &str) {
         let mut on = self.state["voice"]["settings"][name] == true;
-        if toggle(ui, &mut on, title, detail, ACCENT, false) {
+        if wanted(ui, title, detail) && toggle(ui, &mut on, title, detail, ACCENT, false) {
             self.voice_call("", json!({name: on}));
         }
     }
@@ -341,8 +341,6 @@ impl App {
     }
 
     pub fn voice_settings(&mut self, ui: &mut Ui) {
-        ui.add_space(8.0);
-        caption(ui, "Voice");
         let voice = self.state["voice"].clone();
         let mut on = !matches!(self.voice_turn(), "" | "off");
         let about = if voice["installed"] == true {
@@ -350,7 +348,7 @@ impl App {
         } else {
             "Missing package. Run: uv pip install sherpa-onnx"
         };
-        if toggle(ui, &mut on, "Talk with Argos", about, ACCENT, false) {
+        if wanted(ui, "Talk with Argos", about) && toggle(ui, &mut on, "Talk with Argos", about, ACCENT, false) {
             self.voice_call("", json!({"enabled": on}));
         }
         let models = &voice["models"];
@@ -385,18 +383,23 @@ impl App {
             self.reminder_list(ui, &voice);
             return;
         }
+        let named = |pairs: &[(&str, &str)]| pairs.iter().map(|(v, l)| (json!(v), (*l).to_owned())).collect::<Vec<_>>();
+        group(ui, "Conversation");
         self.voice_switch(ui, "wake", "Listen for its name",
                           "Say \"Argos\" and what you need, also in voice mode. Off: voice mode answers everything");
         self.voice_switch(ui, "follow_up", "Keep the conversation open",
                           "After answering it listens a few seconds without its name");
-        let named = |pairs: &[(&str, &str)]| pairs.iter().map(|(v, l)| (json!(v), (*l).to_owned())).collect::<Vec<_>>();
         self.voice_choice(ui, "speak", "Read replies aloud", "",
                           named(&[("voice", "When I ask by voice"), ("always", "Always"), ("never", "Never")]));
-        for (name, key, title) in [("microphone", "microphones", "Microphone"), ("speaker", "speakers", "Speaker")] {
-            let mut devices = named(&[("", "The one in Windows")]);
-            devices.extend(list(&voice[key]).iter().filter(|d| !text(d).is_empty()).map(|d| (d.clone(), text(d).to_owned())));
-            self.voice_choice(ui, name, title, "", devices);
-        }
+        let refused = text(&voice["shortcut_error"]);
+        let detail = if refused.is_empty() { "Tap it to be heard once, hold it to talk" } else { refused };
+        setting(ui, "Shortcut", detail, |ui| {
+            let field = ui.add(egui::TextEdit::singleline(&mut self.voice.shortcut).margin(FIELD).desired_width(110.0));
+            if field.lost_focus() && self.voice.shortcut != text(&voice["settings"]["shortcut"]) {
+                self.voice_call("", json!({"shortcut": self.voice.shortcut}));
+            }
+        });
+        group(ui, "Its voice");
         let voices = (0..voice["voices"].as_u64().unwrap_or(0)).map(|n| (json!(n), format!("Voice {}", n + 1))).collect();
         self.voice_choice(ui, "voice", "Voice", "", voices);
         self.voice_choice(ui, "language", "Language of the voice", "", named(&LANGUAGES));
@@ -409,14 +412,13 @@ impl App {
                 self.voice_call("", json!({"speed": self.voice.speed}));
             }
         });
-        let refused = text(&voice["shortcut_error"]);
-        let detail = if refused.is_empty() { "Tap it to be heard once, hold it to talk" } else { refused };
-        setting(ui, "Shortcut", detail, |ui| {
-            let field = ui.add(egui::TextEdit::singleline(&mut self.voice.shortcut).margin(FIELD).desired_width(110.0));
-            if field.lost_focus() && self.voice.shortcut != text(&voice["settings"]["shortcut"]) {
-                self.voice_call("", json!({"shortcut": self.voice.shortcut}));
-            }
-        });
+        group(ui, "Microphone and speaker");
+        for (name, key, title) in [("microphone", "microphones", "Microphone"), ("speaker", "speakers", "Speaker")] {
+            let mut devices = named(&[("", "The one in Windows")]);
+            devices.extend(list(&voice[key]).iter().filter(|d| !text(d).is_empty()).map(|d| (d.clone(), text(d).to_owned())));
+            self.voice_choice(ui, name, title, "", devices);
+        }
+        group(ui, "Your voice");
         self.voice_switch(ui, "only_me", "Only my voice", "Others are ignored. It learns yours from four sentences");
         let enrolling = self.voice.live["enrolling"].clone();
         let detail = if enrolling.is_null() {
@@ -438,54 +440,75 @@ impl App {
                 self.voice_call("/dictate", json!({"on": !dictating}));
             }
         });
-        self.call_settings(ui, &voice);
         self.reminder_list(ui, &voice);
     }
 
-    fn call_settings(&mut self, ui: &mut Ui, voice: &Value) {
-        ui.add_space(8.0);
-        caption(ui, "Calls");
+    pub fn call_settings(&mut self, ui: &mut Ui) {
+        let voice = self.state["voice"].clone();
         let named = |pairs: &[(&str, &str)]| pairs.iter().map(|(v, l)| (json!(v), (*l).to_owned())).collect::<Vec<_>>();
+        if matches!(self.voice_turn(), "" | "off") {
+            setting(ui, "Discord and WhatsApp calls", "They need the voice of Argos", |ui| {
+                if ghost(ui, "Turn on the voice").clicked() {
+                    self.voice_call("", json!({"enabled": true}));
+                }
+            });
+            return;
+        }
         self.voice_choice(ui, "calls", "Discord and WhatsApp calls",
                           "Argos talks with whoever calls, with the chosen model and without access to your PC. It says it is an AI",
                           named(&[("off", "Leave them alone"), ("ask", "Ask me first"), ("auto", "Answer by itself")]));
-        if voice["settings"]["calls"] != "off" {
-            let waits = [0, 4, 8, 12, 20, 30].map(|n| (json!(n), format!("{n} seconds"))).to_vec();
-            self.voice_choice(ui, "call_wait", "Wait before answering", "Time for you to answer first", waits);
-            setting(ui, "Answers for", "Your name, as the caller will hear it", |ui| {
-                let field = ui.add(egui::TextEdit::singleline(&mut self.voice.call_name).margin(FIELD).desired_width(170.0));
-                if field.lost_focus() && self.voice.call_name != text(&voice["settings"]["call_name"]) {
-                    self.voice_call("", json!({"call_name": self.voice.call_name}));
-                }
-            });
-            setting(ui, "What to say or ask", "The caller may get to hear anything written here", |ui| {
-                let field = ui.add(egui::TextEdit::multiline(&mut self.voice.call_notes).margin(FIELD).desired_rows(3).desired_width(230.0));
-                if field.lost_focus() && self.voice.call_notes != text(&voice["settings"]["call_notes"]) {
-                    self.voice_call("", json!({"call_notes": self.voice.call_notes}));
-                }
-            });
-            if voice["own_voice"] == true {
-                self.voice_choice(ui, "call_voice", "Voice in calls", "With yours it still says that it is an AI",
-                                  named(&[("", "The usual one"), ("mine", "My voice")]));
-            }
-            let mut devices = named(&[("", "Found by itself")]);
-            devices.extend(list(&voice["speakers"]).iter().filter(|d| !text(d).is_empty()).map(|d| (d.clone(), text(d).to_owned())));
-            self.voice_choice(ui, "call_device", "Speaks through",
-                              "A virtual cable. Its other end is the microphone chosen in Discord or WhatsApp", devices);
-            setting(ui, "Current call", "Hand Argos the call you are in", |ui| {
-                if ghost(ui, "Let Argos talk").clicked() {
-                    self.voice_call("/call", json!({"do": "join"}));
-                }
-            });
+        if voice["settings"]["calls"] == "off" {
+            return;
         }
+        let line = &voice["line"];
+        if !searching() && !line.is_null() {
+            let (mark, color) = if line["ok"] == true { (icon::CHECK, OK) } else { (icon::X, BAD) };
+            ui.horizontal(|ui| {
+                ui.label(glyph(mark, 13.0, color));
+                ui.add(egui::Label::new(dim(text(&line["text"]))).wrap());
+            });
+            ui.add(egui::Label::new(dim("Argos connects them by itself during the call. In Discord and WhatsApp leave the microphone and \
+                                         the speaker on their default ones")).wrap());
+        }
+        setting(ui, "Current call", "Hand Argos the call you are in", |ui| {
+            if ghost(ui, "Let Argos talk").clicked() {
+                self.voice_call("/call", json!({"do": "join"}));
+            }
+        });
+        group(ui, "What Argos says");
+        let waits = [0, 4, 8, 12, 20, 30].map(|n| (json!(n), format!("{n} seconds"))).to_vec();
+        self.voice_choice(ui, "call_wait", "Wait before answering", "Time for you to answer first", waits);
+        setting(ui, "Answers for", "Your name, as the caller will hear it", |ui| {
+            let field = ui.add(egui::TextEdit::singleline(&mut self.voice.call_name).margin(FIELD).desired_width(170.0));
+            if field.lost_focus() && self.voice.call_name != text(&voice["settings"]["call_name"]) {
+                self.voice_call("", json!({"call_name": self.voice.call_name}));
+            }
+        });
+        setting(ui, "What to say or ask", "The caller may get to hear anything written here", |ui| {
+            let field = ui.add(egui::TextEdit::multiline(&mut self.voice.call_notes).margin(FIELD).desired_rows(3).desired_width(230.0));
+            if field.lost_focus() && self.voice.call_notes != text(&voice["settings"]["call_notes"]) {
+                self.voice_call("", json!({"call_notes": self.voice.call_notes}));
+            }
+        });
+        if voice["own_voice"] == true {
+            self.voice_choice(ui, "call_voice", "Voice in calls", "With yours it still says that it is an AI",
+                              named(&[("", "The usual one"), ("mine", "My voice")]));
+        }
+        group(ui, "Sound");
+        self.voice_switch(ui, "call_aloud", "Let me hear the call",
+                          "Also when WhatsApp sounds where only Argos can hear it");
+        let mut devices = named(&[("", "Found by itself")]);
+        devices.extend(list(&voice["speakers"]).iter().filter(|d| !text(d).is_empty()).map(|d| (d.clone(), text(d).to_owned())));
+        self.voice_choice(ui, "call_device", "Speaks through",
+                          "The virtual cable that reaches the call", devices);
     }
 
     fn reminder_list(&mut self, ui: &mut Ui, voice: &Value) {
         let reminders = list(&voice["reminders"]);
-        if reminders.is_empty() {
+        if reminders.is_empty() || searching() {
             return;
         }
-        ui.label("Reminders");
+        group(ui, "Reminders");
         for item in reminders {
             buttons_row(ui, |ui| {
                 if icon_button(ui, icon::X, "Remove").clicked() {
