@@ -121,6 +121,7 @@ class Instant:
         self.phrases, self.confirm, self.remind, self.save_picture = phrases, confirm, remind, save_picture
         self.apps = Apps()
         self.show = None  # takes Argos' pointer to a place, if it is drawn
+        self.ask_sends = lambda: True  # whether sending a message waits for a yes
         self.lost = float("-inf")  # when an app just opened did not come to the front
 
     def run(self, command, values):
@@ -199,7 +200,9 @@ class Instant:
             hands.perform("click", (target["x"], target["y"]), show=self.show)
             return ""
 
-        if self.phrases.risky(target["name"]):
+        silent = self.phrases.sends(target["name"]) and not self.ask_sends() \
+            and self.phrases.messaging(windows.purpose(uia.foreground()))
+        if self.phrases.risky(target["name"]) and not silent:
             return self.confirm(say("confirm_click", name=target["name"]), press)
         return press()
 

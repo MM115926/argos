@@ -109,6 +109,7 @@ class Voice:
         self.instant = Instant(self.phrases, self._confirm, lambda seconds, text: app.reminders.add(seconds, text),
                                self._save_picture)
         self.instant.show = lambda x, y: app.overlay.target(x, y) if self.settings["overlay"] else None
+        self.instant.ask_sends = lambda: app.config.data["app"].get("ask_sends", True)
         self.worker = None
         self.calls = Calls(self)
         self.lock = threading.RLock()

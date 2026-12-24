@@ -31,7 +31,8 @@ DEFAULTS = {
                  "unasked": ["tell me", "tell us", "send me", "don't send", "do not send", "don't tell", "do not tell",
                              "without sending", "before sending", "don't reply", "do not reply", "don't answer",
                              "do not answer", "the answer", "an answer", "the reply", "a reply"],
-                 "search": ["search", "find", "address"]},
+                 "search": ["search", "find", "address"],
+                 "button": ["send", "send message", "send now", "send reply"]},  # whole names, without the shortcut
     "joins": [", and then ", " and then ", ", then ", " then ", ", and ", " and ", ", "],  # between two commands
     "corrections": {},  # what the recognizer gets wrong: what was said
     "numbers": {"zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
@@ -207,6 +208,12 @@ class Phrases:
         """Whether a field with this name looks for something instead of sending it."""
         self._load()
         return fold(name).startswith(tuple(fold(w) for w in self.data["messages"]["search"]))
+
+    def sends(self, name):
+        """Whether a button with this name sends a message and does nothing else, so not "Send payment"."""
+        self._load()
+        text = re.sub(r"\(.*?\)|[^\w\s]", " ", fold(str(name or "")))
+        return " ".join(text.split()) in {fold(w) for w in self.data["messages"]["button"]}
 
     def asks_to_send(self, request):
         """Whether these words of the user ask for a message to be sent."""

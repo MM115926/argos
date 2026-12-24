@@ -401,12 +401,12 @@ class Toolbox:
         action = args.get("action")
         if action == "steps":
             steps = self._read_steps(args)
-            return bool(steps) and any([self.forced(name, step) if n == 0 else self._names_risk(step) for n, step in enumerate(steps)])
+            return bool(steps) and any([self.forced(name, step) if n == 0 else self._told(step) for n, step in enumerate(steps)])
         if args.get("borrow"):
             self.under = "with your own mouse and keyboard, for a moment"
             return True
         if self._names_risk(args):
-            return True
+            return self._told(args) or not self._may_send(args)
         if action == "fill":
             return self._sends(args, [str(args.get("name") or "")])
         if action not in ("click", "double_click", "type", "key"):
@@ -432,6 +432,8 @@ class Toolbox:
             return self._sends(args, names)
         if not risky:
             return False
+        if all(self.phrases.sends(n) for n in risky) and self._may_send(args):
+            return False
         self.under = f'"{risky[0]}"'
         return True
 
@@ -440,33 +442,50 @@ class Toolbox:
         self.sends = int(self.phrases.asks_to_send(words))
 
     def _sends(self, args, names):
-        """Whether Enter would send a message to someone that the user has not asked for."""
+        """Whether Enter would send a message to someone that waits for the user's yes."""
         text = str(args.get("text") or "")
         enter = control.normal_combo(text) in SEND_KEYS if args.get("action") == "key" else "\n" in text
         if not enter or not self.ask_sends() or names and self.phrases.searches(names[0]):
             return False
+        window = self._chat(args)
+        if not window or self._may_send(args):
+            return False
+        self.under = f'"{windows.program(window)}": Enter sends the message'
+        return True
+
+    def _may_send(self, args):
+        """Whether a message goes out without a question: the user has turned them off, or has just asked for it."""
+        if not self._chat(args):
+            return False
+        if self.ask_sends():
+            if not self.sends:
+                return False
+            self.sends -= 1
+        return True
+
+    def _chat(self, args):
+        """The window an action goes to, if it is one to write to people."""
         try:
             if "x" in args:
                 window = windows.under(*control.real_point(screen.monitors(), int(args["monitor"]), int(args["x"]), int(args["y"])))
             elif args.get("window"):
                 window = windows.named(str(args["window"]))
             else:
-                window = uia.foreground() if args.get("action") == "fill" else self.used
-            if not window or not self.phrases.messaging(windows.purpose(window)):
-                return False
+                window = uia.foreground() if args.get("action") in ("fill", "click_name") else self.used
+            return window if window and self.phrases.messaging(windows.purpose(window)) else None
         except (KeyError, TypeError, ValueError, OSError):
-            return False  # it fails by itself when it runs
-        if self.sends:
-            self.sends -= 1
-            return False
-        self.under = f'"{windows.program(window)}": Enter sends the message'
-        return True
+            return None  # it fails by itself when it runs
 
     def _names_risk(self, args):
         """What can be told without looking at the screen."""
         if args.get("action") == "click_name":
             return self.phrases.risky(args.get("text") or args.get("name"))
         return args.get("action") == "key" and control.normal_combo(args.get("text")) in RISKY_KEYS
+
+    def _told(self, args):
+        """The same, but for a button that sends a message: that depends on the window it is in."""
+        return self._names_risk(args) and not (args.get("action") == "click_name"
+                                               and self.phrases.sends(args.get("text") or args.get("name")))
 
     @staticmethod
     def _read_steps(args):
@@ -899,7 +918,7 @@ class Toolbox:
                 done = f"Stopped before step {number}: the user wants something else."
                 break
             # The user accepted what could be told beforehand; what is under a point is only known on getting there
-            if number > 1 and not self._names_risk(step) and self.forced("computer", step):
+            if number > 1 and not self._told(step) and self.forced("computer", step):
                 done = f"Steps before {number} are done. Step {number} ({self.preview('computer', step).strip()}) needs the user's yes: ask for it as a call of its own."
                 break
             before = self._before(step)

@@ -1859,6 +1859,19 @@ class NamedControls(Base):
         for request in ("tell me what Ana says", "write a reply but don't send it", "what was the answer?", ""):
             self.assertEqual(self._sending(request, line)[0], [True], request)
 
+    def test_the_switch_also_rules_the_send_button_of_a_chat(self):
+        named, other = {"action": "click_name", "text": "Send (Ctrl+Enter)"}, {"action": "click_name", "text": "Send payment"}
+        point = {"action": "click", "monitor": 1, "x": 10, "y": 10}
+        with mock.patch("argos.screen.monitors", return_value=[(0, 0, 800, 600)]), mock.patch("argos.windows.under", return_value=9), \
+                mock.patch("argos.uia.at", return_value=(["Send"], False)):
+            self.assertEqual(self._sending("look", named, point, other, on=False)[0], [False, False, True])
+            self.assertEqual(self._sending("look", named, point)[0], [True, True])
+            self.assertEqual(self._sending("tell Ana", named, point)[0], [False, True])
+            self.assertEqual(self._sending("look", named, point, program="notepad", on=False)[0], [True, True])
+            steps = {"action": "steps", "steps": [{"action": "type", "text": "hi"}, named]}
+            self.assertEqual(self._sending("look", steps, on=False)[0], [False])
+            self.assertEqual(self._sending("look", {**steps, "steps": [{"action": "key", "text": "tab"}, other]}, on=False)[0], [True])
+
     def test_the_words_of_a_file_ask_for_nothing(self):
         from argos.agent import _own_words
 

@@ -719,6 +719,19 @@ class Commands(Base):
         with self.assertRaises(instant.NotHere):
             self.instant.run("open", {"name": "the project and fix it"})
 
+    def test_send_is_asked_unless_the_switch_is_off(self):
+        send = [{"name": "Send", "type": "Button", "x": 1, "y": 2}]
+        with mock.patch("argos.instant._control", return_value=send), mock.patch("argos.hands.perform") as press, \
+                mock.patch("argos.uia.foreground", return_value=9), mock.patch("argos.windows.purpose", return_value="whatsapp") as where:
+            self.instant.run("click", {"name": "send"})
+            self.assertEqual((len(self.asked), press.call_count), (1, 0))
+            self.instant.ask_sends = lambda: False
+            self.instant.run("click", {"name": "send"})
+            self.assertEqual((len(self.asked), press.call_count), (1, 1))
+            where.return_value = "notepad"
+            self.instant.run("click", {"name": "send"})
+            self.assertEqual((len(self.asked), press.call_count), (2, 1))
+
     def test_nothing_is_typed_if_the_app_does_not_come_to_the_front(self):
         with mock.patch("argos.instant.subprocess.Popen"), mock.patch("argos.windows.listing", return_value=[]), \
                 mock.patch("argos.windows.arrives", return_value=False) as arrives, \
