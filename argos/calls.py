@@ -13,12 +13,16 @@ import time
 from ctypes import wintypes
 
 from . import appsound, providers, sound, uia
-from .phrases import fold
+from .phrases import DEFAULTS, fold
 
 log = logging.getLogger("argos")
 # Name for people and its files
 APPS = {"discord": ("Discord", ("discord.exe",)), "whatsapp": ("WhatsApp", ("whatsapp.root.exe", "whatsapp.exe"))}
+APART = {"whatsapp"}  # shows its calls in a window of their own, and reading its main one takes many seconds
+SHIELDED = {"whatsapp"}  # Windows gives silence to whoever takes the sound of its calls: they need a cable of their own
+SLOW = 2  # seconds reading a window: it is the main one, and it is not read again
 SHELL = "shellexperiencehost.exe"  # draws the notifications, which is where a hidden app shows its calls
+OWN_CABLES = {"CABLE Output": "CABLE Input", "CABLE-A Output": "CABLE-A Input", "CABLE-B Output": "CABLE-B Input"}
 CABLES = ("Voicemeeter Input", "CABLE Input")  # what comes out of the other end is a microphone
 LOOK = 0.7  # seconds between two looks
 RINGS = 0.6  # seconds sounding before looking for the buttons: a message is shorter
@@ -42,6 +46,8 @@ say that you do not know. Never give or ask for passwords, codes, bank details o
 - When the conversation is over, say goodbye and write [hang up] at the end.
 Now it is {now}.
 """
+OWN = "- Your voice was made from {name}'s own and sounds like it. If the caller takes you for {name}, say at once that you " \
+      "are an AI assistant with that voice.\n"
 SUMMARY = "The call has ended. Tell {name} in at most three plain sentences who called, what they wanted and what has to " \
           "be done. Only what was said. Write in the language of the call."
 
@@ -59,6 +65,7 @@ class Calls:
         self.number, self.attempt, self.ends = 0, 0, False
         self.partial = ""
         self.loud, self.searched, self.ignored = {}, {}, set()
+        self.busy, self.slow = set(), set()  # programs in a call of the user, and windows that are not read again
         threading.Thread(target=self._watch, daemon=True).start()
 
     @property
@@ -160,12 +167,16 @@ class Calls:
         for program, (_, names) in APPS.items():
             top = process(program, running)
             ringing = self.ringing if self.ringing and self.ringing["app"] == program else None
-            if top and appsound.on_microphone(top, running):  # the user is in a call, perhaps the one that was ringing
+            alone = self._alone(names, running) if top and program in APART else None
+            # The user is in a call, perhaps the one that was ringing. One that rings may have the microphone open too
+            if top and appsound.on_microphone(top, running) and (not alone or program in self.busy):
+                self.busy.add(program)
                 self.loud.pop(program, None)
                 if ringing:
                     self._rang_out()
                 continue
-            sounds = top and appsound.sounding(top, running) > 0.001
+            self.busy.discard(program)
+            sounds = alone or top and appsound.sounding(top, running) > 0.001
             if sounds:
                 since, _ = self.loud.get(program, (now, now))
                 self.loud[program] = (since, now)
@@ -180,18 +191,39 @@ class Calls:
                 self._wait(ringing, now)
             elif now - self.loud[program][0] >= RINGS and now - self.searched.get(program, -AGAIN) >= AGAIN:
                 self.searched[program] = now
-                window = self._window(names, running)
+                window = alone or self._window(() if program in APART else names, running)
                 if window:
                     self._rings(program, window)
 
+    def _names(self, button):
+        """In the language of the user and in English: a program may not be in the language of Windows."""
+        return list(dict.fromkeys([*self.voice.phrases.data["calls"][button], *DEFAULTS["calls"][button]]))
+
     def _window(self, names, running):
-        words = self.voice.phrases.data["calls"]
         for window in windows_of((*names, SHELL), running):
-            try:
-                if uia.shows(window, words["answer"], words["decline"]):
-                    return window
-            except OSError:
-                continue  # it closed while it was being read
+            if self._offers(window):
+                return window
+        return None
+
+    def _offers(self, window):
+        """Whether it has the buttons of a call that is ringing."""
+        try:
+            return uia.shows(window, self._names("answer"), self._names("decline"))
+        except OSError:
+            return False  # it closed while it was being read
+
+    def _alone(self, names, running):
+        """The window of a call that is ringing, in a program that opens one for it. It does not need to be heard."""
+        there = windows_of(names, running)
+        self.slow &= set(there)
+        for window in there:
+            if window in self.slow:
+                continue
+            began = time.monotonic()
+            if self._offers(window):
+                return window
+            if time.monotonic() - began > SLOW:
+                self.slow.add(window)
         return None
 
     def _rings(self, program, window):
@@ -208,12 +240,7 @@ class Calls:
     def _wait(self, ringing, now):
         if now - ringing["checked"] >= AGAIN:
             ringing["checked"] = now
-            words = self.voice.phrases.data["calls"]
-            try:
-                there = uia.shows(ringing["window"], words["answer"], words["decline"])
-            except OSError:
-                there = False
-            if not there:
+            if not self._offers(ringing["window"]):
                 return self._rang_out()
         if self.settings["calls"] == "auto" and now - ringing["since"] >= self.settings["call_wait"]:
             self._accepted()
@@ -251,6 +278,17 @@ class Calls:
             raise ValueError("To speak in a call Argos needs a virtual cable, such as VB-CABLE or Voicemeeter")
         return found
 
+    def cable(self, program, device):
+        """Where the caller is heard, for a program that cannot be heard by itself; not the cable Argos speaks into."""
+        if program not in SHIELDED:
+            return None
+        found = next((d for d in sound.devices("in") for out, into in OWN_CABLES.items()
+                      if d.startswith(out) and not device.startswith(into)), None)
+        if not found:
+            raise ValueError(f"To hear {APPS[program][0]} Argos needs a virtual cable only for it, such as VB-CABLE, "
+                             "and another one to speak")
+        return found
+
     def _answer(self):
         with self.lock:
             ringing, self.ringing = self.ringing, None
@@ -259,7 +297,8 @@ class Calls:
         self._asked()
         self.ignored.add(ringing["app"])  # whatever happens, not again for the same call
         device = self.device()  # before picking up: nobody should be left listening to nothing
-        if not uia.press_button(ringing["window"], self.voice.phrases.data["calls"]["answer"]):
+        self.cable(ringing["app"], device)
+        if not uia.press_button(ringing["window"], self._names("answer")):
             raise ValueError("The button to answer is no longer there")
         self._join(ringing["app"], device)
 
@@ -277,14 +316,16 @@ class Calls:
         top = process(program, appsound.processes())
         if not top:
             raise ValueError(f"{APPS[program][0]} is not running")
+        cable = self.cable(program, device)
         with self.lock:
             self.program, self.talking, self.ends = program, True, False
             self.began = self.answered = self.seen = time.monotonic()
             self.messages, self.answer, self.partial = [], None, ""
             self.saying.clear()
+        log.info("In a call of %s, speaking into %s", APPS[program][0], device)
         self.voice.hush()
         self.voice._microphone()
-        self.voice._call("dial", top, device)
+        self.voice._call("dial", top, device, cable)
 
     # -- talking ---------------------------------------------------------------------
     def event(self, kind, *values):
@@ -302,10 +343,22 @@ class Calls:
             while not connected(self.program) and time.monotonic() < until and self.talking:
                 time.sleep(0.2)
             time.sleep(0.8)  # the first sounds after connecting are lost
+            self._check_cable()
             if self.talking and attempt == self.attempt and not self.messages:
                 self._say(reply("call_hello", name=self.settings["call_name"] or reply("call_nobody")))
 
         threading.Thread(target=greet, daemon=True).start()
+
+    def _check_cable(self):
+        """Whether the program sounds in its cable: with another speaker Argos would talk without hearing."""
+        if self.program not in SHIELDED or not self.talking:
+            return
+        running = appsound.processes()
+        there = appsound.speakers(process(self.program, running), running)
+        if there and not any(name.startswith(tuple(OWN_CABLES.values())) for name in there):
+            log.warning("The call sounds in %s and not in a cable: the caller is not heard", ", ".join(there))
+            self.voice.error = f"Argos cannot hear the caller: choose CABLE Input as the speaker in {APPS[self.program][0]}"
+            self.voice._touch()
 
     def _on_lost(self, reason):
         self.voice.error = reason
@@ -393,6 +446,8 @@ class Calls:
     def _system(self):
         name = self.settings["call_name"] or "the user"
         text = PROMPT.format(app=APPS[self.program][0], name=name, now=time.strftime("%A %Y-%m-%d %H:%M"))
+        if self.settings["call_voice"] == "mine":
+            text += OWN.format(name=name)
         notes = self.settings["call_notes"]
         return text + (f"\nWhat {name} wants you to know or do in calls:\n{notes}\n" if notes else "")
 
@@ -438,6 +493,8 @@ class Calls:
             self.attempt += 1
             self.saying.clear()
             program, messages, seconds = self.program, self.messages, round(time.monotonic() - self.began)
+        log.info("Out of the call after %s s: %s turns of the caller, %s of Argos", seconds,
+                 *(sum(m["role"] == who for m in messages) for who in ("user", "assistant")))
         self.voice._call("hang")
         self.ignored.discard(program)
         self.loud.pop(program, None)
@@ -450,7 +507,7 @@ class Calls:
     def _put_down(self, program):
         for window in windows_of(APPS[program][1], appsound.processes()):
             try:
-                if uia.press_button(window, self.voice.phrases.data["calls"]["hang"]):
+                if uia.press_button(window, self._names("hang")):
                     return True
             except OSError:
                 continue

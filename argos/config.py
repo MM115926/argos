@@ -65,6 +65,7 @@ DEFAULTS = {
         "call_device": "",  # where it speaks: the other end is the microphone of the call. Empty: found by itself
         "call_name": "",  # who it answers for
         "call_notes": "",  # what it may say, or has to ask
+        "call_voice": "",  # "mine": the user's own, from my-voice.wav. Empty: the usual one
     },
     "vision": {
         "detector": "rfdetr-medium",

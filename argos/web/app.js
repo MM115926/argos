@@ -1565,6 +1565,7 @@ function renderVoice(voice) {
   $("#voice-shortcut").textContent = voice.shortcut_error || "Tap it to be heard once, hold it to talk";
   $("#voice-forget").hidden = !voice.known;
   $("#call-options").hidden = settings.calls === "off";
+  $("#call-voice").hidden = !voice.own_voice;
   $("#reminders").hidden = !voice.reminders.length;
   $("#reminder-list").replaceChildren(...voice.reminders.map((item) => el("li", {},
     el("span", { text: `${new Date(item.at * 1000).toLocaleString([], { dateStyle: "short", timeStyle: "short" })}  ${item.text || "Timer"}` }),

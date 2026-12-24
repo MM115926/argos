@@ -159,7 +159,7 @@ def shows(hwnd, *groups):
     seconds."""
     with _automation() as automation:
         items = _button(automation, hwnd, [name for names in groups for name in names], _FIND_ALL)
-        there = {items.object(_ITEM, (ctypes.c_int, n)).text(_NOW_NAME).strip().casefold()
+        there = {items.object(_ITEM, (ctypes.c_int, n)).text(_NOW_NAME).replace("\xa0", " ").strip().casefold()
                  for n in range(items.get(_LENGTH, ctypes.c_int))} if items else set()
     return all(there & {name.casefold() for name in names} for names in groups)
 
@@ -183,7 +183,7 @@ def _button(automation, hwnd, names, find=_FIND_FIRST):
     if not root or not names:
         return None
     wanted = None
-    for name in names:
+    for name in dict.fromkeys(spelling for name in names for spelling in (name, name.replace(" ", "\xa0"))):  # some programs join words
         with _string(name) as pointer:
             one = automation.object(_CONDITION_ANY_CASE, (ctypes.c_int, _NAME), (_Variant, _Variant(8, value=pointer)),
                                     (ctypes.c_int, 1))

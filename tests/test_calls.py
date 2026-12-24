@@ -1,9 +1,12 @@
 """Calls: noticing them, answering, talking and what the caller can never do. No real program, sound or model."""
 import json
 import time
+import wave
 from unittest import mock
 
-from argos import calls, sound
+import numpy as np
+
+from argos import calls, ears, own_voice, sound
 from tests.test_voice import Voiced, until
 
 SPEAKERS = ["Speaker", "CABLE Input (VB-Audio Virtual C"]
@@ -58,12 +61,143 @@ class Calls(Voiced):
         self.assertEqual(self.pressed, [])
         self.voice._answer(True)
         until(lambda: self.orders("dial"))
-        self.assertEqual(self.orders("dial"), [(7, SPEAKERS[1])])
+        self.assertEqual(self.orders("dial"), [(7, SPEAKERS[1], None)])
         self.voice._event("call_open")
         until(lambda: self.orders("call_say"))
         greeting = self.orders("call_say")[0][1]
         self.assertTrue("AI" in greeting and "Ada" in greeting)
         self.assertFalse(self.voice.microphone)  # what the user says to the caller is not for Argos
+
+    def whatsapp(self, windows, slow=()):
+        """WhatsApp with these windows: {number: whether it has the buttons of a call}."""
+        self.read, clock = [], mock.Mock(now=1000.0)
+
+        def shows(window, *names):
+            self.read.append(window)
+            self.assertIn("accept call", names[0])  # in English whatever the language of the user
+            clock.now += 15 if window in slow else 0
+            return windows[window]
+
+        self.patch(mock.patch.object(calls.time, "monotonic", lambda: clock.now))
+        self.patch(mock.patch.object(calls.appsound, "processes", lambda: {9: (1, "whatsapp.root.exe")}))
+        self.patch(mock.patch.object(calls.uia, "shows", shows))
+        self.patch(mock.patch.object(calls, "windows_of", lambda names, running: [w for w in windows if "whatsapp.root.exe" in names]))
+        return clock
+
+    def test_whatsapp_rings_in_its_own_window_even_unheard(self):
+        self.voice.phrases.data["calls"] = {k: ["otra cosa"] for k in ("answer", "decline", "hang")}
+        windows = {1: False}
+        clock = self.whatsapp(windows, slow=(1,))
+        self.calls.look()
+        self.calls.look()
+        self.assertEqual(self.read, [1])  # the main window, which takes long, only once
+        windows[2] = True
+        self.used = True  # it may open the microphone while it rings
+        self.calls.look()
+        clock.now += 1
+        self.calls.look()
+        self.assertEqual(self.calls.ringing["window"], 2)
+        windows[2] = False  # the user has answered
+        self.calls.look()
+        self.assertIsNone(self.calls.ringing)
+
+    def test_whatsapp_is_heard_through_a_cable_of_its_own(self):
+        microphones = ["Microphone", "CABLE Output (VB-Audio Virtual "]
+        with mock.patch.object(sound, "devices", lambda flow: microphones):
+            self.assertIsNone(self.calls.cable("discord", "CABLE Input (VB-Audio Virtual C"))
+            self.assertEqual(self.calls.cable("whatsapp", "Voicemeeter Input (VB-Audio Voi"), microphones[1])
+            with self.assertRaises(ValueError):  # the cable Argos speaks into would give it back its own voice
+                self.calls.cable("whatsapp", "CABLE Input (VB-Audio Virtual C")
+            microphones.pop()
+            with self.assertRaises(ValueError):
+                self.calls.cable("whatsapp", "Voicemeeter Input (VB-Audio Voi")
+
+    def test_whatsapp_in_another_speaker_is_told(self):
+        self.calls.program, self.calls.talking = "whatsapp", True
+        self.addCleanup(setattr, self.calls, "talking", False)
+        for name, told in (("CABLE Input (VB-Audio Virtual Cable)", False), ("Headphones", True)):
+            self.voice.error = ""
+            with mock.patch.object(calls.appsound, "speakers", lambda top, running: [name]):
+                self.calls._check_cable()
+            self.assertEqual("CABLE Input" in self.voice.error, told)
+
+    def test_whatsapp_a_second_call_does_not_interrupt_the_one_of_the_user(self):
+        windows = {1: False}
+        clock = self.whatsapp(windows)
+        self.used = True
+        self.calls.look()
+        windows[2] = True
+        for _ in range(3):
+            self.calls.look()
+            clock.now += 1
+        self.assertIsNone(self.calls.ringing)
+
+    def test_the_users_voice_is_only_for_calls_and_still_an_ai(self):
+        self.calls.program = "discord"
+        self.assertNotIn("sounds like it", self.calls._system())
+        self.voice.save({"call_voice": "mine"})
+        self.voice.save({"call_voice": "somebody"})
+        self.assertEqual(self.voice.settings["call_voice"], "mine")
+        self.assertIn("say at once that you are an AI", self.calls._system())
+        ear, used = ears.Ears(self.config.home, self.config.home, lambda *e: None), []
+
+        class Engine:
+            def generate(self, words, how, going):
+                used.append((how.sid, how.speed))
+                return mock.Mock(samples=[0.5] * 9, sample_rate=44100)
+
+        ear.voice, ear.settings, timbre = Engine(), {"voice": 3}, mock.Mock()
+        timbre.change.return_value = np.ones(3, np.float32)
+        with mock.patch.dict("sys.modules", sherpa_onnx=mock.Mock(GenerationConfig=mock.Mock)):
+            self.assertEqual(ear.make("Hello", 1.2, lambda: True, own=True)[1], 44100)  # there is none: the usual one
+            ear.timbre = timbre
+            ear.make("Hello", 1.2, lambda: True)
+            timbre.change.assert_not_called()
+            samples, rate, _ = ear.make("Hello", 1.2, lambda: True, own=True)
+        self.assertEqual(used, [(3, 1.2), (3, 1.2), (own_voice.SPEAKER, 1.0)])
+        self.assertEqual((len(samples), rate, round(timbre.change.call_args[0][2], 2)), (3, sound.RATE, 1.32))
+
+    def test_a_recording_that_is_no_use_does_not_leave_the_call_mute(self):
+        home, told = self.config.home, []
+        self.assertFalse(own_voice.exists(home, home))
+        (home / own_voice.NAME).write_bytes(b"nothing")
+        with self.assertRaisesRegex(ValueError, "is not a WAV"):
+            own_voice.read(home / own_voice.NAME)
+        with wave.open(str(home / own_voice.NAME), "wb") as file:
+            file.setnchannels(2)
+            file.setsampwidth(2)
+            file.setframerate(8000)
+            file.writeframes(bytes(4 * 8000))
+        with self.assertRaisesRegex(ValueError, "too short"):
+            own_voice.read(home / own_voice.NAME)
+        ear = ears.Ears(home, home, lambda *event: told.append(event))
+        with mock.patch.object(own_voice, "exists", return_value=True), \
+                mock.patch.object(own_voice, "Timbre", side_effect=ValueError("too short")) as made, self.assertLogs("argos"):
+            self.assertIsNone(ear._own())
+            self.assertIsNone(ear._own())
+        made.assert_called_once()
+        self.assertIn("too short", told[0][1])
+
+    def test_the_timbre_is_changed_without_losing_the_sentence(self):
+        rng, home = np.random.default_rng(0), self.config.home
+        timbre = own_voice.Timbre.__new__(own_voice.Timbre)
+        timbre.recording = rng.normal(size=(60, 8)).astype(np.float32)
+        timbre.compared = own_voice._unit(timbre.recording)
+        timbre.look = mock.Mock(run=lambda _, given: [timbre.recording[None, :50]])
+        shown = []
+        timbre.speak = mock.Mock(run=lambda _, given: (shown.append(given["features"][0]),
+                                                       [rng.normal(size=(1, 1, given["features"].shape[1] * 320)) * 0.3])[1])
+        out = timbre.change(rng.normal(size=sound.RATE).astype(np.float32) * 0.1, sound.RATE, 1.25)
+        self.assertEqual((shown[0].shape, len(out)), ((40, 8), 40 * 320))
+        self.assertLess(np.abs(shown[0][0] - timbre.recording[0]).max(), 0.6)
+        self.assertTrue(np.isfinite(out).all())
+        self.assertLessEqual(np.abs(out).max(), 0.91)
+
+    def test_a_long_sentence_is_cut_at_its_pauses(self):
+        long = "I will tell her that you called this morning, that lunch is at two, and that you will wait for her outside."
+        self.assertEqual(own_voice.pieces(long)[0], "I will tell her that you called this morning,")
+        self.assertEqual(" ".join(own_voice.pieces(long)), long)
+        self.assertEqual(own_voice.pieces("Well, yes, of course."), ["Well, yes, of course."])
 
     def test_a_sound_without_the_buttons_is_not_a_call(self):
         self.shown = False

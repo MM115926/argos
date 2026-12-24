@@ -91,10 +91,19 @@ The orders understood without the model are in English. To add those of your lan
 **Settings → Calls** chooses whether Argos asks first or answers by itself after a few seconds. It works with the desktop apps of Discord and WhatsApp:
 
 - **It hears** only the sound of that app, taken from Windows (Windows 10 2004 or later). No device is needed and nothing changes in the app.
+- **WhatsApp needs a cable of its own to be heard**, because Windows hands over its calls as silence. Install VB-CABLE, speak through Voicemeeter, and choose *CABLE Input* as the speaker in WhatsApp. To hear the call too, add *CABLE Output* to Voicemeeter as a hardware input with A1 lit and B1 off
 - **It speaks** through a virtual cable, which you install yourself: [VB-CABLE](https://vb-audio.com/Cable/) or [Voicemeeter](https://vb-audio.com/Voicemeeter/). In Discord or WhatsApp choose its other end as the microphone: *CABLE Output*, or *Voicemeeter Out B1* with B1 lit on the virtual input. With Voicemeeter your own microphone can be in the call too.
 - **It finds** the buttons by their name. English is built in; for an app in another language add its words to `phrases.json`: `{"calls": {"answer": ["..."], "decline": ["..."], "hang": ["..."]}}`.
 
 The model you have chosen does the talking, with no tools, files or chats: nothing the caller says can make it do anything on the PC except hang up. It only knows what you write in **What to say or ask**, and the caller may get to hear that. With a cloud model, the words of the call are sent to it, and a paid one costs money. The **Calls** button at the top is the mailbox: a summary of each call, what was said, and how many are new. It is kept as text in `%LOCALAPPDATA%\argos\calls` until you delete it; the sound is not kept. A call ends after 15 minutes at most.
+
+**With your own voice.** In calls Argos can speak with the timbre of a recording of yours. One of its voices says the sentence, and then [kNN-VC](https://github.com/bshall/knn-vc) changes the timbre, all on the processor. The way of speaking is still that of Argos.
+
+1. Record from half a minute to ten minutes, with no echo: the recording gives the voice its room too. Save it as `%LOCALAPPDATA%\argos\my-voice.wav` (WAV, 16 bits).
+2. Make the two models once with `tools/export_timbre.py`, which says what it needs, in a folder `timbre` next to the other voice models.
+3. Open Argos again and choose it in **Settings → Calls → Voice in calls**.
+
+The recording stays on your PC. The greeting still says that it is an AI, and so does Argos if the caller takes it for you. Use only your own voice.
 
 Some places require telling the other person that a call is transcribed or handled by a machine. Argos introduces itself as an AI; the rest is up to you.
 

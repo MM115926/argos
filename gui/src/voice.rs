@@ -464,6 +464,10 @@ impl App {
                     self.voice_call("", json!({"call_notes": self.voice.call_notes}));
                 }
             });
+            if voice["own_voice"] == true {
+                self.voice_choice(ui, "call_voice", "Voice in calls", "With yours it still says that it is an AI",
+                                  named(&[("", "The usual one"), ("mine", "My voice")]));
+            }
             let mut devices = named(&[("", "Found by itself")]);
             devices.extend(list(&voice["speakers"]).iter().filter(|d| !text(d).is_empty()).map(|d| (d.clone(), text(d).to_owned())));
             self.voice_choice(ui, "call_device", "Speaks through",

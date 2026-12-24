@@ -7,6 +7,7 @@ opencv-python
 
 # Voice (runs on the processor)
 sherpa-onnx==2.0.4
+onnxruntime  # only for your own voice in calls
 
 # Vision (only needed for the Vision panel and the detector viewer)
 torch

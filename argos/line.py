@@ -3,8 +3,9 @@ program takes as its microphone. The user's own microphone and speaker have noth
 import logging
 import queue
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
-from . import sound
+from . import own_voice, sound
 from .appsound import AppSound
 
 log = logging.getLogger("argos")
@@ -24,13 +25,15 @@ class Line:
     def _tell(self, kind, *values):
         self.ears.send("call_" + kind, *values)
 
-    def open(self, pid, device):
+    def open(self, pid, device, cable=None):
+        """cable: the microphone where the caller is heard, for a program that cannot be heard by itself."""
         self.close()
         if device not in sound.devices("out"):  # any other would let the user hear it and the caller nothing
             raise ValueError(f"The device for calls is missing: {device}")
         self.listener.forget()
         self.speaker.name = device
-        self.hearing = AppSound(pid, self.listener.feed, self._lost)
+        self.hearing = sound.Microphone(cable, self.listener.feed, self._lost) if cable else \
+            AppSound(pid, self.listener.feed, self._lost)
         self._tell("open")
 
     def close(self):
@@ -67,11 +70,17 @@ class Line:
             if turn != self.turn:
                 continue
             try:
-                made = self.ears.make(text, float(self.ears.settings.get("speed", 1.0)), lambda: turn == self.turn)
-                if not made:
-                    continue
-                self.speaker.play(made[0], made[1], None, lambda n=number: self._tell("sounding", n))
-                self.speaker.mark(lambda n=number: self._tell("said", n))
+                own, begins = self.ears.settings.get("call_voice") == "mine", lambda n=number: self._tell("sounding", n)
+                speed = float(self.ears.settings.get("speed", 1.0))
+                with ThreadPoolExecutor(2) as makers:  # the engine says a part while the timbre of the one before is changed
+                    for made in makers.map(lambda piece: self.ears.make(piece, speed, lambda: turn == self.turn, own),
+                                           own_voice.pieces(text) if own else [text]):  # it takes longer to make
+                        if not made:
+                            break
+                        self.speaker.play(made[0], made[1], None, begins)
+                        begins = None
+                    else:
+                        self.speaker.mark(lambda n=number: self._tell("said", n))
             except Exception as error:  # without this thread the caller would hear nothing more
                 log.exception("Speech failed in a call")
                 self._tell("error", f"Speech failed: {error}")

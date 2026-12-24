@@ -387,6 +387,7 @@
       <div class="setting"><span><strong>Wait before answering</strong><small>Seconds for you to answer first</small></span><input type="number" data-voice="call_wait" min="0" max="30" aria-label="Wait before answering"></div>
       <div class="setting"><span><strong>Answers for</strong><small>Your name, as the caller will hear it</small></span><input data-voice="call_name" maxlength="80" aria-label="Answers for"></div>
       <div class="setting"><span><strong>What to say or ask</strong><small>The caller may get to hear anything written here</small></span><textarea data-voice="call_notes" rows="3" maxlength="4000" aria-label="What to say or ask"></textarea></div>
+      <div class="setting" id="call-voice" hidden><span><strong>Voice in calls</strong><small>With yours it still says that it is an AI</small></span><select data-voice="call_voice" aria-label="Voice in calls"><option value="">The usual one</option><option value="mine">My voice</option></select></div>
       <div class="setting"><span><strong>Speaks through</strong><small>A virtual cable. Its other end is the microphone chosen in Discord or WhatsApp</small></span><select data-voice="call_device" aria-label="Speaks through"></select></div>
       <div class="setting"><span><strong>Current call</strong><small>Hand Argos the call you are in</small></span><button type="button" data-call="join" class="ghost">Let Argos talk</button></div>
     </div>

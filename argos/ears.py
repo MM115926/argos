@@ -15,7 +15,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import aloud
+from . import aloud, own_voice
 from .echo import Echo, resample
 from .phrases import Phrases
 from .sound import BLOCK, RATE, Microphone, Speaker
@@ -170,12 +170,13 @@ class Ears:
     """Runs inside the voice process. send(event, ...) reaches the app."""
 
     def __init__(self, folder, home, send):
-        self.folder, self.send = Path(folder), send
+        self.folder, self.home, self.send = Path(folder), Path(home), send
         self.phrases = Phrases(home)
         self.settings, self.microphone, self.listener = {}, None, None
         self.line = None  # the call it is taking part in
         self.decoding, self.making = threading.Lock(), threading.Lock()  # a call and the user share the models
         self.recognizer = self.voice = self.prints = self.aloud = None
+        self.timbre, self.preparing = None, threading.Lock()  # what gives it the user's own voice
         self.profile, self.samples = None, None  # the user's voice print, and the one being made
         self.meter, self.metered = 0.0, 0.0
         self.said, self.turn = queue.Queue(), 0
@@ -251,6 +252,20 @@ class Ears:
             self.voice = sherpa.OfflineTts(sherpa.OfflineTtsConfig(model=model))
         return self.voice
 
+    def _own(self):
+        """What changes the timbre, or None: calls go on with the usual voice."""
+        with self.preparing:
+            if self.timbre is None and own_voice.exists(self.home, self.folder):
+                try:
+                    timbre = own_voice.Timbre(self.home, self.folder)
+                    timbre.change(np.random.default_rng(0).normal(size=RATE).astype(np.float32) * 0.05, RATE, 1.0)  # the first use is slower
+                    self.timbre = timbre
+                except Exception as error:
+                    self.timbre = False
+                    log.exception("The user's own voice cannot be used")
+                    self.send("error", f"Your own voice cannot be used: {error}")
+            return self.timbre or None
+
     # -- listening -------------------------------------------------------
     def configure(self, settings, profile):
         changed = settings.get("microphone") != self.settings.get("microphone")
@@ -258,6 +273,8 @@ class Ears:
         words = aloud.table(self.phrases, settings.get("language") or "en")
         self.aloud = None if words is None else aloud.Aloud(words)
         self.speaker.name = settings.get("speaker", "")
+        if settings.get("call_voice") == "mine":
+            threading.Thread(target=self._own, daemon=True).start()  # the first sentence of a call will not wait for it
         if changed and self.microphone:
             self.listen(False)
             self.listen(True)
@@ -330,12 +347,12 @@ class Ears:
         self.send("enrolled", (mean / np.linalg.norm(mean)).tolist())
 
     # -- a call -----------------------------------------------------------
-    def dial(self, pid, device):
+    def dial(self, pid, device, cable=None):
         from .line import Line
 
         if not self.line:
             self.line = Line(self)
-        self.line.open(pid, device)
+        self.line.open(pid, device, cable)
 
     def hang(self):
         if self.line:
@@ -389,8 +406,9 @@ class Ears:
         self.sounds, self.late, self.dropped = {}, set(), set()
         self.speaker.stop()
 
-    def make(self, text, speed, wanted):
-        """(samples, rate, the words said) of a sentence, or None if wanted() stops being true meanwhile."""
+    def make(self, text, speed, wanted, own=False):
+        """(samples, rate, the words said) of a sentence, or None if wanted() stops being true meanwhile.
+        own: with the user's voice, if there is one."""
         import sherpa_onnx as sherpa
 
         how = sherpa.GenerationConfig()
@@ -398,9 +416,15 @@ class Ears:
         how.extra = {"lang": self.settings.get("language") or "en"}
         words = self._words(text)
         with self.making:
+            timbre = self._own() if own else None
+            if timbre:
+                how.sid, how.num_steps, how.speed = own_voice.SPEAKER, own_voice.STEPS, 1.0
             sound = self._tts().generate(words, how, lambda samples, progress: int(wanted()))
         if wanted():
-            return np.asarray(sound.samples, np.float32) * float(self.settings.get("volume", 1.0)), sound.sample_rate, words
+            samples, rate, volume = np.asarray(sound.samples, np.float32), sound.sample_rate, float(self.settings.get("volume", 1.0))
+            if timbre and len(samples):
+                samples, rate, volume = timbre.change(samples, rate, own_voice.PACE * speed), RATE, min(volume, 1.0)
+            return samples * volume, rate, words
 
     def _speak(self):
         while True:

@@ -16,7 +16,7 @@ import time
 from ctypes import wintypes
 from urllib.parse import urlsplit
 
-from . import control, ears, figures, shapes, sound, speech
+from . import control, ears, figures, own_voice, shapes, sound, speech
 from .calls import Calls
 from .instant import EARLY, Instant, NotHere
 from .phrases import Phrases, fold
@@ -232,7 +232,7 @@ class Voice:
         except OSError:
             microphones, speakers = [], []
         return {**self.live(), "settings": settings, "installed": speech.installed(), "models": self.download.status(),
-                "microphones": microphones, "speakers": speakers, "voices": 10,
+                "microphones": microphones, "speakers": speakers, "voices": 10, "own_voice": own_voice.exists(self.home, self.download.folder),
                 "known": self._profile() is not None, "shortcut_error": self.hotkey_error,
                 "reminders": self.app.reminders.list(), "language": settings["language"] or windows_language()}
 
@@ -329,6 +329,8 @@ class Voice:
             settings["speak"] = body["speak"]
         if body.get("calls") in ("off", "ask", "auto"):
             settings["calls"] = body["calls"]
+        if body.get("call_voice") in ("", "mine"):
+            settings["call_voice"] = body["call_voice"]
         for key, most in (("call_device", 100), ("call_name", 80), ("call_notes", 4000)):
             if key in body:
                 settings[key] = str(body[key]).strip()[:most]

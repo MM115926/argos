@@ -27,6 +27,7 @@ def _guid(text):
 _ENUMERATOR, _DEVICES = _guid("BCDE0395-E52F-467C-8E3D-C4579291692E"), _guid("A95664D2-9614-4F35-A746-DE8DB63617E6")
 _SESSIONS, _SESSION = _guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F"), _guid("BFB7FF88-7239-4FC9-8FA2-07C950BE9C6D")
 _METER, _CLIENT = _guid("C02216F6-8C67-4B5B-9D00-D008E73E0064"), _guid("1CB9AD4C-DBFA-4C32-B178-C2F568A703B2")
+_NAME = (ctypes.c_byte * 20).from_buffer_copy(uuid.UUID("A45C254E-DF1C-4EFD-8020-67D146A850E0").bytes_le + bytes([14, 0, 0, 0]))
 _CAPTURE = _guid("C8ADBD64-E71E-48A0-A4DE-185C395CD317")
 _ANSWERS = [uuid.UUID(t).bytes_le for t in ("00000000-0000-0000-C000-000000000046",  # IUnknown
                                              "41D949AB-9862-444A-80F6-C261334DA5EB",  # the completion handler
@@ -76,7 +77,7 @@ def belongs(pid, top, running):
 
 
 def _active(flow, top, running, each):
-    """each(session) of a program and its children, in every speaker (flow 0) or microphone (1) it is using now."""
+    """each(session, device) of a program and its children, in every speaker (flow 0) or microphone (1) it is using now."""
     with com() as ole:
         out = ctypes.c_void_p()
         if ole.CoCreateInstance(ctypes.byref(_ENUMERATOR), None, _ALL, ctypes.byref(_DEVICES), ctypes.byref(out)) < 0:
@@ -84,13 +85,14 @@ def _active(flow, top, running, each):
         devices = _Com(out.value).object(3, (ctypes.c_int, flow), (wintypes.DWORD, 1))  # those connected
         for number in range(devices.get(3, ctypes.c_uint)):
             try:
-                manager = devices.object(4, (ctypes.c_uint, number)).object(
+                device = devices.object(4, (ctypes.c_uint, number))
+                manager = device.object(
                     3, _reference(_SESSIONS), (wintypes.DWORD, _ALL), (ctypes.c_void_p, None))
                 sessions = manager.object(5)
                 for place in range(sessions.get(3, ctypes.c_int)):
                     session = sessions.object(4, (ctypes.c_int, place)).object(0, _reference(_SESSION))
                     if session.get(3, ctypes.c_int) == 1 and belongs(session.get(14, wintypes.DWORD), top, running):
-                        each(session)
+                        each(session, device)
             except OSError:
                 continue  # a device that has just been unplugged, or a session that has just ended
 
@@ -98,15 +100,30 @@ def _active(flow, top, running, each):
 def sounding(top, running):
     """How loud a program and its children are now, 0 to 1."""
     levels = [0.0]
-    _active(0, top, running, lambda session: levels.append(session.object(0, _reference(_METER)).get(3, ctypes.c_float)))
+    _active(0, top, running, lambda session, device: levels.append(session.object(0, _reference(_METER)).get(3, ctypes.c_float)))
     return max(levels)
+
+
+def speakers(top, running):
+    """The names of those a program is using now."""
+    names = []
+
+    def each(session, device):
+        value = (ctypes.c_ulonglong * 3)()  # a PROPVARIANT: its type and then the text
+        device.object(4, (wintypes.DWORD, 0)).call(5, (ctypes.c_void_p, ctypes.addressof(_NAME)),
+                                                   (ctypes.c_void_p, ctypes.addressof(value)))
+        names.append(ctypes.wstring_at(value[1]))
+        ctypes.WinDLL("ole32").PropVariantClear(ctypes.byref(value))
+
+    _active(0, top, running, each)
+    return names
 
 
 def on_microphone(top, running):
     """Whether a program or its children are recording now. The list of Windows privacy settings also tells it, but
     on some computers it stops being updated."""
     found = []
-    _active(1, top, running, lambda session: found.append(True))
+    _active(1, top, running, lambda session, device: found.append(True))
     return bool(found)
 
 
