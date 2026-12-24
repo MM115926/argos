@@ -687,6 +687,7 @@ async function send(text, attached, documents, elapsed = 0) {
           $("#log-alert").hidden = false;
         }
         else if (event.type === "plan_mode") showPlan(event.on);
+        else if (event.type === "goal") showGoal(event);
         else if (event.type === "usage") usage(event.used, event.context);
         else if (event.type === "stats") add(statsLine(event));
         else if (event.type === "speed") {
@@ -1322,10 +1323,27 @@ for (const box of document.querySelectorAll("[data-vision]"))
   box.onchange = () => settings({ vision: { [box.dataset.vision]: box.checked } });
 
 // -- plan mode ---------------------------------------------------------------
+function hint() {
+  const on = (button) => $(button).getAttribute("aria-pressed") === "true";
+  $("#input").placeholder = on("#plan") ? "Describe the task: Argos looks and proposes a plan first"
+    : on("#goal") && !$("#goal").dataset.text ? "Say the goal: Argos works until it is reached" : "Ask anything, or type /skill…";
+}
 function showPlan(on) {
   $("#plan").setAttribute("aria-pressed", String(!!on));
-  $("#input").placeholder = on ? "Describe the task: Argos looks and proposes a plan first" : "Ask anything, or type /skill…";
+  hint();
 }
+function showGoal({ on, text }) {
+  const button = $("#goal");
+  button.setAttribute("aria-pressed", String(!!on));
+  button.dataset.text = text || "";
+  button.title = text ? `Working until this is reached: ${text}\nClick to give the goal up`
+    : "Goal mode: your next message is a goal, and Argos does not stop until it is reached and checked (/goal)";
+  hint();
+}
+$("#goal").onclick = safe(async () => {
+  showGoal(await api("/api/goal", { on: $("#goal").getAttribute("aria-pressed") !== "true" }));
+  input.focus();
+});
 const togglePlan = safe(async () => {
   const on = $("#plan").getAttribute("aria-pressed") !== "true";
   showPlan((await api("/api/plan", { on })).planning);
@@ -1355,6 +1373,7 @@ function renderApp() {
   document.body.classList.toggle("still", app.animations === "off");
   Core.still();
   showPlan(state.planning);
+  showGoal(state.goal);
   $("#fallback").replaceChildren(el("option", { value: "", text: "None" }),
     ...state.config.profiles.map((p) => el("option", { value: p.name, text: p.name })));
   $("#fallback").value = state.config.fallback || "";

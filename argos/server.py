@@ -234,6 +234,7 @@ class App:
             "voice": self.voice.status(),
             "busy": self.busy.locked(),
             "planning": self.agent.planning,
+            "goal": {"on": bool(self.agent.aiming or self.agent.goal), "text": self.agent.goal},
             "commands": commands.listing(self.config.home, self.config.data["workspace"]),
             "app": {**self.config.data["app"], "start_with_windows": desktop.autostart_enabled(),
                     "version": __version__, "data_folder": str(self.config.home)},
@@ -310,6 +311,8 @@ class App:
         elif path == "/api/plan":
             self.agent.planning = body.get("on") is True
             return {"planning": self.agent.planning}
+        elif path == "/api/goal":
+            return self.agent.aim(body.get("on") is True)
         elif path == "/api/rules/remove":
             rules = config.data["allow_rules"]
             config.data["allow_rules"] = [r for i, r in enumerate(rules) if i != int(body["index"])]

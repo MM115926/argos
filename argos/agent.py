@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 import requests
 
-from . import codemap, commands, hooks, memory, providers, redact, skills as skills_module
+from . import codemap, commands, goal, hooks, memory, providers, redact, skills as skills_module
 from .tools import OUTSIDE, SPECS, ToolError, Toolbox, rule_allows, rule_for, rule_label
 
 log = logging.getLogger("argos")
@@ -319,6 +319,8 @@ class Agent:
         self.messages = []
         self.always = set()
         self.planning = False  # plan mode: only reading until the user approves a plan
+        self.goal, self.aiming = "", False  # goal mode: what it works on until it is reached; the next message sets it
+        self.judge = None  # the profile that answers now, which also checks the goal
         self.cancel = threading.Event()
         self.steering = deque()
         self.reminders = self.overlay = self.orb = self.narrator = None  # for the remind, point and orb tools
@@ -360,6 +362,9 @@ class Agent:
         try:
             self._run(text, images, emit, ask)
         finally:
+            if self.goal and not self.planning:  # stopped, failed or paused; a plan still waits for the user
+                self._set_goal("", emit)
+                emit({"type": "notice", "text": "The goal is not reached yet. Type /goal to go on with it"})
             # What the whole answer cost, kept with the chat to show it under the message
             if self.totals["output"] and len(self.messages) > before:
                 stats = {**self.totals, "tps": 0.0, "took": round(time.monotonic() - began, 1),
@@ -369,6 +374,78 @@ class Agent:
                 del stats["seconds"]
                 self.messages[-1]["stats"] = stats
                 emit({"type": "stats", **stats})
+
+    def aim(self, on):
+        """The Goal button: the next message is the goal, or there is none any more."""
+        self.aiming = on
+        if not on:
+            self.goal = ""
+        return {"on": bool(self.aiming or self.goal), "text": self.goal}
+
+    def _set_goal(self, text, emit):
+        self.goal, self.aiming = text, False
+        emit({"type": "goal", "on": bool(text), "text": text})
+
+    def _aimed(self, text, emit):
+        """A message of the user, once /goal has done its part. None when nothing is left to tell the model."""
+        words = goal.command(text)
+        if words is False:
+            self._set_goal("", emit)
+            emit({"type": "notice", "text": "There is no goal now"})
+            return None
+        if words is None and not self.aiming:
+            return text
+        if words == "":
+            words = goal.last(self.messages)
+            if not words:
+                emit({"type": "notice", "text": "Say what the goal is: /goal make every test pass"})
+                return None
+            text = f"Go on with the goal: {words}"
+        else:
+            text = words = words or text
+        self._set_goal((_own_words(words) or words)[:4000], emit)
+        if not self.config.data["free_mode"]:
+            emit({"type": "notice", "text": "Argos works until it reaches the goal. It still waits for your yes where it "
+                                            "needs permission: turn on Free mode if you are leaving"})
+        return text
+
+    def _judge(self, evidence):
+        """(whether the goal is reached, or None if it could not be told; why)."""
+        profile = self.judge
+        room = max(4000, min(60_000, profile["context"] * CHARS_PER_TOKEN // 3))
+        case = goal.case(self.goal, evidence, self.messages, room)
+        stream = providers.stream(profile, goal.JUDGE, [{"role": "user", "content": redact.hide(case) if self._hides(profile) else case}],
+                                  (), min(4096, profile["context"] // 4))
+        try:
+            for kind, value in stream:
+                if self.cancel.is_set():
+                    break
+                if kind == "done":
+                    for side in ("input", "output"):
+                        self.totals[side] += value["usage"].get(side) or 0
+                    return goal.verdict(value["content"])
+        except providers.ProviderError as error:
+            log.warning("The goal could not be checked: %s", error)
+        finally:
+            stream.close()
+        return None, ""
+
+    def _reached(self, args, emit):
+        evidence = str(args.get("evidence") or "").strip()
+        if not self.goal:
+            return "There is no goal any more: finish with a short summary.", [], True
+        if not evidence:
+            raise ToolError("evidence is empty: say what you ran or looked at that shows it")
+        emit({"type": "notice", "text": "Checking that the goal is reached…"})
+        reached, why = self._judge(evidence)
+        if self.cancel.is_set():
+            return "Cancelled by the user", [], False
+        if reached is False:
+            emit({"type": "notice", "text": f"Not reached yet: {why[:600]}"})
+            return f"Not reached yet. A separate check of your results says: {why}\nGo on.", [], False
+        self._set_goal("", emit)
+        emit({"type": "notice", "text": "Goal reached" if reached else "Argos says that the goal is reached; the check of it gave no answer"})
+        return "The goal is reached. Tell the user in a few sentences what was done and how it was checked.", [], True
 
     def _count(self, speed, usage, final):
         tokens = usage.get("output") or round(speed.characters / CHARS_PER_TOKEN)
@@ -380,6 +457,10 @@ class Agent:
 
     def _run(self, text, images, emit, ask):
         self.cancel.clear()
+        if not self.helper:
+            text = self._aimed(text, emit)
+            if text is None:
+                return
         profile = self.config.profile()
         # A model Argos serves itself gets the context Argos gives it: nothing to ask
         found = None if profile.get("local") else providers.context_size(profile)
@@ -431,15 +512,18 @@ class Agent:
         every, plain = specs, system
 
         def mode():
+            if self.goal and not self.planning:
+                return [*every, goal.TOOL], plain + goal.PROMPT.format(goal=self.goal)
             if not self.planning:
                 return every, plain
             return [s for s in every if s["name"] in PLAN_TOOLS] + [PROPOSE], plain + PLANNING
 
-        planned = self.planning
+        planned = self.planning, self.goal
         specs, system = mode()
         max_tokens = max(1024, min(16000, context // 4))
         overhead = (len(system) + len(json.dumps(specs))) // CHARS_PER_TOKEN
-        self.messages.append({"role": "user", "content": text, "images": images, "time": time.time()})
+        self.messages.append({"role": "user", "content": text, "images": images, "time": time.time(),
+                              **({"goal": self.goal} if self.goal else {})})
 
         if profile.get("local"):
             emit({"type": "notice", "text": "Loading the model on this PC (the first message takes a while)…"})
@@ -454,18 +538,32 @@ class Agent:
             profile["type"] == "openai" and urlsplit(profile["url"]).hostname != "api.openai.com")
         continued = 0
         limit_steps, taken = int(self.config.data["app"]["step_limit"]), 0
-        while not limit_steps or taken < limit_steps:
+        spared = idle = failures = 0  # steps of a goal, which has no limit; those that did nothing; tries to reach the model
+        before = None  # the calls of the last step and what came of them
+        while self.goal or not limit_steps or taken - spared < limit_steps:
             taken += 1
-            if planned != self.planning:  # a plan approved, or the mode switched by the user meanwhile
-                planned = self.planning
+            self.judge = profile
+            if self.goal:
+                spared = taken
+                if taken % goal.EVERY == 0:
+                    emit({"type": "notice", "text": f"Working on the goal: {taken} steps, {self.totals['input'] + self.totals['output']:,} tokens"})
+            if planned != (self.planning, self.goal):  # a plan approved, a goal reached, or switched by the user meanwhile
+                planned = self.planning, self.goal
                 specs, system = mode()
                 overhead = (len(system) + len(json.dumps(specs))) // CHARS_PER_TOKEN
             while self.steering:
                 number, added, pictures = self.steering.popleft()
                 box.request(_own_words(added))
-                self.messages.append({"role": "user", "content": added, "images": pictures, "steer": True,
-                                      "time": time.time()})
                 emit({"type": "steered", "id": number, "text": added[:4000]})
+                had, added = self.goal, self._aimed(added, emit)
+                if added is not None:
+                    self.messages.append({"role": "user", "content": added, "images": pictures, "steer": True,
+                                          "time": time.time(), **({"goal": self.goal} if self.goal != had else {})})
+                idle = 0
+            if planned != (self.planning, self.goal):  # by one of those messages
+                planned = self.planning, self.goal
+                specs, system = mode()
+                overhead = (len(system) + len(json.dumps(specs))) // CHARS_PER_TOKEN
             # A task can last hours: a context changed in Settings applies to its next step
             latest = self.config.profile(profile["name"])
             if latest["name"] == profile["name"] and latest["context"] != configured and not profile.get("local"):
@@ -479,7 +577,7 @@ class Agent:
                     self._summarize(profile, history, len(self.messages) - len(history), emit)
                 if history != self.messages and RECALL not in specs:
                     specs = [*specs, RECALL]  # only offered once something is out of sight
-                reply, partial, rejected, spare = None, [], None, None
+                reply, partial, rejected, spare, waited = None, [], None, None, False
                 log.info("Model request: %s (%s), %d messages", profile["name"], profile["url"], len(history))
                 estimate = overhead + sum(size(m) for m in history)
                 # Never ask for more than is left: servers refuse the whole request
@@ -508,7 +606,12 @@ class Agent:
                     if spare:
                         profile = spare
                     elif not rejected or speed.pieces or attempt == 3:
-                        raise
+                        if not self.goal or rejected or not goal.passing(error) or failures >= len(goal.WAITS):
+                            raise
+                        seconds, waited = goal.WAITS[failures], True
+                        failures += 1
+                        emit({"type": "notice", "text": f"{str(error)[:200]}. Trying again in {seconds} s"})
+                        self.cancel.wait(seconds)
                 finally:
                     stream.close()
                     if reply is None and partial:
@@ -519,7 +622,7 @@ class Agent:
                     local = profile["type"] == "ollama" or (
                         profile["type"] == "openai" and urlsplit(profile["url"]).hostname != "api.openai.com")
                     continue
-                if not rejected:
+                if waited or not rejected:
                     break
                 # The server counted: keep its figures, make room and ask again
                 prompt, window = rejected
@@ -530,6 +633,12 @@ class Agent:
                         self.config.set_context(profile["name"], context)
                 self.ratio = max(self.ratio * 1.1, prompt / estimate * 1.05 if prompt else self.ratio * 1.25)
                 emit({"type": "notice", "text": "Too long for the model: making room and trying again"})
+            if waited and not self.cancel.is_set():
+                if partial:
+                    emit({"type": "message_end", "content": "".join(partial)})
+                    self.messages.append({"role": "user", "content": CONTINUE, "auto": True})
+                continue
+            failures = 0
             if reply is None:
                 self._count(speed, {}, speed.final(None))
                 if self.steering and not self.cancel.is_set():
@@ -575,6 +684,13 @@ class Agent:
             if not calls:
                 if self.steering:
                     continue
+                if self.goal and not self.planning:
+                    idle += 1
+                    if idle < goal.IDLE:
+                        self.messages.append({"role": "user", "content": goal.GO_ON, "auto": True})
+                        continue
+                    emit({"type": "notice", "text": f"Paused: {idle} replies in a row without getting anywhere"})
+                    return
                 if not reply["content"].strip():
                     emit({"type": "notice", "text": "The model returned an empty reply"})
                 return
@@ -604,6 +720,17 @@ class Agent:
             if self.cancel.is_set():
                 emit({"type": "notice", "text": "Stopped"})
                 return
+            if self.goal:
+                results = [(c["name"], c["args"], m["content"], m["images"]) for c, m in zip(calls, self.messages[-len(calls):])]
+                # A command in the background is asked about again and again, and that is right
+                same = results == before and any(c["name"] != "process" for c in calls)
+                before = results
+                idle = idle + 1 if same or all(c["name"] == "goal_reached" for c in calls) else 0
+                if idle >= goal.IDLE:
+                    emit({"type": "notice", "text": f"Paused: {idle} steps in a row without getting anywhere"})
+                    return
+                if same:
+                    self.messages.append({"role": "user", "content": goal.AGAIN, "auto": True})
             self.gap()  # every call has its result: a user message may follow
             self._report_finished()
         emit({"type": "notice", "text": f"Paused after {limit_steps} steps. Type \"continue\" to go on"})
@@ -691,6 +818,8 @@ class Agent:
             forced = "_invalid" not in args and box.forced(name, args)  # risky: asked even in free mode
             if name == "propose_plan":
                 return self._propose(call, args, emit, ask)
+            if name == "goal_reached" and not self.helper:
+                return self._reached(args, emit)
             if name == "ask_user" and not self.helper:
                 question = str(args.get("question", "")).strip()
                 options = [str(o).strip() for o in args.get("options") or [] if str(o).strip()][:6]

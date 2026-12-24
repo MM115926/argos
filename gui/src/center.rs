@@ -335,6 +335,7 @@ impl App {
                     .desired_width(f32::INFINITY).margin(Margin::symmetric(10, 8))
                     .font(egui::FontId::proportional(14.0))
                     .hint_text(if self.planning { "Describe the task: Argos looks and proposes a plan first" }
+                               else if self.goal.as_ref().is_some_and(String::is_empty) { "Say the goal: Argos works until it is reached" }
                                else { "Ask anything, or type /skill…" }));
                 if self.focus_input {
                     field.request_focus();
@@ -350,6 +351,20 @@ impl App {
                     .stroke(egui::Stroke::new(1.0, if self.planning { ACCENT } else { LINE })).corner_radius(8);
                 plan |= ui.add(button).on_hover_text("Plan mode: it only looks and proposes a plan; nothing changes \
                                                        until you approve it (Shift+Tab)").clicked();
+                let (fill, color) = if self.goal.is_some() { (soft_fill(ACCENT), ACCENT) } else { (Color32::TRANSPARENT, DIM) };
+                let button = egui::Button::new(RichText::new("Goal").size(12.0).color(color)).fill(fill)
+                    .stroke(egui::Stroke::new(1.0, if self.goal.is_some() { ACCENT } else { LINE })).corner_radius(8);
+                let about = match &self.goal {
+                    Some(goal) if !goal.is_empty() => format!("Working until this is reached: {goal}\nClick to give the goal up"),
+                    _ => "Goal mode: your next message is a goal, and Argos does not stop until it is reached and checked \
+                          (/goal)".to_owned(),
+                };
+                if ui.add(button).on_hover_text(about).clicked() {
+                    self.focus_input = true;
+                    self.send_then("/api/goal", json!({"on": self.goal.is_none()}), |app, reply| {
+                        app.goal = crate::app::goal_of(&reply);
+                    });
+                }
                 if enter_sends && !narrow {
                     for (key, what) in [("Enter", "send"), ("Shift Enter", "new line")] {
                         kbd(ui, key);

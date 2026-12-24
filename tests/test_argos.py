@@ -2327,6 +2327,109 @@ class PlanMode(WithModel):
         self.assertIn("did not approve", agent.messages[2]["content"])
 
 
+class GoalMode(WithModel):
+    def setUp(self):
+        super().setUp()
+        waits = mock.patch("argos.goal.WAITS", ())  # a test that runs out of replies fails at once
+        waits.start()
+        self.addCleanup(waits.stop)
+
+    def go(self, text="/goal make a.txt", agent=None, ask=lambda *a: "allow"):
+        self.config.data["free_mode"] = True
+        agent = agent or Agent(self.config, self.skills)
+        agent.run(text, [], self.events.append, ask)
+        return agent
+
+    def notices(self):
+        return " | ".join(e["text"] for e in self.events if e["type"] == "notice")
+
+    def test_it_goes_on_until_the_goal_is_reached_and_checked(self):
+        self.config.data["app"]["step_limit"] = 2  # a goal has no limit
+        self.fake.openai("I will start soon.")
+        self.fake.openai(calls=[("goal_reached", {"evidence": "I think it is there"})])
+        self.fake.openai("NOT REACHED: nothing shows that a.txt exists.")
+        self.fake.openai(calls=[("write_file", {"path": "a.txt", "content": "x"})])
+        self.fake.openai(calls=[("goal_reached", {"evidence": "write_file said so"})])
+        self.fake.openai("REACHED. The file was written.")
+        self.fake.openai("a.txt is ready.")
+        agent = self.go()
+        self.assertEqual((self.work / "a.txt").read_text(), "x")
+        self.assertEqual(self.fake.replies, [])
+        self.assertEqual(agent.messages[-1]["content"], "a.txt is ready.")
+        self.assertEqual((agent.goal, agent.messages[0]["content"], agent.messages[0]["goal"]), ("", "make a.txt", "make a.txt"))
+        first, judged, last = (self.fake.requests[n][2] for n in (0, 2, -1))
+        self.assertIn("make a.txt", first["messages"][0]["content"])
+        self.assertIn("goal_reached", {t["function"]["name"] for t in first["tools"]})
+        self.assertFalse(judged.get("tools"))  # the check only reads
+        self.assertIn("I think it is there", judged["messages"][-1]["content"])
+        self.assertNotIn("goal_reached", {t["function"]["name"] for t in last["tools"]})
+        self.assertIn("nothing shows that a.txt exists", next(m["content"] for m in agent.messages if m["role"] == "tool"))
+        self.assertEqual([e["on"] for e in self.events if e["type"] == "goal"], [True, False])
+
+    def test_one_that_leads_nowhere_pauses_and_can_be_taken_up_again(self):
+        from argos import goal
+
+        for _ in range(goal.IDLE):
+            self.fake.openai("Shall I go on?")
+        agent = self.go()
+        self.assertEqual((self.fake.replies, agent.goal), ([], ""))
+        self.assertIn("Paused", self.notices())
+        for _ in range(goal.IDLE + 1):  # the first is not a repetition
+            self.fake.openai(calls=[("list_dir", {"path": "."})])
+        self.go("/goal", agent)
+        self.assertEqual(self.fake.replies, [])
+        self.assertIn("make a.txt", self.fake.requests[-1][2]["messages"][0]["content"])
+        self.assertIn(goal.AGAIN, [m["content"] for m in agent.messages])
+
+    def test_the_button_makes_a_goal_of_the_next_message_and_gives_it_up(self):
+        agent = Agent(self.config, self.skills)
+        self.assertEqual(agent.aim(True), {"on": True, "text": ""})
+
+        def ask(*args, **more):
+            agent.aim(False)  # the user gives it up meanwhile
+            return "b"
+
+        self.fake.openai(calls=[("ask_user", {"question": "Which?", "options": ["a", "b"]})])
+        self.fake.openai("Then b.")
+        self.go("make a.txt", agent, ask)
+        self.assertEqual((self.fake.replies, agent.goal, agent.aiming), ([], "", False))
+        self.assertIn({"type": "goal", "on": True, "text": "make a.txt"}, self.events)
+        self.fake.openai("Hello.")
+        self.go("hi", agent)  # an ordinary message ends as always
+        self.assertEqual(self.fake.replies, [])
+
+    def test_the_command_alone_or_off_asks_the_model_nothing(self):
+        self.go("/goal")
+        self.go("/goal off")
+        self.assertEqual(self.fake.requests, [])
+        self.assertIn("Say what the goal is", self.notices())
+
+    def test_it_waits_for_a_model_that_cannot_be_reached_but_not_for_a_refusal(self):
+        self.fake.replies.append((503, "busy"))
+        self.fake.openai(calls=[("goal_reached", {"evidence": "seen"})])
+        self.fake.openai("REACHED")
+        self.fake.openai("Ready.")
+        with mock.patch("argos.goal.WAITS", (0, 0)):
+            self.go()
+            self.assertEqual(self.fake.replies, [])
+            self.assertIn("Trying again", self.notices())
+            self.fake.replies.append((401, "bad key"))
+            with self.assertRaises(providers.ProviderError):
+                self.go()
+        self.assertIn("not reached yet", self.notices())
+
+    def test_a_check_that_says_nothing_is_told_to_the_user(self):
+        from argos import goal
+
+        self.assertEqual(goal.verdict("**NOT REACHED** - tests fail"), (False, "tests fail"))
+        self.assertEqual(goal.verdict("REACHED.")[0], True)
+        self.fake.openai(calls=[("goal_reached", {"evidence": "seen"})])
+        self.fake.openai("Hmm.")
+        self.fake.openai("Ready.")
+        self.go()
+        self.assertIn("gave no answer", self.notices())
+
+
 class SavedCommands(WithModel):
     def test_project_command_wins_and_takes_arguments(self):
         mine = self.config.home / "commands"
