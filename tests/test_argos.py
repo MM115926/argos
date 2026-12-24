@@ -1606,6 +1606,81 @@ class OwnHands(Base):
         self.hands.perform("click", (10, 20), show=lambda x, y: self.sent.append((x, y)))
         self.assertEqual(self.sent, [(10, 20), 0x200, 0x201, 0x202])
 
+    def test_a_modern_window_gets_touches_because_it_ignores_the_messages_of_a_mouse(self):
+        from argos import touch, uia
+
+        with mock.patch.object(self.hands, "_class", return_value="microsoft.ui.content.desktopchildsitebridge"), \
+                mock.patch.object(touch, "tap") as tap, mock.patch.object(touch, "swipe") as swipe:
+            self.hands.perform("click", (10, 20))
+            self.hands.perform("double_click", (10, 20))
+            self.assertEqual([call.args[1:] for call in tap.call_args_list], [((10, 20), 1), ((10, 20), 2)])
+            self.hands.perform("scroll", (10, 20), amount=-2)
+            self.assertEqual(swipe.call_args.args[1:3], ((10, 20), -2))
+            self.assertEqual(self.sent, [])
+            with self.assertRaises(self.hands.NeedsMouse):
+                self.hands.perform("right_click", (10, 20))
+            self.hands.perform("type", (10, 20), "ab")
+        self.assertEqual((tap.call_count, self.sent), (3, [0x102, 0x102]))  # one touch for the caret, then the text
+        uia.touch.assert_not_called()  # it would say it has pressed what stays as it was
+
+    def test_a_modern_window_behind_others_comes_to_the_front_to_be_typed_in(self):
+        with mock.patch.object(self.hands, "_class", return_value=self.hands.MODERN), \
+                mock.patch("argos.windows.in_front", return_value=False), mock.patch("argos.windows.front") as front:
+            self.hands.perform("type", None, "a", window=9)
+        front.assert_called_once_with(9)
+
+    def test_a_touch_lands_where_it_should_and_gives_the_pointer_back(self):
+        from argos import touch
+
+        places, pointer = [], [(7, 7)]
+
+        def inject(device, event, count):
+            at = event._obj.touch.pointer.at
+            places.append((event._obj.touch.pointer.flags, at.x, at.y))
+            pointer[0] = (2220, 346)
+            return 1
+
+        self.user32.GetSystemMetrics.side_effect = {76: -2560, 77: -293}.get  # a monitor on the left of the main one
+        self.user32.InjectSyntheticPointerInput.side_effect = inject
+        self.user32.CreateSyntheticPointerDevice.return_value = 4
+        with mock.patch("argos.control._cursor", side_effect=lambda user32: pointer[0]), mock.patch("argos.touch.time"):
+            touch.tap(self.user32, (2220, 346))
+            self.assertEqual(places, [(touch._DOWN, 4780, 639), (touch._UP, 4780, 639)])
+            self.user32.SetCursorPos.assert_called_once_with(7, 7)
+            places.clear()
+            touch.swipe(self.user32, (2220, 346), -9, (1920, 46, 3200, 1070))
+        self.assertEqual((places[0][0], places[-1][0]), (touch._DOWN, touch._UP))
+        self.assertEqual(places[-1][2] - 293, 66)  # it goes up, and stops before leaving the window
+
+    def test_a_click_without_its_monitor_goes_to_the_one_of_the_last_picture(self):
+        box = Toolbox(self.work, self.config.home, self.skills, sees=True)
+        with mock.patch("argos.screen.monitors", return_value=[(0, 0, 80, 60), (80, 0, 160, 60)]), \
+                mock.patch("argos.screen.settled", side_effect=lambda *a: __import__("argos.screen").screen._take(0, [])), \
+                mock.patch("argos.windows.monitor", return_value=2), mock.patch("argos.hands.perform", return_value=9) as act:
+            with self.assertRaisesRegex(ToolError, "Missing arguments: monitor"):
+                box.run("computer", {"action": "click", "x": 5, "y": 5})
+            box.run("screen", {"monitor": 2})
+            text = box.run("computer", {"action": "click", "x": 5, "y": 5})[0]
+            self.assertEqual(act.call_args.args[:2], ("click", (85, 5)))
+            self.assertIn("nothing changed", text)  # so that the model does not go on as if it had worked
+            self.assertNotIn("nothing changed", box.run("computer", {"action": "key", "text": "tab"})[0])
+
+    def test_nothing_is_typed_after_a_click_that_failed(self):
+        fake = FakeModel()
+        self.addCleanup(fake.close)
+        self.config.save_profile({"name": "fake", "type": "openai", "url": fake.url, "context": 8000, "vision": True})
+        self.config.data.update(active="fake", free_mode=True)
+        fake.openai(calls=[("computer", {"action": "click", "x": 5, "y": 5}), ("computer", {"action": "type", "text": "hello"}),
+                           ("list_dir", {"path": "."})])
+        fake.openai("Done")
+        agent = Agent(self.config, self.skills)
+        with mock.patch("argos.hands.perform") as act:
+            agent.run("write to Ana", [], [].append, lambda *a: "allow")
+        act.assert_not_called()
+        results = [m for m in agent.messages if m["role"] == "tool"]
+        self.assertEqual([m["ok"] for m in results], [False, False, True])
+        self.assertIn("action before it failed", results[1]["content"])
+
     def test_shortcuts_it_cannot_do_by_itself_are_said(self):
         for keys in ("alt+f4", "win+r"):
             with self.assertRaises(self.hands.NeedsMouse):

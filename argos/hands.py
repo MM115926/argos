@@ -2,19 +2,22 @@
 focus stay theirs and both can work at once, like two people at one desk.
 
 A control that says what it is gets pressed through UI Automation; anything else gets the messages a mouse or
-a keyboard would have caused. Programs that read the devices themselves (games, some terminals) notice
-nothing: those need the real mouse, which is asked for."""
+a keyboard would have caused, or a touch in the modern windows that ignore those of a mouse. Programs that read
+the devices themselves (games, some terminals) notice nothing: those need the real mouse, which is asked for."""
 import ctypes
 import time
 from contextlib import contextmanager
 from ctypes import wintypes
 
-from . import control, uia, windows
+from . import control, touch, uia, windows
 
 # Plain text fields of Windows: what is typed goes where their caret is
 FIELDS = ("edit", "richedit", "scintilla", "windowsforms10.edit", "windowsforms10.richedit")
 # Pages, also inside other programs: text put in them by UI Automation goes unnoticed by many editors
 PAGES = ("chrome_", "mozillawindowclass")
+# Windows drawn by the system from a page or modern controls, such as WhatsApp: they ignore the messages of a mouse, and
+# UI Automation says it has pressed what stays as it was
+MODERN, DRAWN = "winuidesktopwin32windowclass", "microsoft.ui.content."
 _ENTER, _SHIFT = 0x0D, 0x10
 _MOVE, _LEFT, _RIGHT, _WHEEL = 0x200, (0x201, 0x202, 0x203, 1), (0x204, 0x205, 0x206, 2), 0x20A
 _KEYDOWN, _KEYUP, _CHAR = 0x100, 0x101, 0x102
@@ -44,6 +47,22 @@ def _class(user32, window):
     name = ctypes.create_unicode_buffer(100)
     user32.GetClassNameW(wintypes.HWND(window), name, 100)
     return name.value.lower()
+
+
+def modern(window):
+    """Whether clicks reach a whole window only as touches."""
+    return _class(control._user32(), window) == MODERN
+
+
+def _touch(user32, window, action, point, amount):
+    if action == "right_click":
+        raise NeedsMouse("That window takes a right click only from the real mouse")
+    if action == "scroll":
+        box = wintypes.RECT()
+        user32.GetWindowRect(wintypes.HWND(windows.root(window)), ctypes.byref(box))
+        touch.swipe(user32, point, int(amount or -3), (box.left, box.top, box.right, box.bottom))
+    else:
+        touch.tap(user32, point, 2 if action == "double_click" else 1)
 
 
 def _under(user32, point):
@@ -154,7 +173,16 @@ def perform(action, point, text="", amount=0, show=None, window=None):
             show(*point)
             window = _under(user32, point)  # it may have changed meanwhile
         guard.check()
-        if action == "scroll":
+        drawn = point and _class(user32, window).startswith(DRAWN)
+        if not point and _class(user32, window) == MODERN and not windows.in_front(window):
+            windows.front(window)  # behind others it has no caret, and what is typed would be lost
+            guard.wait(0.2)
+        if drawn and action != "move":
+            _touch(user32, window, action if action in ("scroll", "right_click", "double_click") else "click", point, amount)
+            if action in ("type", "key"):
+                guard.wait(0.25)
+                _type(user32, window, point, text) if action == "type" else _press(user32, window, codes)
+        elif action == "scroll":
             _post(user32, window, _WHEEL, (int(amount or -3) * 120 & 0xFFFF) << 16, _pack(*point))
         elif action == "right_click":
             _click(user32, window, point, _RIGHT)

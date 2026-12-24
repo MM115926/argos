@@ -586,9 +586,14 @@ class Agent:
                 with ThreadPoolExecutor(max_workers=min(4, len(helpers))) as pool:
                     running = {c["id"]: pool.submit(self._call, box, c, emit, ask) for c in helpers}
                     early = {number: job.result() for number, job in running.items()}
+            lost = False  # an action on the desktop failed: those after it counted on it
             for call in calls:
+                if lost and call["name"] == "computer":
+                    early[call["id"]] = ("Not done: the action before it failed. Look at the screen and decide again.", [], False)
+                    emit({"type": "tool", "id": call["id"], "name": call["name"], "args": _short(call["args"])})
                 # Every call needs its result, even when cancelled, or the API rejects the history
                 output, pictures, ok = early.pop(call["id"], None) or self._call(box, call, emit, ask)
+                lost = lost or call["name"] == "computer" and not ok
                 if reply["truncated"] and "_invalid" in call["args"]:
                     output = ("Error: the call was cut off by the length limit. Do it in smaller pieces "
                               "(write_file with the first part, then edit_file to add the rest).")

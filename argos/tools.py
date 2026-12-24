@@ -18,6 +18,7 @@ from .phrases import Phrases
 # Key combos that close, delete or quit need a yes every time, even in free mode
 SEND_KEYS = {"enter", "ctrl+enter"}
 RISKY_KEYS = {"alt+f4", "ctrl+w", "ctrl+shift+w", "shift+delete", "delete", "ctrl+shift+delete", "ctrl+alt+delete"}
+CLICKS = ("click", "double_click", "right_click")
 BUTTON_NAME = 60  # characters: anything longer under the pointer is content, not the name of a button
 
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "target", "dist", "build", ".godot"}
@@ -103,7 +104,7 @@ SPECS = [
           "click_name presses the control with that exact name (text) and fill replaces what the text field called "
           "name holds with text; amount picks which one if several share it. With window (part of its title) these "
           "three work in a window behind others, so the user can go on with something else; windows lists them. "
-          "open, front and screenshot need no x or y. type and key click at x,y first; without them they go where the caret already is, in the window you last used. The others need monitor, x and y. text "
+          "open, front and screenshot need no x or y. type and key click at x,y first; without them they go where the caret already is, in the window you last used. The others need x and y, and monitor if it is not the one of the last picture. text "
           "is what to type or a shortcut such as ctrl+s. amount scrolls (negative: down). Some programs (games, "
           "some terminals) ignore your mouse and keyboard: if a screenshot shows that nothing happened, repeat with "
           "borrow=true, which takes the user's own for a moment and asks them first.",
@@ -378,6 +379,7 @@ class Toolbox:
         self.phrases = Phrases(self.home)
         self.reminders = self.overlay = self.orb = self.narrator = None
         self.used = self.touched = None  # the window it is working in, and the last point it used there
+        self.pictured = None  # the monitor of the last picture the model got: where its x and y are, unless it says so
         self.may_look = lambda: False  # whether the user already lets it see the screen without asking
         self.called = lambda: False  # whether the user has said something in the meantime
         self.rings = True  # show where a click is going
@@ -428,8 +430,7 @@ class Toolbox:
                 else:
                     names, password = uia.at(*self.touched)
             else:
-                point = control.real_point(screen.monitors(), int(args["monitor"]), int(args["x"]), int(args["y"]))
-                names, password = uia.at(*point)
+                names, password = uia.at(*self._spot(args))
         except (KeyError, TypeError, ValueError, OSError):
             pass  # a bad point fails by itself when it runs; a window that tells nothing cannot be checked
         if password and action == "type":
@@ -472,11 +473,15 @@ class Toolbox:
             self.sends -= 1
         return True
 
+    def _spot(self, args):
+        """The place of an action in real pixels."""
+        return control.real_point(screen.monitors(), int(args.get("monitor") or self.pictured), int(args["x"]), int(args["y"]))
+
     def _chat(self, args):
         """The window an action goes to, if it is one to write to people."""
         try:
             if "x" in args:
-                window = windows.under(*control.real_point(screen.monitors(), int(args["monitor"]), int(args["x"]), int(args["y"])))
+                window = windows.under(*self._spot(args))
             elif args.get("window"):
                 window = windows.named(str(args["window"]))
             else:
@@ -912,7 +917,7 @@ class Toolbox:
         try:
             if action != "steps":
                 before = self._before(args)
-                return self._shown(self._act(args), before)
+                return self._shown(self._act(args), before, action in CLICKS)
             return self._steps(args)
         except control.Stopped as stop:  # Esc twice or the mouse: the user wants the whole run to end
             if self.cancel:
@@ -942,11 +947,11 @@ class Toolbox:
                 screen.settled(self._watched(), screen.monitors(), before, 0.8)  # what it opens has to be there
             elif number == len(steps) and step["action"] in ("open", "front"):
                 done = text
-        return self._shown(done, before)
+        return self._shown(done, before, done == "Done." and steps[-1]["action"] in CLICKS)
 
     def _before(self, args):
         """How the monitor looks before an action, to notice when it has answered."""
-        number = args.get("monitor") or self._watched()
+        number = args.get("monitor") or "x" in args and self.pictured or self._watched()
         found = screen.monitors()
         return screen.picture(screen.grab(int(number), found)) if self.sees and 1 <= int(number) <= len(found) else None
 
@@ -955,10 +960,13 @@ class Toolbox:
         window = self.used or next((w for w, _ in windows.listing()), None)
         return windows.monitor(window) if window else 1
 
-    def _shown(self, text, before=None):
+    def _shown(self, text, before=None, clicked=False):
         """What an action did and how the monitor ends up."""
         number, found = self._watched(), screen.monitors()
         image = screen.settled(number, found, before)
+        self.pictured = number
+        if clicked and before is not None and not screen.differ(before, screen.picture(image)):
+            text += " But nothing changed on the screen: the click may not have worked. Do not go on as if it had."
         if not self.sees:  # no picture for it: the text on the screen and where it is
             return f"{text} What monitor {number} shows now:\n" + self._describe(image), []
         return f"{text} The image shows monitor {number} afterwards.", [screen.encode(image)]
@@ -974,7 +982,7 @@ class Toolbox:
             return self._named(args)[0]
         point = None
         if action not in ("type", "key") or "x" in args or "y" in args:
-            missing = [k for k in ("monitor", "x", "y") if k not in args]
+            missing = [k for k in ("monitor", "x", "y") if k not in args and not (k == "monitor" and self.pictured)]
             if missing:
                 raise ToolError(f"Missing arguments: {', '.join(missing)}")
         elif args.get("window"):
@@ -986,7 +994,7 @@ class Toolbox:
             raise ToolError("Say where with monitor, x and y, or bring the window to the front first")
         try:
             if "x" in args:
-                point = control.real_point(screen.monitors(), int(args["monitor"]), int(args["x"]), int(args["y"]))
+                point = self._spot(args)
             what = action, point, text, args.get("amount", 0)
             if args.get("borrow") and not point:
                 control.keyboard(action, text)
@@ -1073,7 +1081,8 @@ class Toolbox:
             with hands.watching() as guard:
                 self._aim(target["x"], target["y"])
                 guard.check()
-            if not uia.press(hwnd, target):
+            # What a modern window in front says it has pressed may stay as it was
+            if not behind and hands.modern(hwnd) or not uia.press(hwnd, target):
                 if behind:
                     raise ToolError("That control can only be used with the mouse: bring its window to the front with the front action")
                 hands.perform("click", (target["x"], target["y"]))
@@ -1214,6 +1223,7 @@ class Toolbox:
         if not 0 <= number <= len(found):
             raise ToolError(f"There is no monitor {number}. Monitors:\n{screen.describe(found)}")
         image = screen.grab(number, found)
+        self.pictured = number or None
         shown = f"monitor {number}" if number else "all monitors"
         text = f"Screenshot of {shown}. Monitors:\n{screen.describe(found)}"
         if self.sees:

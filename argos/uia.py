@@ -21,6 +21,7 @@ LIMIT = 400  # controls listed at most: a large web page has thousands
 
 _BOUNDS, _TYPE, _NAME, _PASSWORD, _OFFSCREEN = 30001, 30003, 30005, 30019, 30022
 _DESCENDANTS = 4
+_PAGE = 50030
 # Places in each interface's table of functions (UIAutomationClient.h)
 _RELEASE = 2
 _FROM_HANDLE, _FROM_POINT, _FOCUSED, _CONTROL_WALKER, _CACHE, _PROPERTY_CONDITION = 6, 7, 8, 14, 20, 23
@@ -29,7 +30,7 @@ _ADD_PROPERTY = 3
 _PARENT = 3
 _FIND_FIRST, _FIND_ALL, _FIND_ALL_CACHED = 5, 6, 8
 _LENGTH, _ITEM = 3, 4
-_NOW_TYPE, _NOW_NAME, _NOW_PASSWORD = 21, 23, 35
+_NOW_TYPE, _NOW_NAME, _NOW_PASSWORD, _NOW_BOUNDS = 21, 23, 35, 43
 _KEPT_TYPE, _KEPT_NAME, _KEPT_PASSWORD, _KEPT_BOUNDS = 53, 55, 67, 75
 
 
@@ -259,8 +260,24 @@ def _string(text):
         free(pointer)
 
 
+def _top(automation, hwnd):
+    """Where to look for the controls of a window. A modern one that holds a page, such as WhatsApp, repeats it about
+    80 times: 23,000 controls that take seconds, and none with a name of its own. One of the pages has them all."""
+    root, name = automation.object(_FROM_HANDLE, (wintypes.HWND, int(hwnd))), ctypes.create_unicode_buffer(100)
+    control._user32().GetClassNameW(wintypes.HWND(int(hwnd)), name, 100)
+    if not root or name.value != "WinUIDesktopWin32WindowClass":
+        return root
+    page = automation.object(_PROPERTY_CONDITION, (ctypes.c_int, _TYPE), (_Variant, _Variant(3, value=_PAGE)))
+    found = root.object(_FIND_FIRST, (ctypes.c_int, _DESCENDANTS), (ctypes.c_void_p, page.pointer))
+    if not found:
+        return root
+    whole, held = root.get(_NOW_BOUNDS, wintypes.RECT), found.get(_NOW_BOUNDS, wintypes.RECT)
+    size = lambda box: (box.right - box.left) * (box.bottom - box.top)
+    return found if size(held) > 0.8 * size(whole) else root  # a small page leaves controls outside it
+
+
 def _controls(automation, hwnd, kinds=CLICKABLE, keep=None):
-    root = automation.object(_FROM_HANDLE, (wintypes.HWND, int(hwnd)))
+    root = _top(automation, hwnd)
     if not root:
         return []
     visible = automation.object(_PROPERTY_CONDITION, (ctypes.c_int, _OFFSCREEN), (_Variant, _Variant(11, value=0)))
