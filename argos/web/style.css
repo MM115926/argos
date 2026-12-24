@@ -470,6 +470,10 @@ body.still * { animation: none !important; transition: none !important; }
 .setting select { width: auto; min-width: 100px; max-width: 200px; }
 .setting input:not([type]) { width: 170px; }
 .setting.n8n #n8n-url { width: 170px; }
+.setting > .key { flex: none; display: flex; align-items: center; gap: 8px; }
+.setting .key input { width: 130px; }
+.key b { font-weight: 500; color: var(--ok); }
+.key b::before { content: "\2713  "; }
 #settings .panel-head { position: sticky; top: 0; z-index: 1; background: var(--surface); }
 
 /* logs */

@@ -11,7 +11,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import clipboard, codemap, control, documents, guide, hands, n8n, sandbox, screen, sketch, uia, web_tools, windows
+from . import clipboard, codemap, control, documents, guide, hands, hooks, n8n, sandbox, screen, sketch, uia, web_tools, windows
 from .instant import Apps, launch
 from .phrases import Phrases
 
@@ -175,13 +175,20 @@ SPECS = [
     _spec("memory", "Keep something for later conversations. action: add (text), replace (old by text) or "
           "remove (old). scope: chat (only this conversation) or global (every conversation). What is saved "
           "is already in your instructions. Not for the progress of a small task.", ["action", "scope"], action=_S, scope=_S, text=_S, old=_S),
+    _spec("hooks", "The user's hooks: PowerShell that runs by itself before or after your tools. Only when the user asks "
+          "for one; they approve each change. action: list; add (when: before or after, tools: a regular expression for "
+          "the whole tool name, such as write_file|edit_file, empty for all, command); change (number, and what changes); "
+          "remove (number). The command gets the call as JSON on its input, and $env:ARGOS_TOOL and $env:ARGOS_PATH. "
+          "Before: exit 2 stops the call and what it prints is the reason. After: what it prints is added to the "
+          "result. Try the command with run_command first.",
+          ["action"], action=_S, number=_I, when=_S, tools=_S, command=_S),
 ]
 
 # Everything that changes something or sends something out. A web address can carry data away.
 ASK = {"write_file", "edit_file", "run_command", "process", "web_search", "web_fetch", "computer", "screen",
        "clipboard"}
 # Not offered in the sandbox: they would reach outside it
-OUTSIDE = ("web_search", "web_fetch", "computer", "screen", "look", "point", "clipboard", "n8n")
+OUTSIDE = ("web_search", "web_fetch", "computer", "screen", "look", "point", "clipboard", "n8n", "hooks")
 STEPS = {"open", "front", "click_name", "fill", "click", "double_click", "right_click", "move", "type", "key", "scroll"}
 MOST_STEPS = 12
 TODO_MARKS = {"pending": "[ ]", "active": "[>]", "done": "[x]"}
@@ -394,8 +401,10 @@ class Toolbox:
 
     def forced(self, name, args):
         """Needs the user's yes even in free mode, and "always" does not skip it: a control whose name says
-        it deletes, sends or buys, a password field, keys that close or delete, and a message nobody asked for."""
+        it deletes, sends or buys, a password field, keys that close or delete, a message nobody asked for, and a change of the hooks."""
         self.under = ""
+        if name == "hooks":  # it would go on running by itself, in every chat
+            return args.get("action") != "list"
         if name != "computer":
             return False
         action = args.get("action")
@@ -563,6 +572,8 @@ class Toolbox:
             return f"{str(action).capitalize()} n8n workflow {args.get('id')}"
         if name == "code_map":
             return "Read the names of the files and functions in\n" + "\n".join(str(self.resolve(f)) for f in self._folders(args))
+        if name == "hooks":
+            return hooks.plan(self.home, args)[1]
         if name == "clipboard":
             if args.get("action") == "write":
                 return f"Replace what is on your clipboard with:\n{args.get('text', '')}"
@@ -1133,6 +1144,12 @@ class Toolbox:
         try:
             return self.orb(str(args.get("form") or ""), str(args.get("color") or ""), int(args.get("seconds") or 30),
                             str(args.get("action") or ""), args.get("parts"), args.get("speed") or 1)
+        except ValueError as error:
+            raise ToolError(str(error)) from None
+
+    def _hooks(self, args):
+        try:
+            return hooks.change(self.home, args)
         except ValueError as error:
             raise ToolError(str(error)) from None
 

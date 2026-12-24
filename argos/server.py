@@ -519,7 +519,8 @@ class App:
                 raise ValueError("Unknown model")
             data["fallback"] = str(body["fallback"] or "")
         if isinstance(body.get("n8n"), dict):
-            self.config.save_n8n(body["n8n"].get("url"), str(body["n8n"].get("key") or ""), body["n8n"].get("folder"))
+            self.config.save_n8n(body["n8n"].get("url"), str(body["n8n"].get("key") or ""), body["n8n"].get("folder"),
+                                 body["n8n"].get("remove") is True)
         if "free_mode" in body:
             data["free_mode"] = body["free_mode"] is True
             self.agent.always.clear()

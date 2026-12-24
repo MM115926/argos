@@ -268,7 +268,7 @@
         </select>
       </label>
       <label class="full">Server URL<input name="url" required spellcheck="false"></label>
-      <label class="full">API key<input name="key" type="password" autocomplete="off"></label>
+      <label class="full"><span id="key-label">API key</span><input name="key" type="password" autocomplete="off"></label>
       <label>Model<input name="model" spellcheck="false" placeholder="Empty: the server decides"></label>
       <label title="Replaced by the server's own figure when it reports one">Context (tokens, auto)<input name="context" type="number" min="2048" step="1024"></label>
       <label class="full">Tools
@@ -452,8 +452,9 @@
     </section>
     <section data-page="connections">
       <h3 class="page-name">Connections</h3><p class="page-about">Other programs, accounts and your own commands</p>
-  <div class="setting"><span><strong>Hugging Face token</strong><small id="hf-state"></small></span><input type="password" id="hf-token" autocomplete="new-password" aria-label="Hugging Face token"><button type="button" id="hf-save" class="ghost">Save</button></div>
-  <div class="setting n8n"><span><strong>n8n</strong><small id="n8n-state"></small></span><input type="url" id="n8n-url" placeholder="http://localhost:5678" aria-label="n8n address"><input type="password" id="n8n-key" autocomplete="new-password" placeholder="API key" aria-label="n8n API key"><button type="button" id="n8n-save" class="ghost">Save</button></div>
+  <div class="setting"><span><strong>Hugging Face token</strong><small>For private or gated models</small></span><span class="key" id="hf-key-row"><b>Saved</b><button type="button" class="ghost change">Change</button><input type="password" id="hf-token" autocomplete="new-password" placeholder="Paste it here" aria-label="Hugging Face token"><button type="button" class="ghost save">Save</button><button type="button" class="ghost danger remove">Remove</button><button type="button" class="ghost cancel">Cancel</button></span></div>
+  <div class="setting n8n"><span><strong>n8n</strong><small>Its address, to let Argos build your workflows</small></span><input type="url" id="n8n-url" placeholder="http://localhost:5678" aria-label="n8n address"></div>
+  <div class="setting"><span><strong>n8n API key</strong><small id="n8n-state"></small></span><span class="key" id="n8n-key-row"><b>Saved</b><button type="button" class="ghost change">Change</button><input type="password" id="n8n-key" autocomplete="new-password" placeholder="Paste it here" aria-label="n8n API key"><button type="button" class="ghost save">Save</button><button type="button" class="ghost danger remove">Remove</button><button type="button" class="ghost cancel">Cancel</button></span></div>
   <h4>Extend Argos</h4>
   <div class="setting"><span><strong>Commands</strong><small id="commands-info">Saved prompts: type /name. Markdown files; $ARGUMENTS takes what follows the name</small></span><button type="button" id="open-commands" class="ghost">Open folder</button></div>
   <div class="setting"><span><strong>Hooks</strong><small>Your own commands before or after its tools, in hooks.json. Before: exit code 2 stops the call</small></span><button type="button" id="edit-hooks" class="ghost">Edit</button></div>

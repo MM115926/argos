@@ -10,7 +10,7 @@ let images = [];
 let files = [];
 const queued = [];
 let streaming = false;
-let n8nChecked = false;  // after Save, the result of the check stays shown
+let n8nFound = "";  // after Save, the result of the check stays shown
 let editing = null;
 let probed = "";
 
@@ -102,7 +102,7 @@ const TOOLS = {
   list_dir: ["List folder", "folder"], glob: ["Find files", "search"], grep: ["Search code", "search"],
   run_command: ["Run command", "term"], look: ["Look", "eye"], screen: ["Screenshot", "image"], process: ["Background command", "term"],
   web_search: ["Search the web", "search"], web_fetch: ["Read web page", "file"], computer: ["Mouse and keyboard", "bolt"],
-  task: ["Helper agent", "book"], skill: ["Load skill", "book"], todo: ["Checklist", "check"], propose_plan: ["Proposed plan", "check"], ask_user: ["Question", "book"], clipboard: ["Clipboard", "copy"], n8n: ["n8n workflow", "bolt"], code_map: ["Project map", "search"],
+  task: ["Helper agent", "book"], skill: ["Load skill", "book"], todo: ["Checklist", "check"], propose_plan: ["Proposed plan", "check"], ask_user: ["Question", "book"], clipboard: ["Clipboard", "copy"], n8n: ["n8n workflow", "bolt"], hooks: ["Hooks", "bolt"], code_map: ["Project map", "search"],
 };
 const MD = {
   instructions: { title: "Custom instructions", about: "Markdown added to every chat, in any folder", limit: 20000,
@@ -216,7 +216,7 @@ function permission(event) {
     box.remove();
   });
   const what = { run_command: "running this command", write_file: "writing this file", edit_file: "editing this file", look: "turning on the camera", screen: "taking a screenshot",
-    process: "controlling this background command", web_search: "searching the web for this", web_fetch: "reading this web page", code_map: "reading which files these folders have", n8n: "changing your n8n workflows",
+    process: "controlling this background command", web_search: "searching the web for this", web_fetch: "reading this web page", code_map: "reading which files these folders have", n8n: "changing your n8n workflows", hooks: "changing your hooks, which run by themselves",
     computer: "using the mouse and keyboard" }[event.tool]
     || (event.tool.startsWith("mcp__") ? "using this MCP tool" : "reading outside the working folder");
   if (event.tool === "ask_user") {
@@ -486,10 +486,10 @@ function renderSide() {
   $("#workspace").title = config.workspace;
   $("#free").checked = config.free_mode;
   $("#sandbox").checked = config.sandbox;
-  if (document.activeElement !== $("#n8n-url")) $("#n8n-url").value = config.n8n?.url || "";
-  if (!n8nChecked) $("#n8n-state").textContent = config.n8n?.has_key ? "Connected: Argos can build and run your workflows"
-    : "Address and API key (n8n → Settings → n8n API) to let Argos build your workflows";
-  $("#hf-state").textContent = config.has_hf_token ? "Saved. Empty and Save to remove it" : "For private or gated models";
+  const address = $("#n8n-url"), kept = config.n8n?.url || "";
+  if (address.dataset.kept !== kept) address.value = address.dataset.kept = kept;  // what is being typed stays
+  hfKey.show(config.has_hf_token);
+  showN8n();
 
   const profile = activeProfile();
   const folder = config.workspace.split(/[\\/]/).filter(Boolean).pop();
@@ -825,24 +825,49 @@ $("#free").onchange = safe(async (e) => {
 
 $("#sandbox").onchange = (e) => settings({ sandbox: e.target.checked });
 $("#edit-mcp").onclick = safe(() => api("/api/system/mcp", {}));
-$("#n8n-save").onclick = safe(async () => {
-  await api("/api/settings", { n8n: { url: $("#n8n-url").value, key: $("#n8n-key").value } });
-  $("#n8n-key").value = "";
-  n8nChecked = true;
+// A key never comes back to the page: once saved it says so, and its field only shows to change it
+function keyRow(row, save) {
+  const part = (name) => row.querySelector(name), field = part("input");
+  let saved = false, edit = false;
+  const draw = () => {
+    const open = edit || !saved, typed = !!field.value.trim();
+    part("b").hidden = part(".change").hidden = open;
+    field.hidden = !open;
+    part(".save").hidden = !open || (saved && !typed);
+    part(".save").disabled = !typed;
+    part(".remove").hidden = !open || !saved || typed;
+    part(".cancel").hidden = !open || !saved;
+  };
+  const end = () => { edit = false; field.value = ""; draw(); };
+  const send = safe(async (remove) => { await save(remove ? "" : field.value, remove); end(); await refresh(); });
+  part(".change").onclick = () => { edit = true; draw(); field.focus(); };
+  part(".cancel").onclick = end;
+  part(".save").onclick = () => send(false);
+  part(".remove").onclick = () => send(true);
+  field.oninput = draw;
+  return { show(now) { saved = !!now; draw(); }, end };
+}
+
+const hfKey = keyRow($("#hf-key-row"), (token) => api("/api/hub/token", { token }));
+const n8nKey = keyRow($("#n8n-key-row"), async (key, remove) => {
+  await api("/api/settings", { n8n: { url: $("#n8n-url").value, key, remove } });
+  n8nFound = "";
+  if (remove) return;
   try {
-    const found = await api("/api/n8n/check", {});
-    $("#n8n-state").textContent = `Connected: ${found.workflows} workflow(s)`;
+    n8nFound = `Connected: ${(await api("/api/n8n/check", {})).workflows} workflow(s)`;
   } catch (error) {
-    $("#n8n-state").textContent = error.message;
+    n8nFound = error.message;
   }
-  await refresh();
 });
 
-$("#hf-save").onclick = safe(async () => {
-  await api("/api/hub/token", { token: $("#hf-token").value });
-  $("#hf-token").value = "";
-  await refresh();
-});
+function showN8n() {
+  const { config } = state;
+  const saved = config.n8n?.has_key, moved = $("#n8n-url").value.trim().replace(/\/+$/, "") !== (config.n8n?.url || "");
+  n8nKey.show(saved && !moved);  // the key belongs to its address
+  $("#n8n-state").textContent = saved && moved ? "Another address needs its key again" : n8nFound
+    || (saved ? "Argos can build and run your workflows" : "From n8n → Settings → n8n API");
+}
+$("#n8n-url").oninput = showN8n;
 
 const newChat = safe(async () => { await api("/api/chat/new", {}); await refresh(true); input.focus(); });
 $("#new-chat").onclick = newChat;
@@ -900,7 +925,8 @@ function openProfile(profile) {
   for (const key of ["name", "type", "url", "model", "context"]) form.elements[key].value = data[key];
   form.elements.tools.value = data.tools || "native";
   form.elements.vision.checked = !!data.vision;
-  form.elements.key.placeholder = data.has_key ? "Stored. Leave empty to keep it" : "Only if the server asks for one";
+  form.elements.key.placeholder = data.has_key ? "••••••••••••  type to replace it" : "Only if the server asks for one";
+  $("#key-label").textContent = data.has_key ? "API key · saved" : "API key";
   $("#delete-profile").hidden = !profile;
   probeText("");
   showModels([]);

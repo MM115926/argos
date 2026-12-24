@@ -408,7 +408,7 @@ class Agent:
                      "orb": self.orb and self.config.data["voice"]["enabled"],
                      "point": self.overlay and (self.vision or box.sees)}
         available["computer"] = box.sees or bool(self.vision)  # without sight, the text on the screen gives the places
-        available["task"] = available["memory"] = available["todo"] = not self.helper
+        available["task"] = available["memory"] = available["todo"] = available["hooks"] = not self.helper
         available["code_map"] = bool(codemap.program())
         available["n8n"] = bool(box.n8n.get("url"))  # drawing needs no key
         if box.sandboxed:
@@ -678,7 +678,7 @@ class Agent:
             return "Cancelled by the user", [], False
         emit({"type": "tool", "id": call["id"], "name": name, "args": _short(args)})
         try:
-            if name in ("write_file", "edit_file"):  # only into files on this PC, never out of it
+            if name in ("write_file", "edit_file", "hooks"):  # only into files on this PC, never out of it
                 args = redact.restore(args)
                 if any(isinstance(v, str) and redact.MARK.search(v) for v in args.values()):
                     raise ToolError("Not done: the text holds a secret mark from an earlier session, which "

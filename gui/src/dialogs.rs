@@ -107,6 +107,9 @@ pub struct SettingsDialog {
     shown: Option<usize>,
     search: String,
     hf_token: String,
+    /// The saved keys that are being changed
+    hf_edit: bool,
+    n8n_edit: bool,
     /// n8n: the address while it is being typed, the key, and the answer of the last check
     n8n_url: Option<String>,
     n8n_key: String,
@@ -218,6 +221,35 @@ fn field(ui: &mut Ui, label: &str, value: &mut String, hint: &str, password: boo
     ui.label(RichText::new(label).size(12.0).color(SOFT));
     ui.add(egui::TextEdit::singleline(value).hint_text(hint).password(password).desired_width(f32::INFINITY)
         .margin(FIELD))
+}
+
+enum KeyChange { None, Save, Remove }
+
+/// A key that never comes back to the window: once saved it says so, and its field only shows to change it.
+fn key_setting(ui: &mut Ui, title: &str, detail: &str, saved: bool, edit: &mut bool, value: &mut String) -> KeyChange {
+    let mut change = KeyChange::None;
+    setting(ui, title, detail, |ui| {
+        if saved && !*edit {
+            *edit = ghost(ui, "Change").clicked();
+            ui.label(RichText::new("Saved").color(OK));
+            ui.label(glyph(icon::CHECK, 13.0, OK));
+            return;
+        }
+        if saved && ghost(ui, "Cancel").clicked() {
+            *edit = false;
+            value.clear();
+        }
+        let typed = !value.trim().is_empty();
+        if saved && !typed {
+            if danger(ui, "Remove").clicked() {
+                change = KeyChange::Remove;
+            }
+        } else if ui.add_enabled_ui(typed, |ui| ghost(ui, "Save")).inner.clicked() {
+            change = KeyChange::Save;
+        }
+        ui.add(egui::TextEdit::singleline(value).margin(FIELD).password(true).hint_text("Paste it here").desired_width(100.0));
+    });
+    change
 }
 
 thread_local! {
@@ -450,8 +482,9 @@ impl App {
                 });
             });
             test |= field(ui, "Server URL", &mut form.url, "", false).lost_focus();
-            let hint = if form.has_key { "Stored. Leave empty to keep it" } else { "Only if the server asks for one" };
-            let key = field(ui, "API key", &mut form.key, hint, true);
+            let hint = if form.has_key { "••••••••••••  type to replace it" } else { "Only if the server asks for one" };
+            let label = if form.has_key { "API key · saved" } else { "API key" };
+            let key = field(ui, label, &mut form.key, hint, true);
             test |= key.lost_focus() && !form.key.is_empty();
             ui.columns(2, |half| {
                 field(&mut half[0], "Model", &mut form.model, "Empty: the server decides", false);
@@ -1084,6 +1117,9 @@ impl App {
         if close || (escaped && self.confirm.is_none()) {
             self.settings.open = false;
             self.settings.shown = None;
+            (self.settings.hf_edit, self.settings.n8n_edit) = (false, false);
+            self.settings.hf_token.clear();
+            self.settings.n8n_key.clear();
             self.settings.search.clear();
         }
     }
@@ -1276,44 +1312,48 @@ impl App {
     }
 
     fn connection_settings(&mut self, ui: &mut Ui) {
-        let token = if self.config()["has_hf_token"] == true {
-            "Saved. Empty and Save to remove it"
-        } else {
-            "For private or gated models"
-        };
-        setting(ui, "Hugging Face token", token, |ui| {
-            if ghost(ui, "Save").clicked() {
-                let value = std::mem::take(&mut self.settings.hf_token);
-                self.send_then("/api/hub/token", json!({"token": value}), |app, _| app.refresh());
-            }
-            ui.add(egui::TextEdit::singleline(&mut self.settings.hf_token).margin(FIELD).password(true).desired_width(100.0));
-        });
+        let saved = self.config()["has_hf_token"] == true;
+        let dialog = &mut self.settings;
+        let change = key_setting(ui, "Hugging Face token", "For private or gated models", saved, &mut dialog.hf_edit, &mut dialog.hf_token);
+        if !matches!(change, KeyChange::None) {
+            self.settings.hf_edit = false;
+            let value = std::mem::take(&mut self.settings.hf_token);
+            self.send_then("/api/hub/token", json!({"token": value}), |app, _| app.refresh());
+        }
         let saved_url = text(&self.config()["n8n"]["url"]).to_owned();
-        let state = if !self.settings.n8n_state.is_empty() {
-            self.settings.n8n_state.clone()
-        } else if self.config()["n8n"]["has_key"] == true {
-            "Connected: Argos can build and run your workflows".to_owned()
-        } else {
-            "From n8n → Settings → n8n API".to_owned()
-        };
+        let saved = self.config()["n8n"]["has_key"] == true;
         setting(ui, "n8n", "Its address, to let Argos build your workflows", |ui| {
             let url = self.settings.n8n_url.get_or_insert_with(|| saved_url.clone());
             ui.add(egui::TextEdit::singleline(url).margin(FIELD).hint_text("http://localhost:5678").desired_width(150.0));
         });
-        setting(ui, "n8n API key", &state, |ui| {
-            if ghost(ui, "Save").clicked() {
-                let url = self.settings.n8n_url.take().unwrap_or_else(|| saved_url.clone());
-                let key = std::mem::take(&mut self.settings.n8n_key);
-                self.send_then("/api/settings", json!({"n8n": {"url": url, "key": key}}), |app, _| {
+        // The key belongs to its address: another one needs it again
+        let moved = self.settings.n8n_url.as_ref().is_some_and(|url| url.trim().trim_end_matches('/') != saved_url);
+        let state = if moved && saved {
+            "Another address needs its key again".to_owned()
+        } else if !self.settings.n8n_state.is_empty() {
+            self.settings.n8n_state.clone()
+        } else if saved {
+            "Argos can build and run your workflows".to_owned()
+        } else {
+            "From n8n → Settings → n8n API".to_owned()
+        };
+        let dialog = &mut self.settings;
+        let change = key_setting(ui, "n8n API key", &state, saved && !moved, &mut dialog.n8n_edit, &mut dialog.n8n_key);
+        if !matches!(change, KeyChange::None) {
+            let url = self.settings.n8n_url.take().unwrap_or(saved_url);
+            let key = std::mem::take(&mut self.settings.n8n_key);
+            let remove = matches!(change, KeyChange::Remove);
+            self.settings.n8n_edit = false;
+            self.settings.n8n_state.clear();
+            self.send_then("/api/settings", json!({"n8n": {"url": url, "key": key, "remove": remove}}), move |app, _| {
+                app.refresh();
+                if !remove {
                     app.send_then("/api/n8n/check", json!({}), |app, found| {
                         app.settings.n8n_state = format!("Connected: {} workflow(s)", found["workflows"]);
-                        app.refresh();
                     });
-                });
-            }
-            ui.add(egui::TextEdit::singleline(&mut self.settings.n8n_key).margin(FIELD).password(true)
-                .hint_text("API key").desired_width(90.0));
-        });
+                }
+            });
+        }
         group(ui, "Extend Argos");
         let names: Vec<String> = list(&self.state["commands"]).iter().map(|c| format!("/{}", text(&c["name"]))).collect();
         let about = if names.is_empty() { "Saved prompts: type /name".to_owned() } else { format!("Type {}", names.join(", ")) };

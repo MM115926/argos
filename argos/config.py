@@ -183,14 +183,14 @@ class Config:
         return {"url": found.get("url", ""), "key": unseal(found.get("key_sealed", "")),
                 "folder": found.get("folder", ""), "home": str(self.home)}
 
-    def save_n8n(self, url, key="", folder=None):
+    def save_n8n(self, url, key="", folder=None, remove=False):
         url = str(url or "").strip().rstrip("/")
         if url and not url.startswith(("http://", "https://")):
             raise ValueError("The n8n address must start with http:// or https://")
         with self.lock:
             previous = self.data["n8n"]
             # Like a model's key: it never travels to another address
-            sealed = previous.get("key_sealed", "") if previous.get("url") == url else ""
+            sealed = previous.get("key_sealed", "") if previous.get("url") == url and not remove else ""
             if key.strip():
                 sealed = seal(key.strip())
             folder = previous.get("folder", "") if folder is None else str(folder).strip().strip('"')

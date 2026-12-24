@@ -2324,6 +2324,45 @@ class UserHooks(WithModel):
         self.assertIn("no commands today", stopped)
         self.assertIn(f"checked write_file {self.work / 'a.txt'}", written)
 
+    def test_the_agent_writes_a_hook_only_with_a_yes_even_in_free_mode(self):
+        self.config.data["free_mode"] = True
+        new = {"action": "add", "when": "after", "tools": "write_file", "command": "Write-Output 'checked by the new hook'"}
+        asked, answers = [], ["deny", "always", "allow"]
+        ask = lambda call, tool, preview, *rest: asked.append((tool, preview)) or answers.pop(0)
+        self.fake.openai(calls=[("hooks", new)])
+        self.fake.openai(calls=[("hooks", new)])
+        self.fake.openai(calls=[("write_file", {"path": "a.txt", "content": "x"}), ("hooks", {"action": "list"})])
+        self.fake.openai(calls=[("hooks", {"action": "remove", "number": 1})])
+        self.fake.openai("Done.")
+        agent = Agent(self.config, self.skills)
+        agent.run("check every file", [], self.events.append, ask)
+        said = [m["content"] for m in agent.messages if m["role"] == "tool"]
+        self.assertIn("did not allow", said[0])
+        self.assertIn("Saved", said[1])
+        self.assertIn("checked by the new hook", said[2])  # it counts at once
+        self.assertIn("1. after write_file", said[3])
+        self.assertEqual([tool for tool, _ in asked], ["hooks"] * 3)  # "always" does not cover the next one
+        self.assertIn(new["command"], asked[0][1])
+        self.assertTrue(asked[2][1].startswith("Remove this hook"))
+        self.assertEqual(hooks.load(self.config.home), [])
+
+    def test_a_change_keeps_the_rest_and_a_bad_one_writes_nothing(self):
+        self.write({"when": "before", "tools": "run_command", "command": "exit 0", "note": "mine"}, {"when": "after", "command": "one"})
+        hooks.change(self.config.home, {"action": "change", "number": 1, "command": "exit 2"})
+        self.assertEqual(hooks.load(self.config.home), [{"when": "before", "tools": "run_command", "command": "exit 2", "note": "mine"},
+                                                        {"when": "after", "command": "one"}])
+        file = hooks.path(self.config.home)
+        before = file.read_bytes()
+        for bad in ({"action": "add", "when": "later", "command": "x"}, {"action": "add", "when": "after"}, {"action": "remove", "number": 3},
+                    {"action": "add", "when": "after", "tools": "(", "command": "x"}, {"action": "remove"}, {"action": "erase"}):
+            with self.assertRaises(ValueError):
+                hooks.change(self.config.home, bad)
+        self.assertEqual(file.read_bytes(), before)
+        file.write_text("{broken", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "left as it is"):
+            hooks.change(self.config.home, {"action": "add", "when": "after", "command": "x"})
+        self.assertEqual(file.read_text(encoding="utf-8"), "{broken")
+
     def test_broken_file_is_ignored(self):
         hooks.path(self.config.home).write_text("{broken", encoding="utf-8")
         self.assertEqual(hooks.run(self.config.home, self.work, "before", "x", {}), (False, ""))
@@ -2767,6 +2806,9 @@ class N8nWorkflows(Base):
         self.assertEqual(self.config.public()["n8n"], {"url": self.fake.url, "has_key": True})
         self.config.save_n8n(self.fake.url)  # saving the address again keeps the key
         self.assertEqual(self.config.n8n()["key"], "secret-key")
+        self.config.save_n8n(self.fake.url, remove=True)
+        self.assertEqual(self.config.public()["n8n"], {"url": self.fake.url, "has_key": False})
+        self.config.save_n8n(self.fake.url, "secret-key")
         self.config.save_n8n("http://elsewhere:5678")
         self.assertEqual(self.config.n8n()["key"], "")
         app = App(self.config)
