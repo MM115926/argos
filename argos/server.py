@@ -16,6 +16,7 @@ from .remote import Feed, Remote
 from . import __version__, applog, codemap, commands, desktop, hooks, documents, local, mcp, memory, n8n, overlay, providers, sandbox, screen, shapes, system, vision as vision_module, windows
 from . import voice as voice_module
 from .agent import Agent
+from .browser import Browser
 from .config import seal
 from .hub import Hub, search
 from .hub import active as hub_active
@@ -67,6 +68,7 @@ class App:
         self.task = None  # the scheduled task that is running
         self.ended = 0.0  # when the last run did
         self.schedule = Schedule(config.home, self.run_task)
+        self.browser = Browser(config.home)
         self.new_chat()
         self.voice = voice_module.Voice(self)
         self.schedule.begin()
@@ -136,7 +138,7 @@ class App:
         self.agent.chat_id = self.chat_id
         self.agent.gap = self.take_queued
         self.agent.reminders, self.agent.overlay = self.reminders, self.overlay
-        self.agent.schedule = self.schedule
+        self.agent.schedule, self.agent.browser = self.schedule, self.browser
         self.agent.narrator = lambda: self.voice
         self.agent.orb = lambda *look: self.voice.show(*look)
 
@@ -176,6 +178,7 @@ class App:
         self.overlay.close()
         self.reminders.close()
         self.schedule.close()
+        self.browser.close()
         self.remote.stop()
         self.stop_processes()
         self.mcp.stop()

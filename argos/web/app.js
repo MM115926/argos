@@ -101,7 +101,7 @@ const TOOLS = {
   memory: ["Memory", "book"], read_file: ["Read file", "file"], write_file: ["Write file", "pen"], edit_file: ["Edit file", "pen"],
   list_dir: ["List folder", "folder"], glob: ["Find files", "search"], grep: ["Search code", "search"],
   run_command: ["Run command", "term"], look: ["Look", "eye"], screen: ["Screenshot", "image"], process: ["Background command", "term"],
-  web_search: ["Search the web", "search"], web_fetch: ["Read web page", "file"], computer: ["Mouse and keyboard", "bolt"],
+  web_search: ["Search the web", "search"], web_fetch: ["Read web page", "file"], browser: ["Browser", "search"], computer: ["Mouse and keyboard", "bolt"],
   task: ["Helper agent", "book"], skill: ["Load skill", "book"], todo: ["Checklist", "check"], propose_plan: ["Proposed plan", "check"], ask_user: ["Question", "book"], clipboard: ["Clipboard", "copy"], n8n: ["n8n workflow", "bolt"], hooks: ["Hooks", "bolt"], code_map: ["Project map", "search"],
 };
 const MD = {
@@ -216,7 +216,7 @@ function permission(event) {
     box.remove();
   });
   const what = { run_command: "running this command", write_file: "writing this file", edit_file: "editing this file", look: "turning on the camera", screen: "taking a screenshot",
-    process: "controlling this background command", web_search: "searching the web for this", web_fetch: "reading this web page", code_map: "reading which files these folders have", n8n: "changing your n8n workflows", hooks: "changing your hooks, which run by themselves",
+    process: "controlling this background command", web_search: "searching the web for this", web_fetch: "reading this web page", browser: "doing this in its browser", schedule: "a task that it will do by itself", code_map: "reading which files these folders have", n8n: "changing your n8n workflows", hooks: "changing your hooks, which run by themselves",
     computer: "using the mouse and keyboard" }[event.tool]
     || (event.tool.startsWith("mcp__") ? "using this MCP tool" : "reading outside the working folder");
   if (event.tool === "ask_user") {
@@ -1470,7 +1470,7 @@ function renderApp() {
   $("#rules").hidden = !rules.length;
   $("#rule-list").replaceChildren(...rules.map((rule, index) => el("li", {},
     el("span", { text: rule.tool === "run_command" ? `Commands starting with "${rule.match}"`
-      : rule.tool === "web_fetch" ? `Pages on ${rule.match}` : rule.tool === "web_search" ? "Web searches" : rule.tool }),
+      : rule.tool === "web_fetch" ? `Pages on ${rule.match}` : rule.tool === "browser" ? `Its browser on ${rule.match}` : rule.tool === "web_search" ? "Web searches" : rule.tool }),
     el("button", { type: "button", class: "icon-button", title: "Remove", onclick: safe(async () => {
       await api("/api/rules/remove", { index });
       await refresh();

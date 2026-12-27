@@ -1329,6 +1329,7 @@ impl App {
                 let label = match tool {
                     "run_command" => format!("Commands starting with \"{matched}\""),
                     "web_fetch" => format!("Pages on {matched}"),
+                    "browser" => format!("Its browser on {matched}"),
                     "web_search" => "Web searches".to_owned(),
                     other => other.to_owned(),
                 };

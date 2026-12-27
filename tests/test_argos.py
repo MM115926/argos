@@ -6,6 +6,7 @@ import http.client
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -27,6 +28,7 @@ from argos import codemap, commands, hooks, redact, remote, web_tools
 import requests
 from argos import agent as agent_module
 from argos.agent import Agent, fit
+from argos.browser import Browser, BrowserError
 from argos.config import Config, seal, unseal
 from argos.tools import KILLS_BROWSERS, rule_allows, rule_for
 from argos.eyes import Eyes, Worker
@@ -2577,6 +2579,150 @@ class Spending(WithModel):
         self.config.save_profile({"name": "fake", "type": "anthropic", "url": self.fake.url})  # an older window says nothing of it
         self.assertEqual(self.config.profile("fake")["price"], [2.0, 10.0])
         self.assertEqual(app.state()["spending"], {"today": 0.0, "month": 0.0})
+
+
+PAGES = {
+    "/": """<title>Shop</title><h1>Welcome</h1><p>A <b>bold</b> word</p><p style="display:none">NOT SEEN</p>
+<label>Size <select id=s><option>Small<option>Large</select></label><label>Your name <input id=n></label><input type=password placeholder=Password>
+<button onclick="out.textContent='Hello '+n.value+' '+s.value+' '+event.isTrusted">Greet</button><p id=out></p>
+<button onclick="out.textContent='Answer '+confirm('Sure?')">Question</button><button onclick="out.textContent='It is gone'">Delete account</button>
+<form action="/paid"><input name=q aria-label=Coupon><button>Pay now</button></form><a href="/elsewhere">Partner</a>""",
+    "/paid": "<title>Paid</title><p>Thank you</p>", "/other": "<title>Other</title><p>Another site</p><button>Greet</button>",
+    "/long": "<title>Long</title>" + "".join(f"<p>Line number {i} of the page</p>" for i in range(3000))}
+
+
+@unittest.skipUnless(desktop.browser(), "needs Edge, Brave or Chrome")
+class OwnBrowser(WithModel):
+    """With a real browser that has no window, and pages of this PC."""
+
+    @classmethod
+    def setUpClass(cls):
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                path = self.path.split("?")[0]
+                if path == "/elsewhere":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://other.localhost:{cls.server.server_port}/other")
+                    self.end_headers()
+                    return
+                self.send_response(200 if path in PAGES else 404)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(PAGES.get(path, "").encode())
+
+        cls.server = ThreadingHTTPServer(("localhost", 0), Handler)
+        cls.url = f"http://localhost:{cls.server.server_port}"
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        cls.addClassCleanup(cls.server.server_close)
+        cls.addClassCleanup(cls.server.shutdown)
+        home = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.addClassCleanup(home.cleanup)
+        cls.web = Browser(home.name, headless=True)
+        cls.addClassCleanup(cls.web.close)
+
+    def setUp(self):
+        super().setUp()
+        self.box = Toolbox(self.work, self.config.home, self.skills)
+        self.box.browser = self.web
+
+    def do(self, action, **args):
+        args = {"action": action, **args}
+        self.forced = self.box.forced("browser", args)
+        text = self.box.run("browser", args)
+        return text[0] if isinstance(text, tuple) else text
+
+    def n(self, name):
+        return next(int(found.group(1)) for line in self.web.lines if (found := re.search(r'\[(\d+)\] [^\["]*"[^"]*' + re.escape(name), line)))
+
+    def test_reads_fills_in_and_presses(self):
+        page = self.do("open", url=self.url)
+        self.assertIn("# Welcome", page)
+        self.assertIn("bold", page)
+        self.assertNotIn("NOT SEEN", page)
+        self.assertNotIn("Large", page.split("options")[0])  # a list is called by its label, without its options
+        after = self.do("steps", steps=[{"action": "type", "n": self.n("Your name"), "text": "Zoë €"},
+                                        {"action": "select", "n": self.n("Size"), "text": "large"},
+                                        {"action": "click", "n": self.n("Greet")}])
+        self.assertIn("Hello Zoë € Large true", after)
+        self.assertNotIn("Welcome", after)  # only what is new
+        self.assertIn("Answer false", self.do("click", n=self.n("Question")))
+        self.assertIn("Welcome", self.do("read"))
+
+    def test_what_it_refuses(self):
+        self.do("open", url=self.url)
+        with self.assertRaisesRegex(ToolError, "written by the user"):
+            self.do("type", n=self.n("Password"), text="x")
+        for wrong in ("file:///C:/Windows/win.ini", f"localhost:{self.web.port}/json"):
+            self.assertRaises(ToolError, self.do, "open", url=wrong)
+        with self.assertRaisesRegex(ToolError, "not on the page any more"):
+            self.do("click", n=99999)
+
+    def test_pressing_what_pays_or_deletes_is_always_asked(self):
+        self.do("open", url=self.url)
+        delete, coupon = self.n("Delete account"), self.n("Coupon")
+        self.assertTrue(self.box.forced("browser", {"action": "click", "n": delete}))
+        self.assertIn("Delete account", self.box.preview("browser", {"action": "click", "n": delete}))
+        self.assertTrue(self.box.forced("browser", {"action": "type", "n": coupon, "text": "x", "enter": True}))
+        self.assertIn("Pay now", self.box.preview("browser", {"action": "type", "n": coupon, "text": "x", "enter": True}))
+        self.assertFalse(self.box.forced("browser", {"action": "type", "n": coupon, "text": "x"}))
+        # An Enter that comes after a step could not be seen before: it stops there
+        with self.assertRaisesRegex(ToolError, "Pay now"):
+            self.do("steps", steps=[{"action": "type", "n": coupon, "text": "x"}, {"action": "key", "text": "enter"}])
+        self.assertIn("Coupon", self.do("read"))
+        self.assertIn("Thank you", self.do("type", n=coupon, text="x", enter=True))  # after the yes
+
+    def test_free_mode_still_asks_for_it(self):
+        self.config.data["free_mode"] = True
+        self.do("open", url=self.url)
+        self.fake.openai(calls=[("browser", {"action": "click", "n": self.n("Delete account")})])
+        self.fake.openai("Not done.")
+        agent, asked = Agent(self.config, self.skills), []
+        agent.browser = self.web
+        agent.run("delete it", [], self.events.append, lambda *a: asked.append(a) or "deny")
+        self.assertIn("Delete account", asked[0][2])
+        self.assertEqual(len(asked[0]), 3)  # no lasting rule is offered
+        self.assertNotIn("It is gone", self.do("read"))
+
+    def test_one_yes_per_site_and_steps_stop_on_another(self):
+        self.do("open", url=self.url)
+        click = {"action": "click", "n": self.n("Partner")}
+        self.assertEqual(self.box.sites(click), {"localhost"})
+        self.assertEqual(rule_for("browser", click, self.box.sites(click)), {"tool": "browser", "match": "localhost"})
+        rules = [{"tool": "browser", "match": "example.com"}]
+        for url, allowed in (("https://shop.example.com/a", True), ("example.com", True), ("https://badexample.com", False), ("", False)):
+            args = {"action": "open", "url": url}
+            self.assertEqual(rule_allows(rules, "browser", args, self.box.sites(args)), allowed, url)
+        both = {"steps": [{"action": "open", "url": "example.com"}, {"action": "open", "url": "example.org"}]}
+        self.assertFalse(rule_allows(rules, "browser", both, self.box.sites(both)))
+        with mock.patch("argos.tools._covers", lambda match, host: match == host):  # other.localhost is not under localhost here
+            after = self.do("steps", steps=[click, {"action": "click", "n": 1}])
+        self.assertIn("Stopped after step 1: it led to another site, other.localhost", after)
+
+    def test_a_long_page_comes_in_parts_and_a_picture_can_be_seen(self):
+        first = self.do("open", url=self.url + "/long")
+        self.assertIn("Line number 0 ", first)
+        self.assertRegex(first, r"Part 1 of \d+")
+        parts = [first, *(self.do("read", part=n) for n in range(2, int(re.search(r"Part 1 of (\d+)", first).group(1)) + 1))]
+        whole = "\n".join(parts)
+        self.assertTrue(all(f"Line number {i} of" in whole for i in range(3000)))
+        self.box.sees = True
+        text, images = self.box.run("browser", {"action": "screenshot"})
+        self.assertTrue(base64.b64decode(images[0]).startswith(b"\xff\xd8"))
+        self.box.sees = False
+        self.assertRaises(ToolError, self.do, "screenshot")
+
+    def test_it_does_not_work_in_the_sandbox_nor_opens_to_look_at_a_call(self):
+        shut = Toolbox(self.work, self.config.home, self.skills, sandboxed=True)
+        shut.browser = self.web
+        self.assertRaisesRegex(ToolError, "sandbox", shut.run, "browser", {"action": "open", "url": self.url})
+        closed = Browser(self.config.home, headless=True)
+        self.box.browser = closed
+        self.assertFalse(self.box.forced("browser", {"action": "click", "n": 3}))
+        self.assertEqual(self.box.preview("browser", {"action": "open", "url": "example.com"}), "open example.com")
+        self.assertFalse(closed.running())
 
 
 class ScheduledTasks(WithModel):

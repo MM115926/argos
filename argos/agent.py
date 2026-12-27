@@ -332,7 +332,7 @@ class Agent:
         self.judge = None  # the profile that answers now, which also checks the goal
         self.cancel = threading.Event()
         self.steering = deque()
-        self.reminders = self.schedule = self.overlay = self.orb = self.narrator = None  # for the tools of the same name
+        self.reminders = self.schedule = self.browser = self.overlay = self.orb = self.narrator = None  # for the tools of the same name
         self.gap = lambda: None  # called between commands, to take in what is queued
         self.detach, self.announce = threading.Event(), set()
 
@@ -359,7 +359,7 @@ class Agent:
                        sandboxed=bool(data.get("sandbox")), processes=self.processes, chat=self.chat_id,
                        n8n_settings=self.config.n8n())
         box.detach, box.announce = self.detach, self.announce
-        box.schedule = self.schedule
+        box.schedule, box.browser = self.schedule, None if self.helper else self.browser
         box.reminders, box.overlay, box.orb, box.narrator = self.reminders, self.overlay, self.orb, \
             self.narrator and self.narrator()
         box.called = lambda: bool(self.steering)
@@ -525,6 +525,7 @@ class Agent:
 
         available = {"look": self.vision, "screen": self.vision or box.sees, "skill": active, "remind": self.reminders,
                      "schedule": self.schedule and not self.away and not self.helper,
+                     "browser": self.browser and not self.helper,  # it has one page in use: two would fight for it
                      "orb": self.orb and self.config.data["voice"]["enabled"],
                      "point": self.overlay and (self.vision or box.sees)}
         available["computer"] = box.sees or bool(self.vision)  # without sight, the text on the screen gives the places
@@ -900,10 +901,11 @@ class Agent:
                 return ("Not done: plan mode is on, so nothing can be changed yet. Finish looking and call "
                         "propose_plan."), [], False
             rules = self.config.data.get("allow_rules") or []
+            sites = box.sites(args) if name == "browser" and "_invalid" not in args else ()
             if "_invalid" not in args and (forced or box.needs_permission(name, args)
                                            and not self.config.data["free_mode"] and name not in self.always
-                                           and not rule_allows(rules, name, args)):
-                rule = None if forced else rule_for(name, args)
+                                           and not rule_allows(rules, name, args, sites)):
+                rule = None if forced else rule_for(name, args, sites)
                 decision = ask(call["id"], name, box.preview(name, args), *([rule_label(rule)] if rule else []))
                 if decision == "always" and not forced:
                     self.always.add(name)

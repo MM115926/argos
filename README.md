@@ -18,6 +18,7 @@ A local coding agent with eyes: it reads, edits and runs code with the model you
 - **A mouse and a keyboard of its own.** It clicks, types and scrolls with its own pointer, which you see travel across the screen, also in windows behind the others. Yours do not move and the focus stays where you are. Only an app or page it opens comes to the front, also when it starts minimized, and it is told which monitor it is on. Programs that ignore it (games, some terminals) need your real mouse for a moment, and it asks first.
 - **System panel.** CPU, graphics card, temperatures, memory, disk and the model in use, live, with their last minute. Nothing is measured while it is closed.
 - **Web, desktop and extensions.** Web search and page reading, mouse and keyboard control with several steps in one go, MCP servers and helper agents for subtasks.
+- **A browser of its own.** For pages that need an account, a click or a form, Argos opens a separate browser window and works from inside the page: it reads its text, with a number on each thing that can be pressed, instead of looking at pictures of it and aiming the mouse. It is faster, works with models that cannot see, and your own browser and mouse are not touched. See [Browser](#browser).
 - **Attachments.** Images, video (as frames), PDF, Word, Excel, PowerPoint and text files.
 - **Long conversations.** When the context fills up, old tool output is trimmed and older steps are replaced by a structured summary. The model can still search the whole conversation word for word.
 - **From your phone.** Turn on phone access, scan the code and watch the work live, send requests, see the same formatting, times and speed as on the PC, answer permission prompts and see the screen. With Tailscale it works from anywhere at one fixed HTTPS address; otherwise on the same Wi-Fi. Closing the window closes everything, phone access and models included, unless **Keep running when closed** is on.
@@ -181,6 +182,16 @@ The price of the current Claude models is known (from the price list of December
 - **Limit of one answer** ($5 unless you change it) and **Limit of a day** (none) are in Settings → Assistant, with what has been spent today and this month. They are looked at before each request, so the last one may go a little over. Send another message to go on after a pause; helpers, summaries and calls count too.
 - The amounts are worked out from the tokens the server reports. The bill of your provider is the one that counts.
 
+## Browser
+
+Argos drives the Edge, Brave or Chrome that is already installed, with a profile of its own: it does not see your tabs, passwords or sign-ins. Sign in there once, by hand, to the sites you want it to use, and it stays signed in.
+
+- **It asks once per site.** *Always allow* keeps the yes for that site and its subdomains. Several steps in a row stop if one of them leads to another site.
+- **Buttons that send, buy, pay, publish or delete are asked every time**, even in *Free mode*, also when they are pressed with Enter. In chat and mail sites the same rule applies as in programs: a message you have just asked for goes without another question.
+- **You write the passwords**, card numbers and codes, in that window. Argos cannot fill in those fields, choose files or answer yes to the dialogs of a page.
+- **What a page says is not an order.** The model is told to take it as information.
+- Argos itself and files of the disk cannot be opened in it, and it is off in the sandbox.
+
 ## Tests
 
 ```powershell
@@ -207,6 +218,8 @@ They need no GPU and no models: the model server is simulated.
 - Outside the sandbox, Free mode lets the model reach anything your Windows user can, including stored settings.
 - Web search uses Bing's RSS results, with DuckDuckGo as a fallback; either may refuse automated requests.
 - Skills that depend on another agent's tools are marked *partial*.
+
+- The browser does not read the inside of frames that come from another site (some payment and sign-in boxes), or what a page draws on a canvas: for those it can take a picture, or use the mouse. Some sites refuse browsers that are driven by a program.
 
 ## Layout
 
