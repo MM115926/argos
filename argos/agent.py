@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 import requests
 
-from . import codemap, commands, goal, hooks, memory, providers, redact, skills as skills_module
+from . import codemap, commands, goal, hooks, memory, providers, redact, schedule, skills as skills_module, spending
 from .tools import OUTSIDE, SPECS, ToolError, Toolbox, rule_allows, rule_for, rule_label
 
 log = logging.getLogger("argos")
@@ -29,7 +29,7 @@ FAILED_COMMAND = re.compile(r"\n\[(exit code (?!0\])[^\]\n]*|still running[^\]\n
 
 def size(message):
     calls = json.dumps(message.get("tool_calls") or [], ensure_ascii=False)
-    return (len(message.get("content") or "") + len(calls)) // CHARS_PER_TOKEN + 8 \
+    return (len(message.get("content") or "") + len(message.get("state") or "") + len(calls)) // CHARS_PER_TOKEN + 8 \
         + 1200 * len(message.get("images") or [])
 
 
@@ -188,7 +188,13 @@ def git_state(workspace):
             return ""
         lines = done.stdout.decode("utf-8", "replace").strip().split("\n")
         out.append("\n".join(lines[:30]) + (f"\n… {len(lines) - 30} more" if len(lines) > 30 else ""))
-    return f"\n# Git (when this request arrived)\n{out[0]}\nRecent commits:\n{out[1]}\n"
+    return f"\n\n[Git, when this message arrived]\n{out[0]}\nRecent commits:\n{out[1]}"
+
+
+def _with_state(messages):
+    """What goes with a message for the model alone. In the instructions it would change them with each request,
+    and nothing after them could be read from the cache."""
+    return [{**m, "content": m["content"] + m["state"]} if m.get("state") else m for m in messages]
 
 
 def system_prompt(workspace, context, skills, tools, custom="", spoken=False):
@@ -218,7 +224,6 @@ def system_prompt(workspace, context, skills, tools, custom="", spoken=False):
     if "point" in tools:
         text += "To explain something that is on the screen, or how to do it there, look at it and use the point tool: it " \
                 "draws over it while your words are said. Put the explanation in it and do not repeat it in your reply.\n"
-    text += git_state(workspace)
     for name in ("ARGOS.md", "AGENTS.md", "CLAUDE.md"):
         path = workspace / name
         if path.is_file():
@@ -315,15 +320,19 @@ class Agent:
         self.processes = {} if processes is None else processes
         self.helper = helper  # started by the task tool: cannot start helpers of its own
         self.summary, self.summarized = "", 0
+        self.fitted = None  # the history as it was last trimmed: (the messages it covers, their copy, the room it had)
+        self.purse = spending.Purse()  # shared with the helpers
         self.ratio = 1.0  # tokens the server counts for each one estimated, when it is more
         self.messages = []
         self.always = set()
         self.planning = False  # plan mode: only reading until the user approves a plan
         self.goal, self.aiming = "", False  # goal mode: what it works on until it is reached; the next message sets it
+        self.reached = False  # whether the last run ended with its goal reached
+        self.folder, self.away = "", False  # of a scheduled task: its own working folder, and that the user may not be there
         self.judge = None  # the profile that answers now, which also checks the goal
         self.cancel = threading.Event()
         self.steering = deque()
-        self.reminders = self.overlay = self.orb = self.narrator = None  # for the remind, point and orb tools
+        self.reminders = self.schedule = self.overlay = self.orb = self.narrator = None  # for the tools of the same name
         self.gap = lambda: None  # called between commands, to take in what is queued
         self.detach, self.announce = threading.Event(), set()
 
@@ -340,13 +349,17 @@ class Agent:
 
     def toolbox(self, context):
         data = self.config.data
-        box = Toolbox(data["workspace"], self.config.home, self.skills, self.vision,
+        folder = self.folder or data["workspace"]
+        if data.get("sandbox") and Path(folder).resolve() != Path(data["workspace"]).resolve():
+            raise ToolError(f"The sandbox is only open for {data['workspace']}, and this task works in {folder}")
+        box = Toolbox(folder, self.config.home, self.skills, self.vision,
                        limit=max(2000, min(24000, context * CHARS_PER_TOKEN // 5)),
                        cancel=self.cancel, disabled=data["disabled_skills"],
                        sees=bool(self.config.profile().get("vision")),
                        sandboxed=bool(data.get("sandbox")), processes=self.processes, chat=self.chat_id,
                        n8n_settings=self.config.n8n())
         box.detach, box.announce = self.detach, self.announce
+        box.schedule = self.schedule
         box.reminders, box.overlay, box.orb, box.narrator = self.reminders, self.overlay, self.orb, \
             self.narrator and self.narrator()
         box.called = lambda: bool(self.steering)
@@ -357,8 +370,10 @@ class Agent:
 
     def run(self, text, images, emit, ask):
         self.steering.clear()  # (id, text, images) sent while this answer is being made
-        self.totals = {"input": 0, "output": 0, "seconds": 0.0, "exact": True}
-        before, began = len(self.messages), time.monotonic()
+        self.totals = {"input": 0, "cached": 0, "output": 0, "seconds": 0.0, "exact": True}
+        if not self.helper:
+            self.purse = spending.Purse()
+        before, began, self.reached = len(self.messages), time.monotonic(), False
         try:
             self._run(text, images, emit, ask)
         finally:
@@ -372,6 +387,8 @@ class Agent:
                 if stats["seconds"]:
                     stats["tps"] = round(stats["output"] / stats["seconds"], 1)
                 del stats["seconds"]
+                if self.purse.cost:
+                    stats["cost"] = round(self.purse.cost, 6)
                 self.messages[-1]["stats"] = stats
                 emit({"type": "stats", **stats})
 
@@ -423,6 +440,7 @@ class Agent:
                 if kind == "done":
                     for side in ("input", "output"):
                         self.totals[side] += value["usage"].get(side) or 0
+                    self._pay(profile, value["usage"])
                     return goal.verdict(value["content"])
         except providers.ProviderError as error:
             log.warning("The goal could not be checked: %s", error)
@@ -444,12 +462,32 @@ class Agent:
             emit({"type": "notice", "text": f"Not reached yet: {why[:600]}"})
             return f"Not reached yet. A separate check of your results says: {why}\nGo on.", [], False
         self._set_goal("", emit)
+        self.reached = True
         emit({"type": "notice", "text": "Goal reached" if reached else "Argos says that the goal is reached; the check of it gave no answer"})
         return "The goal is reached. Tell the user in a few sentences what was done and how it was checked.", [], True
+
+    def _pay(self, profile, usage):
+        amount = spending.cost(profile, usage)
+        self.purse.add(amount)
+        self.config.ledger.add(amount)
+
+    def _fit(self, budget):
+        """The history cut to the room there is. What has been cut stays as it is while it fits: cutting a bit more at
+        each step would change its beginning every time, and none of it could be read from the cache."""
+        if self.fitted:
+            covered, copy, had = self.fitted
+            if had * 1.3 >= budget and len(covered) <= len(self.messages) \
+                    and all(a is b for a, b in zip(covered, self.messages)):
+                history = copy + [dict(m) for m in self.messages[len(covered):]]
+                if sum(size(m) for m in history) <= budget:
+                    return history, False
+            self.fitted = None
+        return fit(self.messages, budget)
 
     def _count(self, speed, usage, final):
         tokens = usage.get("output") or round(speed.characters / CHARS_PER_TOKEN)
         self.totals["input"] += usage.get("input") or 0
+        self.totals["cached"] += usage.get("cached") or 0
         self.totals["output"] += tokens
         self.totals["exact"] &= bool(usage.get("output"))
         if final and final[0]:
@@ -486,6 +524,7 @@ class Agent:
                 text = f"{box.run('skill', {'name': name})[0]}\n\n# Request\n{rest or 'Follow the skill.'}"
 
         available = {"look": self.vision, "screen": self.vision or box.sees, "skill": active, "remind": self.reminders,
+                     "schedule": self.schedule and not self.away and not self.helper,
                      "orb": self.orb and self.config.data["voice"]["enabled"],
                      "point": self.overlay and (self.vision or box.sees)}
         available["computer"] = box.sees or bool(self.vision)  # without sight, the text on the screen gives the places
@@ -509,6 +548,8 @@ class Agent:
             system += ("\nCommands run in a sandbox: they only reach the working folder, there is no network, "
                        "and installed programs other than Windows tools and Python may be unavailable. "
                        "Use relative paths.\n")
+        if self.away:
+            system += schedule.AWAY
         every, plain = specs, system
 
         def mode():
@@ -522,8 +563,11 @@ class Agent:
         specs, system = mode()
         max_tokens = max(1024, min(16000, context // 4))
         overhead = (len(system) + len(json.dumps(specs))) // CHARS_PER_TOKEN
+        state = git_state(box.workspace)
+        if state == next((m["state"] for m in reversed(self.messages) if m.get("state")), ""):
+            state = ""  # it has not changed since
         self.messages.append({"role": "user", "content": text, "images": images, "time": time.time(),
-                              **({"goal": self.goal} if self.goal else {})})
+                              **({"state": state} if state else {}), **({"goal": self.goal} if self.goal else {})})
 
         if profile.get("local"):
             emit({"type": "notice", "text": "Loading the model on this PC (the first message takes a while)…"})
@@ -540,13 +584,23 @@ class Agent:
         limit_steps, taken = int(self.config.data["app"]["step_limit"]), 0
         spared = idle = failures = 0  # steps of a goal, which has no limit; those that did nothing; tries to reach the model
         before = None  # the calls of the last step and what came of them
+        remembered = 0  # tokens of the last request, which the next one repeats
+        limits = self.config.data["app"]
+        if not self.helper and (limits.get("spend_answer") or limits.get("spend_day")) and not spending.rates(profile):
+            emit({"type": "notice", "text": f"The price of {profile['name']} is not known, so the spending limit cannot count it. "
+                                            "Write it in the model's settings"})
         while self.goal or not limit_steps or taken - spared < limit_steps:
+            enough = spending.over(limits, self.purse, self.config.ledger)
+            if enough:
+                emit({"type": "notice", "text": enough})
+                return
             taken += 1
             self.judge = profile
             if self.goal:
                 spared = taken
                 if taken % goal.EVERY == 0:
-                    emit({"type": "notice", "text": f"Working on the goal: {taken} steps, {self.totals['input'] + self.totals['output']:,} tokens"})
+                    emit({"type": "notice", "text": f"Working on the goal: {taken} steps, {self.totals['input'] + self.totals['output']:,} tokens"
+                                                    + (f", {spending.money(self.purse.cost)}" if self.purse.cost else "")})
             if planned != (self.planning, self.goal):  # a plan approved, a goal reached, or switched by the user meanwhile
                 planned = self.planning, self.goal
                 specs, system = mode()
@@ -572,9 +626,11 @@ class Agent:
                 max_tokens = max(1024, min(16000, context // 4))
             for attempt in range(4):
                 budget = int((context - max_tokens - 512) / self.ratio) - overhead
-                history, dropped = fit(self.messages, max(budget, 500))
+                history, dropped = self._fit(max(budget, 500))
                 if dropped:
                     self._summarize(profile, history, len(self.messages) - len(history), emit)
+                if history != self.messages and not self.fitted:
+                    self.fitted = list(self.messages), [dict(m) for m in history], max(budget, 500)
                 if history != self.messages and RECALL not in specs:
                     specs = [*specs, RECALL]  # only offered once something is out of sight
                 reply, partial, rejected, spare, waited = None, [], None, None, False
@@ -583,8 +639,10 @@ class Agent:
                 # Never ask for more than is left: servers refuse the whole request
                 room = context - int(estimate * self.ratio) - 512
                 limit = max(256, min(32000 if local else max_tokens, room))
-                sent = redact.messages(history) if self._hides(profile) else history
-                stream = providers.stream(profile, redact.hide(system) if sent is not history else system,
+                hides, sent = self._hides(profile), _with_state(history)
+                if hides:
+                    sent = redact.messages(sent)
+                stream = providers.stream(profile, redact.hide(system) if hides else system,
                                           sent, specs, limit)
                 speed = _Speed()
                 try:
@@ -614,6 +672,9 @@ class Agent:
                         self.cancel.wait(seconds)
                 finally:
                     stream.close()
+                    if reply is None and speed.pieces:  # cut short: paid all the same, and nobody says how much
+                        self._pay(profile, {"input": int(estimate * self.ratio), "output": speed.characters // CHARS_PER_TOKEN,
+                                            "cached": min(remembered, int(estimate * self.ratio))})
                     if reply is None and partial:
                         self.messages.append({"role": "assistant", "content": "".join(partial), "tool_calls": []})
                 if spare:  # the rest of this answer goes to the other model
@@ -657,6 +718,9 @@ class Agent:
             log.info("Model reply: %d tool call(s), usage %s", len(reply["tool_calls"]), usage)
             final = speed.final(usage.get("output"), usage.get("tps"))
             self._count(speed, usage, final)
+            self._pay(profile, usage if usage.get("input") else {
+                "input": int(estimate * self.ratio), "output": speed.characters // CHARS_PER_TOKEN})
+            remembered = (usage.get("cached") or 0) + (usage.get("kept") or 0)
             if final:
                 emit({"type": "speed", "tps": final[0], "exact": final[1]})
             if usage.get("input"):
@@ -750,6 +814,8 @@ class Agent:
             try:
                 for kind, value in providers.stream(profile, "You summarize accurately.",
                                                     [{"role": "user", "content": request}], (), 2048):
+                    if kind == "done":
+                        self._pay(profile, value["usage"])
                     if kind == "done" and value["content"].strip():
                         self.summary, self.summarized = value["content"].strip(), omitted
             except providers.ProviderError as error:
@@ -791,7 +857,8 @@ class Agent:
     def _task(self, prompt, emit, ask):
         helper = Agent(self.config, self.skills, self.vision, self.server, self.mcp, self.processes, helper=True)
         helper.detach, helper.announce = self.detach, self.announce
-        helper.always, helper.cancel = self.always, _Shared(self.cancel)
+        helper.folder, helper.away = self.folder, self.away
+        helper.always, helper.cancel, helper.purse = self.always, _Shared(self.cancel), self.purse
 
         def forward(event):
             if event["type"] == "tool":

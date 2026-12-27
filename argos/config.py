@@ -8,6 +8,8 @@ import shutil
 import threading
 from pathlib import Path
 
+from . import spending
+
 ROOT = Path(__file__).resolve().parent.parent
 HOME = Path(os.environ.get("ARGOS_HOME") or Path(os.environ.get("LOCALAPPDATA", Path.home())) / "argos")
 
@@ -43,6 +45,8 @@ DEFAULTS = {
         # A new name: the old max_steps saved 50 for everyone, chosen or not
         "phone": False,  # access from a phone on the same network
         "step_limit": 0,  # tool rounds before the agent pauses; 0 = no limit
+        "spend_answer": 5,  # dollars one answer may cost before it pauses, and all of them in a day; 0 = no limit
+        "spend_day": 0,
         "ask_sends": True,  # a message sent with Enter waits for a yes, unless the user has just asked for one
         "hide_secrets": True,  # keys, tokens and card numbers never go to a model on another computer
     },
@@ -144,6 +148,7 @@ class Config:
         self.path = self.home / "config.json"
         self.lock = threading.RLock()
         self.data = copy.deepcopy(DEFAULTS)
+        self.ledger = spending.Ledger(self.home)
         if self.path.exists():
             try:
                 saved = json.loads(self.path.read_text(encoding="utf-8"))
@@ -175,6 +180,7 @@ class Config:
         data["has_hf_token"] = bool(data.pop("hf_token_sealed", ""))
         for profile in data["profiles"]:
             profile["has_key"] = bool(profile.pop("key_sealed", ""))
+            profile["rates"] = (spending.rates({**profile, "price": None}) or ())[:2]  # shown where a price can be typed
         data["n8n"] = {"url": data["n8n"].get("url", ""), "has_key": bool(data["n8n"].get("key_sealed"))}
         return data
 
@@ -225,6 +231,9 @@ class Config:
             kept = previous.get("local") if previous.get("url") == url else None
             if profile.get("local") or kept:
                 entry["local"] = profile.get("local") or kept
+            price = spending.price(profile["price"]) if "price" in profile else previous.get("price")
+            if price:
+                entry["price"] = price
             if profile.get("key"):
                 entry["key_sealed"] = seal(profile["key"].strip())
             if index is None:

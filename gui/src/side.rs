@@ -82,23 +82,23 @@ impl App {
             frame(BG, BG, 9, 3).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    let half = (ui.available_width() - 2.0) / 2.0;
+                    let third = (ui.available_width() - 4.0) / 3.0;
                     let skills = list(&self.state["skills"]);
                     let count = if skills.is_empty() {
                         String::new()
                     } else {
                         format!("  {}/{}", skills.iter().filter(|s| s["enabled"] == true).count(), skills.len())
                     };
-                    for (skills_tab, label) in [(false, "Chats".to_owned()), (true, format!("Skills{count}"))] {
-                        let chosen = self.tab_skills == skills_tab;
-                        let (rect, response) = ui.allocate_exact_size(egui::vec2(half, 26.0), Sense::click());
+                    for (tab, label) in ["Chats".to_owned(), format!("Skills{count}"), "Tasks".to_owned()].into_iter().enumerate() {
+                        let chosen = self.tab == tab;
+                        let (rect, response) = ui.allocate_exact_size(egui::vec2(third, 26.0), Sense::click());
                         if chosen {
                             ui.painter().rect_filled(rect, 8.0, RAISED);
                         }
                         ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label,
                             egui::FontId::proportional(12.5), if chosen { TEXT } else { DIM });
                         if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                            self.tab_skills = skills_tab;
+                            self.tab = tab;
                         }
                     }
                 });
@@ -108,10 +108,10 @@ impl App {
 
     pub fn draw_side_list(&mut self, ui: &mut Ui) {
         egui::Frame::new().inner_margin(Margin::symmetric(12, 4)).show(ui, |ui| {
-            if self.tab_skills {
-                self.draw_skills(ui);
-            } else {
-                self.draw_chats(ui);
+            match self.tab {
+                1 => self.draw_skills(ui),
+                2 => self.draw_tasks(ui),
+                _ => self.draw_chats(ui),
             }
         });
     }

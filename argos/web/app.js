@@ -285,10 +285,13 @@ function showWorked() {
 }
 setInterval(() => startedAt && showWorked(), 1000);
 
-function statsLine({ input, output, tps, exact, took, time }) {
+/** Dollars, with cents or with what is needed to see them. */
+const dollars = (amount) => (amount >= 0.1 || !amount ? `$${amount.toFixed(2)}` : `$${amount.toFixed(4)}`);
+
+function statsLine({ input, cached, output, tps, exact, took, time, cost }) {
   const about = exact ? "" : "≈ ";
-  const parts = [input && `${input.toLocaleString("en")} tokens read`, `${about}${output.toLocaleString("en")} written`,
-    tps && `${about}${tps.toFixed(1)} tok/s`, took && `took ${duration(took)}`, time && clock(time)];
+  const parts = [input && `${input.toLocaleString("en")} tokens read` + (cached ? ` (${Math.round(cached / input * 100)}% from the cache)` : ""), `${about}${output.toLocaleString("en")} written`,
+    tps && `${about}${tps.toFixed(1)} tok/s`, took && `took ${duration(took)}`, cost && dollars(cost), time && clock(time)];
   return el("div", { class: "notice stats", text: parts.filter(Boolean).join("  ·  ") });
 }
 
@@ -501,6 +504,7 @@ function renderSide() {
   activity(state);
   renderChats();
   renderSkills();
+  renderTasks();
   renderApp();
 
   const vision = config.vision;
@@ -514,9 +518,12 @@ function renderSide() {
   probe();
 }
 
+let shownChat = "";
 async function refresh(chat = false) {
   state = await api("/api/state");
+  chat ||= state.chat.id !== shownChat && !streaming;  // a scheduled task has a chat of its own, and then gives this one back
   if (chat) {
+    shownChat = state.chat.id;
     shownRun = state.run.id;
     renderChat(state.chat.messages);
     loadFlow();
@@ -550,6 +557,7 @@ async function followRun() {
   busy(true);
   try {
     state = await api("/api/state");
+    shownChat = state.chat.id;
     renderChat(state.chat.messages.slice(0, state.run.base));
     renderSide();
   } catch (error) {
@@ -913,6 +921,76 @@ const toggleAll = (enabled) => safe(async () => {
 $("#all-on").onclick = toggleAll(true);
 $("#all-off").onclick = toggleAll(false);
 
+// -- scheduled tasks ----------------------------------------------------------------
+const taskForm = $("#task-form"), DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+let taskId = "";
+$("#task-days").append(...DAYS.map((day) => el("button", { type: "button", class: "ghost", text: day, "aria-pressed": "true",
+  onclick: (e) => e.target.setAttribute("aria-pressed", String(e.target.getAttribute("aria-pressed") !== "true")) })));
+function taskKind() {
+  const kind = taskForm.elements.kind.value;
+  $("#task-days").hidden = kind !== "days";
+  for (const label of taskForm.querySelectorAll("[data-kind]")) label.hidden = !label.dataset.kind.split(" ").includes(kind);
+}
+taskForm.elements.kind.onchange = taskKind;
+function openTask(task) {
+  taskForm.reset();
+  taskId = task?.id || "";
+  const f = taskForm.elements;
+  if (task) {
+    f.text.value = task.text;
+    f.name.value = task.name;
+    f.goal.checked = task.goal;
+    f.kind.value = task.minutes ? "minutes" : task.date ? "once" : "days";
+    f.at.value = task.at || "08:00";
+    f.minutes.value = task.minutes || 60;
+  }
+  const now = new Date();
+  f.date.value = task?.date || new Date(now - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+  [...$("#task-days").children].forEach((b, i) => b.setAttribute("aria-pressed", String(!task?.days || task.days.includes(i))));
+  $("#task-error").textContent = "";
+  taskKind();
+  $("#task-dialog").showModal();
+}
+$("#new-task").onclick = () => openTask(null);
+$("#task-close").onclick = () => $("#task-dialog").close();
+taskForm.addEventListener("submit", (e) => e.preventDefault());
+$("#task-save").onclick = async () => {
+  const { text, name, kind, at, date, minutes } = Object.fromEntries(new FormData(taskForm));
+  const days = [...$("#task-days").children].flatMap((b, i) => (b.getAttribute("aria-pressed") === "true" ? [i] : []));
+  const time = kind === "minutes" ? { minutes } : kind === "once" ? { at, date } : { at, days };
+  try {
+    if (kind === "days" && !days.length) throw new Error("Choose at least one day");
+    await api("/api/schedule/save", { task: { id: taskId, text, name, goal: taskForm.elements.goal.checked, ...time } });
+    $("#task-dialog").close();
+    await refresh();
+  } catch (error) { $("#task-error").textContent = error.message; }
+};
+const moment = (seconds) => new Date(seconds * 1000).toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+function renderTasks() {
+  $("#tasks").replaceChildren(...state.schedule.map((task) => {
+    const change = (path, more = {}) => safe(async () => {
+      try { await api(`/api/schedule/${path}`, { id: task.id, ...more }); } finally { await refresh(); }
+    });
+    const detail = [task.when, task.last && `${task.last.state} ${moment(task.last.time)}`].filter(Boolean).join(" · ");
+    return el("li", { class: "task" },
+      el("label", { class: "toggle", title: `${task.text}\n\n${task.folder}${task.next ? `\nNext: ${moment(task.next)}` : ""}` },
+        el("span", {}, el("strong", { text: task.name }), el("small", { text: detail })),
+        el("input", { type: "checkbox", ...(task.on ? { checked: "" } : {}), onchange: (e) => change("switch", { on: e.target.checked })() }), el("i")),
+      el("div", {},
+        el("button", { type: "button", class: "link", text: "Run now", onclick: change("run") }),
+        ...(task.last?.chat ? [el("button", { type: "button", class: "link", text: "Last result", onclick: safe(async () => {
+          await api("/api/chat/open", { id: task.last.chat });
+          await refresh(true);
+        }) })] : []),
+        el("button", { type: "button", class: "link", text: "Edit", onclick: () => openTask(task) }),
+        el("button", { type: "button", class: "link", text: "Delete", onclick: safe(async () => {
+          if (await ask("Delete task", `“${task.name}” will not run again.`, "Delete")) await change("remove")();
+        }) })));
+  }));
+  $("#tasks-hint").textContent = (state.schedule.length ? "" : "What Argos does by itself, at its hour. You can also ask for it in the chat. ")
+    + (state.app.keep_running ? "" : "They only run while Argos is open: turn on “Keep running when closed” in Settings.");
+}
+
 // -- model profiles ----------------------------------------------------------------
 const form = $("#profile-form");
 function probeText(text, kind = "") {
@@ -924,6 +1002,10 @@ function openProfile(profile) {
   form.reset();
   const data = profile || { name: "", type: "openai", url: "http://localhost:8080/v1", model: "", context: 32768 };
   for (const key of ["name", "type", "url", "model", "context"]) form.elements[key].value = data[key];
+  ["price_in", "price_out"].forEach((key, i) => {
+    form.elements[key].value = data.price ? data.price[i] : "";
+    form.elements[key].placeholder = data.rates?.length ? (data.rates[i] ? String(data.rates[i]) : "Free: it runs here") : "Not known";
+  });
   form.elements.tools.value = data.tools || "native";
   form.elements.vision.checked = !!data.vision;
   form.elements.key.placeholder = data.has_key ? "••••••••••••  type to replace it" : "Only if the server asks for one";
@@ -934,7 +1016,10 @@ function openProfile(profile) {
   $("#dialog").showModal();
   if (profile) listModels();
 }
-const formProfile = () => ({ ...Object.fromEntries(new FormData(form)), vision: form.elements.vision.checked });
+const formProfile = () => {
+  const { price_in, price_out, ...rest } = Object.fromEntries(new FormData(form));
+  return { ...rest, price: [price_in, price_out], vision: form.elements.vision.checked };
+};
 $("#edit-profile").onclick = () => openProfile(activeProfile());
 $("#new-profile").onclick = () => openProfile(null);
 $("#cancel").onclick = () => $("#dialog").close();
@@ -1363,6 +1448,7 @@ function renderApp() {
     if (field.type === "checkbox") field.checked = app[field.dataset.app];
     else if (document.activeElement !== field) field.value = app[field.dataset.app];
   }
+  $("#spent").textContent = `Today ${dollars(state.spending.today)}, this month ${dollars(state.spending.month)}. 0 = no limit`;
   $("#data-folder").textContent = app.data_folder;
   $("#version").textContent = `Version ${app.version}`;
   $(".hint").hidden = !app.enter_sends;
@@ -2234,7 +2320,7 @@ $("#toggle-inbox").onclick = safe(async () => {
 $("#close-inbox").onclick = () => ($("#inbox").hidden = true);
 let noticed = null;
 function reminded(notices) {
-  for (const item of notices.filter((n) => noticed && !noticed.has(n.id))) toast(item.call ? item.text : item.text ? `Reminder: ${item.text}` : "Time's up");
+  for (const item of notices.filter((n) => noticed && !noticed.has(n.id))) toast(item.call || item.task ? item.text : item.text ? `Reminder: ${item.text}` : "Time's up");
   noticed = new Set(notices.map((n) => n.id));
 }
 

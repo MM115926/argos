@@ -11,7 +11,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import clipboard, codemap, control, documents, guide, hands, hooks, n8n, sandbox, screen, sketch, uia, web_tools, windows
+from . import clipboard, codemap, control, documents, guide, hands, hooks, n8n, sandbox, schedule, screen, sketch, uia, web_tools, windows
 from .instant import Apps, launch
 from .phrases import Phrases
 
@@ -137,6 +137,12 @@ SPECS = [
           [], form=_S, action=_S, color=_S, seconds=_I, speed=_N, parts={"type": "array", "items": {"type": "object"}}),
     _spec("remind", "Remind the user of something later, even if Argos was closed meanwhile. minutes from now "
           "and text; or action list, or action remove with the id.", [], minutes=_N, text=_S, action=_S, id=_S),
+    _spec("schedule", "Tasks that you do by yourself later, each in a chat of its own, when the user may not be there. action: add (text: the "
+          "whole job, written so that it can be done without this conversation; name: a short title; at: \"08:30\", with days "
+          "[mon, tue... or daily, weekdays] or with date \"2027-01-31\" for only once; or minutes between two runs instead, 15 "
+          "at least; goal: true to work until it is reached), list, pause, resume or remove (id). The user approves each one. "
+          "Only for work: for a plain notice use remind.", ["action"], action=_S, id=_S, text=_S, name=_S, at=_S,
+          days={"type": "array", "items": _S}, date=_S, minutes=_I, goal=_B),
     _spec("task", "Give a self-contained job to a helper agent with an empty memory; it returns only its "
           "conclusion. Use it for wide searches or separate subtasks, to keep your own context small. "
           "Several task calls in one reply work at the same time.",
@@ -377,7 +383,7 @@ class Toolbox:
         self.told = set()  # files whose dependents the model has already been told of
         self.backups = Backups(self.home / "backups", chat)
         self.phrases = Phrases(self.home)
-        self.reminders = self.overlay = self.orb = self.narrator = None
+        self.reminders = self.schedule = self.overlay = self.orb = self.narrator = None
         self.used = self.touched = None  # the window it is working in, and the last point it used there
         self.pictured = None  # the monitor of the last picture the model got: where its x and y are, unless it says so
         self.may_look = lambda: False  # whether the user already lets it see the screen without asking
@@ -407,6 +413,8 @@ class Toolbox:
         self.under = ""
         if name == "hooks":  # it would go on running by itself, in every chat
             return args.get("action") != "list"
+        if name == "schedule":  # it will work with nobody watching
+            return args.get("action") in ("add", "resume")
         if name != "computer":
             return False
         action = args.get("action")
@@ -517,6 +525,8 @@ class Toolbox:
             return args.get("action") != "output"
         if name in ASK or name.startswith("mcp__"):
             return True
+        if name == "schedule":
+            return args.get("action") != "list"
         if name == "n8n":
             return args.get("action") in n8n.WRITES
         if name == "look":
@@ -579,6 +589,8 @@ class Toolbox:
             return "Read the names of the files and functions in\n" + "\n".join(str(self.resolve(f)) for f in self._folders(args))
         if name == "hooks":
             return hooks.plan(self.home, args)[1]
+        if name == "schedule":
+            return self._plan_task(args)
         if name == "clipboard":
             if args.get("action") == "write":
                 return f"Replace what is on your clipboard with:\n{args.get('text', '')}"
@@ -1179,6 +1191,39 @@ class Toolbox:
         except ValueError as error:
             raise ToolError(str(error)) from None
         return f"Reminder {item['id']} set for {time.strftime('%Y-%m-%d %H:%M', time.localtime(item['at']))}"
+
+    def _plan_task(self, args):
+        """What the user approves, before a task begins to run by itself."""
+        if args.get("action") != "add":
+            found = self.schedule and next((t for t in self.schedule.list() if t["id"] == args.get("id")), None)
+            return f"{str(args.get('action')).capitalize()} the task \"{found['name'] if found else args.get('id')}\""
+        try:
+            task = schedule.read(args)
+        except ValueError as error:
+            raise ToolError(str(error)) from None
+        return (f"Argos will do this by itself, {schedule.when(task)}, in {self.workspace}"
+                + (", until the goal is reached" if task["goal"] else "") + f":\n{task['text']}")
+
+    def _schedule(self, args):
+        if not self.schedule:
+            raise ToolError("Tasks cannot be scheduled here")
+        action, number = args["action"], str(args.get("id") or "")
+        try:
+            if action == "list":
+                return "\n".join(f"{t['id']}: {t['name']}, {t['when']}{'' if t['on'] else ' (paused)'}: {t['text'][:200]}"
+                                 for t in self.schedule.list()) or "There are no tasks"
+            if action == "add":
+                task = self.schedule.save({k: v for k, v in args.items() if k != "id"}, self.workspace)
+                return f"Task {task['id']} set, {schedule.when(task)}. Argos has to be open for it to run."
+            if action == "remove":
+                self.schedule.remove(number)
+                return "Removed"
+            if action in ("pause", "resume"):
+                self.schedule.switch(number, action == "resume")
+                return "Done"
+        except ValueError as error:
+            raise ToolError(str(error)) from None
+        raise ToolError("action must be add, list, pause, resume or remove")
 
     def _todo(self, args):
         items = args["items"]

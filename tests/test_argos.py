@@ -15,12 +15,14 @@ import threading
 import time
 import unittest
 import zipfile
+from datetime import datetime
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
-from argos import memory, applog, control, desktop, documents, hub, local, mcp, providers, sandbox, screen, skills, uia, vision
+from argos import memory, applog, control, desktop, documents, hub, local, mcp, providers, sandbox, screen, schedule, skills, spending, uia, vision
 from argos import codemap, commands, hooks, redact, remote, web_tools
 import requests
 from argos import agent as agent_module
@@ -76,6 +78,11 @@ class FakeModel:
     def close(self):
         self.server.shutdown()
         self.server.server_close()
+
+
+def no_waiting():
+    """The time module without its sleep, for one module: replaced in the whole process, the threads of Argos would spin."""
+    return SimpleNamespace(**{**vars(time), "sleep": lambda seconds: None})
 
 
 class Base(unittest.TestCase):
@@ -1842,7 +1849,7 @@ class NamedControls(Base):
         with mock.patch("argos.uia.foreground", return_value=7), mock.patch("argos.control._guard"), \
                 mock.patch("argos.control._user32"), mock.patch("argos.uia.controls", return_value=self.ITEMS), \
                 mock.patch("argos.windows.named", return_value=9), mock.patch("argos.hands.perform") as mouse, \
-                mock.patch("argos.hands.watching"), mock.patch("argos.hands.stay"), mock.patch("argos.tools.time.sleep"), \
+                mock.patch("argos.hands.watching"), mock.patch("argos.hands.stay"), mock.patch("argos.tools.time", no_waiting()), \
                 mock.patch("argos.uia.press", return_value=True) as press, mock.patch("argos.uia.fill", return_value=True) as fill:
             box.run("computer", {"action": "click_name", "text": "Delete account"})
             press.assert_called_once_with(7, self.ITEMS[2])
@@ -2430,6 +2437,267 @@ class GoalMode(WithModel):
         self.assertIn("gave no answer", self.notices())
 
 
+def claude(text="", calls=(), read=1000, cached=0, kept=0, written=10):
+    events = [{"type": "message_start", "message": {"usage": {
+        "input_tokens": read, "cache_read_input_tokens": cached, "cache_creation_input_tokens": kept}}}]
+    if text:
+        events.append({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}})
+    for number, (name, args) in enumerate(calls, 1):
+        events += [{"type": "content_block_start", "index": number, "content_block": {"type": "tool_use", "id": f"t{number}", "name": name}},
+                   {"type": "content_block_delta", "index": number, "delta": {"type": "input_json_delta", "partial_json": json.dumps(args)}}]
+    return 200, sse(*events, {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": written}})
+
+
+class Spending(WithModel):
+    MODEL = "claude-sonnet-5-5"  # 2 dollars read, 10 written, a twentieth from the cache
+
+    def setUp(self):
+        super().setUp()
+        self.config.save_profile({"name": "fake", "type": "anthropic", "url": self.fake.url, "model": self.MODEL, "context": 100000,
+                                  "price": ["2", "10"]})
+
+    def go(self, text, agent=None):
+        agent = agent or Agent(self.config, self.skills)
+        agent.run(text, [], self.events.append, lambda *a: "allow")
+        return agent
+
+    def bodies(self):
+        return [body for path, _, body in self.fake.requests if path == "/v1/messages"]
+
+    def test_prices(self):
+        profile = {"type": "anthropic", "url": "https://api.anthropic.com", "model": self.MODEL}
+        used = {"input": 1_000_000, "cached": 800_000, "kept": 100_000, "output": 100_000}
+        self.assertAlmostEqual(spending.cost(profile, used), 0.2 + 0.8 * 2 * 0.05 + 0.1 * 2 * 1.25 + 1)
+        dated = {**profile, "model": "claude-haiku-4-5-20251001"}
+        self.assertEqual(spending.rates(dated)[:2], (1, 5))
+        self.assertIsNone(spending.rates({**profile, "model": "claude-sonnet-5-9"}))  # not taken for its elder
+        long = {**profile, "model": "claude-haiku-5-5"}
+        self.assertAlmostEqual(spending.cost(long, {"input": 200_000}), 0.1)
+        self.assertAlmostEqual(spending.cost(long, {"input": 100_000}), 0.01)
+        self.assertEqual(spending.cost({"type": "openai", "url": "http://localhost:1/v1"}, used), 0)
+        self.assertIsNone(spending.cost({"type": "openai", "url": "https://api.openai.com/v1", "model": "x"}, used))
+        self.assertEqual(spending.price(["1,5", " 3 "]), [1.5, 3.0])
+        self.assertIsNone(spending.price(["", None]))
+        for wrong in (["1", ""], ["a", "b"], ["-1", "2"], ["nan", "2"]):
+            self.assertRaises(ValueError, spending.price, wrong)
+
+    def test_what_is_repeated_is_marked_and_stays_the_same(self):
+        self.fake.replies += [claude(calls=[("list_dir", {"path": "."})]), claude("Empty."), claude("Hello.")]
+        with mock.patch("argos.agent.git_state", side_effect=["\n\n[Git] one", "\n\n[Git] two"]):
+            agent = self.go("look")
+            self.go("hi", agent)
+        first, second, third = self.bodies()
+        mark = {"type": "ephemeral"}
+
+        def plain(blocks):
+            return [{k: v for k, v in b.items() if k != "cache_control"} for b in blocks]
+
+        for body in (first, second, third):
+            self.assertEqual(body["system"][0]["cache_control"], mark)
+            self.assertEqual(body["messages"][-1]["content"][-1]["cache_control"], mark)
+        self.assertEqual(second["messages"][0]["content"][-1]["cache_control"], mark)
+        # A new state of the folder must not change what was already sent
+        self.assertEqual((first["system"], first["tools"]), (third["system"], third["tools"]))
+        self.assertEqual([plain(m["content"]) for m in second["messages"]], [plain(m["content"]) for m in third["messages"][:3]])
+        self.assertIn("[Git] two", third["messages"][-1]["content"][0]["text"])
+        self.assertEqual(agent.messages[0]["content"], "look")  # the user does not see it
+
+    def test_a_trimmed_history_keeps_its_beginning(self):
+        agent = Agent(self.config, self.skills)
+        agent.messages = [{"role": "user", "content": "go"}]
+        for n in range(12):
+            agent.messages += [{"role": "assistant", "content": "", "tool_calls": [{"id": str(n), "name": "x", "args": {}}]},
+                               {"role": "tool", "id": str(n), "name": "x", "content": "z" * 3000}]
+        budget, seen, trims = 9000, [], 0
+        for n in range(12, 20):
+            history, _ = agent._fit(budget)
+            if not agent.fitted:
+                trims += 1
+                agent.fitted = list(agent.messages), [dict(m) for m in history], budget
+            seen.append(history)
+            self.assertLessEqual(sum(agent_module.size(m) for m in history), budget)
+            agent.messages += [{"role": "assistant", "content": "", "tool_calls": [{"id": str(n), "name": "x", "args": {}}]},
+                               {"role": "tool", "id": str(n), "name": "x", "content": "z" * 900}]
+        self.assertLess(trims, 4)
+        same = sum(later[:len(earlier)] == earlier for earlier, later in zip(seen, seen[1:]))
+        self.assertGreaterEqual(same, 5)
+        del agent.messages[5:]  # rewound: the old copy is of no use
+        self.assertEqual(agent._fit(budget)[0], agent.messages)
+
+    def test_the_cost_is_told_and_kept(self):
+        self.fake.replies.append(claude("Hello.", read=100_000, cached=400_000, written=1000))
+        agent = self.go("hi")
+        cost = 0.2 + 0.8 * 0.05 + 0.01
+        self.assertAlmostEqual(agent.messages[-1]["stats"]["cost"], cost)
+        self.assertEqual(agent.messages[-1]["stats"]["cached"], 400_000)
+        self.assertAlmostEqual(self.config.ledger.today(), cost)
+        self.assertAlmostEqual(spending.Ledger(self.config.home).month(), cost)
+
+    def test_an_answer_stops_at_its_limit_and_can_go_on(self):
+        self.config.data["app"]["spend_answer"] = 0.5
+        for _ in range(3):
+            self.fake.replies.append(claude(calls=[("list_dir", {"path": "."})], read=150_000))
+        agent = self.go("/goal make a.txt")
+        self.assertEqual(len(self.bodies()), 2)
+        notices = " | ".join(e["text"] for e in self.events if e["type"] == "notice")
+        self.assertIn("the limit is $0.50", notices)
+        self.assertIn("Type /goal to go on", notices)
+        self.assertIn("tool", [m["role"] for m in agent.messages[-2:]])  # every call has its result
+        self.fake.replies[:] = [claude("Going on.", read=1)] * 9
+        self.go("/goal", agent)
+        self.assertGreater(len(self.bodies()), 2)
+
+    def test_a_day_has_its_own_limit(self):
+        self.config.data["app"].update(spend_answer=0, spend_day=1)
+        self.config.ledger.add(1.2)
+        self.go("hi")
+        self.assertEqual(self.bodies(), [])
+        self.assertIn("the limit of a day is $1.00", " ".join(e.get("text", "") for e in self.events))
+
+    def test_helpers_count_too(self):
+        self.fake.replies += [claude(calls=[("task", {"prompt": "look"})], read=100_000), claude("Seen.", read=100_000),
+                              claude("Done.", read=100_000)]
+        agent = self.go("ask a helper")
+        self.assertAlmostEqual(agent.messages[-1]["stats"]["cost"], 0.6 + 0.0003)
+
+    def test_a_price_nobody_knows_is_said(self):
+        self.config.save_profile({"name": "fake", "type": "anthropic", "url": self.fake.url, "model": "other", "context": 100000, "price": None})
+        self.fake.replies.append(claude("Hello."))
+        with mock.patch("argos.redact.remote", return_value=True):
+            self.go("hi")
+        self.assertIn("price of fake is not known", " ".join(e.get("text", "") for e in self.events))
+
+    def test_the_settings(self):
+        app = App(self.config)
+        self.addCleanup(app.close)
+        app.app_settings({"spend_answer": "2,5", "spend_day": "10"})
+        self.assertEqual((self.config.data["app"]["spend_answer"], self.config.data["app"]["spend_day"]), (2.5, 10))
+        self.assertRaises(ValueError, app.app_settings, {"spend_day": "nan"})
+        self.assertRaises(ValueError, app.app_settings, {"spend_day": "-1"})
+        self.config.save_profile({"name": "fake", "type": "anthropic", "url": self.fake.url})  # an older window says nothing of it
+        self.assertEqual(self.config.profile("fake")["price"], [2.0, 10.0])
+        self.assertEqual(app.state()["spending"], {"today": 0.0, "month": 0.0})
+
+
+class ScheduledTasks(WithModel):
+    def app(self, settle=0):
+        with mock.patch("argos.server.Schedule", lambda home, start: schedule.Schedule(home, start, settle)):
+            app = App(self.config)
+        self.addCleanup(app.close)
+        beep = mock.patch("argos.desktop.beep")
+        beep.start()
+        self.addCleanup(beep.stop)
+        return app
+
+    def until(self, done, seconds=15):
+        end = time.monotonic() + seconds
+        while not done() and time.monotonic() < end:
+            time.sleep(0.05)
+        self.assertTrue(done())
+
+    def test_when_it_is_next_due(self):
+        at = lambda *when: datetime(*when).timestamp()
+        daily = schedule.read({"text": "x", "at": "8:30"})
+        self.assertEqual(schedule.following(daily, at(2026, 12, 27, 8, 0)), at(2026, 12, 27, 8, 30))
+        self.assertEqual(schedule.following(daily, at(2026, 12, 27, 8, 30)), at(2026, 12, 28, 8, 30))
+        work = schedule.read({"text": "x", "at": "08:30", "days": "weekdays"})
+        self.assertEqual(schedule.following(work, at(2027, 1, 1, 9, 0)), at(2027, 1, 4, 8, 30))  # Friday to Monday
+        self.assertEqual(schedule.when(work), "Monday to Friday at 08:30")
+        self.assertEqual(schedule.when(schedule.read({"text": "x", "at": "7:00", "days": ["Sunday", 0]})), "Monday, Sunday at 07:00")
+        once = schedule.read({"text": "x", "at": "08:30", "date": "2027-01-04"})
+        self.assertEqual(schedule.following(once, at(2027, 1, 1, 9, 0)), at(2027, 1, 4, 8, 30))
+        self.assertIsNone(schedule.following(once, at(2027, 1, 4, 8, 30)))
+        self.assertEqual(schedule.when(schedule.read({"text": "x", "minutes": "120"})), "every 2 hours")
+        for wrong in ({"text": ""}, {"text": "x"}, {"text": "x", "at": "25:00"}, {"text": "x", "minutes": 5},
+                      {"text": "x", "at": "8:00", "days": ["someday"]}, {"text": "x", "at": "8:00", "date": "tomorrow"}):
+            self.assertRaises(ValueError, schedule.read, wrong)
+
+    def test_a_missed_task_runs_once_in_its_own_chat_and_the_open_one_comes_back(self):
+        first = schedule.Schedule(self.config.home, lambda task: True)
+        first.close()
+        task = first.save({"text": "say hello", "name": "Greeting", "minutes": 60}, self.work)
+        first.items[0]["next"] = time.time() - 5 * 86400  # Argos was closed for days
+        first._save()
+        self.fake.openai("Hello, all done.")
+        app = self.app()
+        self.until(lambda: app.schedule.list()[0].get("last"))
+        self.until(lambda: not app.busy.locked())
+        kept = app.schedule.list()[0]
+        self.assertEqual((kept["last"]["state"], kept["last"]["text"], kept["on"]), ("done", "Hello, all done.", True))
+        self.assertGreater(kept["next"], time.time() + 3000)
+        self.assertNotEqual(app.chat_id, kept["last"]["chat"])
+        self.assertEqual((app.title, app.agent.messages, app.task), ("", [], None))
+        self.assertEqual(len(self.fake.requests), 1)
+        self.assertIn("they may not be there", self.fake.requests[0][2]["messages"][0]["content"])
+        self.assertIn("Greeting: done. Hello", app.notices[-1]["text"])
+        app.open_chat(kept["last"]["chat"])
+        self.assertEqual(app.agent.messages[0]["content"], "say hello")
+        app.schedule.remove(task["id"])
+        self.assertEqual(json.loads((self.config.home / "schedule.json").read_text()), [])
+
+    def test_a_question_with_nobody_there_is_refused_in_the_end(self):
+        self.fake.openai(calls=[("write_file", {"path": "a.txt", "content": "x"})])
+        self.fake.openai("It could not be written.")
+        app = self.app()
+        task = app.schedule.save({"text": "write a.txt", "at": "08:00"}, self.work)
+        with mock.patch("argos.server.PATIENCE", 0.3):
+            open_chat = app.chat_id
+            self.assertTrue(app.run_task(task, now=True))
+            self.assertFalse(app.run_task(task, now=True))  # one at a time
+            self.until(lambda: not app.busy.locked())
+        self.assertEqual(app.chat_id, open_chat)
+        self.assertFalse((self.work / "a.txt").exists())
+        self.assertIn("needs your yes", " ".join(n["text"] for n in app.notices))
+        self.assertEqual(self.fake.replies, [])
+
+    def test_its_folder_is_the_one_it_was_made_in(self):
+        other = self.work.parent / "other"
+        other.mkdir()
+        self.config.data["free_mode"] = True
+        app = self.app()
+        task = app.schedule.save({"text": "write a.txt", "at": "08:00"}, other)
+        self.fake.openai(calls=[("write_file", {"path": "a.txt", "content": "x"})])
+        self.fake.openai("Ready.")
+        app.run_task(task, now=True)
+        self.until(lambda: not app.busy.locked())
+        self.assertTrue((other / "a.txt").exists())
+        self.config.data["sandbox"] = True  # it is open for one folder only
+        app.run_task(task, now=True)
+        self.until(lambda: not app.busy.locked())
+        self.assertEqual(app.schedule.list()[0]["last"]["state"], "failed")
+        shutil.rmtree(other)
+        self.assertRaisesRegex(ValueError, "no longer exists", app.run_task, task, True)
+        self.assertFalse(app.busy.locked())
+
+    def test_the_tool_asks_even_in_free_mode(self):
+        self.config.data["free_mode"] = True
+        app, asked = self.app(), []
+
+        def ask(call, name, preview, *rule):
+            asked.append((name, preview, rule))
+            return "allow"
+
+        self.fake.openai(calls=[("schedule", {"action": "add", "text": "run the tests", "name": "Tests", "at": "08:00", "days": ["weekdays"]})])
+        self.fake.openai(calls=[("schedule", {"action": "list"})])
+        self.fake.openai("Set.")
+        app.agent.run("run the tests every morning", [], self.events.append, ask)
+        self.assertEqual([(a[0], a[2]) for a in asked], [("schedule", ())])
+        self.assertIn("by itself, Monday to Friday at 08:00", asked[0][1])
+        self.assertIn("run the tests", asked[0][1])
+        self.assertIn("Tests, Monday to Friday", app.agent.messages[-2]["content"])
+        self.assertEqual(app.schedule.list()[0]["folder"], str(self.work))
+
+    def test_a_goal_that_is_not_reached_says_so(self):
+        from argos import goal
+
+        app = self.app()
+        for _ in range(goal.IDLE):
+            self.fake.openai("Shall I go on?")
+        app.run_task(app.schedule.save({"text": "make it work", "at": "08:00", "goal": True}, self.work), now=True)
+        self.until(lambda: not app.busy.locked())
+        self.assertEqual(app.schedule.list()[0]["last"]["state"], "goal not reached")
+
+
 class SavedCommands(WithModel):
     def test_project_command_wins_and_takes_arguments(self):
         mine = self.config.home / "commands"
@@ -2960,7 +3228,7 @@ class N8nWorkflows(Base):
         closed = {**self.settings, "url": "http://localhost:5999"}
         answers = iter([False, False, False, True])
         with mock.patch.object(n8n, "alive", side_effect=lambda url, timeout=2: next(answers)), \
-                mock.patch.object(n8n.subprocess, "Popen") as start, mock.patch.object(n8n.time, "sleep"):
+                mock.patch.object(n8n.subprocess, "Popen") as start, mock.patch.object(n8n, "time", no_waiting()):
             self.assertTrue(n8n.ensure_running(closed))
         command, options = start.call_args
         self.assertEqual(command[0][1:], [str(install / "node_modules" / "n8n" / "bin" / "n8n"), "start"])

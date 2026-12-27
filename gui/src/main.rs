@@ -15,6 +15,7 @@ mod side;
 mod stage;
 mod swarm;
 mod system;
+mod tasks;
 mod theme;
 mod voice;
 

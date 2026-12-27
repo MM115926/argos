@@ -94,6 +94,16 @@ ul { list-style: none; margin: 0; padding: 0; }
 #chats li button { opacity: 0; width: 24px; min-height: 24px; margin-right: 4px; }
 #chats li:hover button, #chats li button:focus-visible { opacity: 1; }
 .empty-list { padding: 12px 8px; color: var(--dim); font-size: 12px; }
+#tasks { overflow-y: auto; margin-top: 8px; }
+#tasks .task { padding: 6px 4px; border-bottom: 1px solid var(--line); }
+#tasks small { white-space: normal; }
+#tasks .task div { display: flex; gap: 10px; font-size: 12px; }
+#task-error { margin: 8px 0 0; color: var(--bad); font-size: 12px; }
+#task-save { margin-left: auto; }
+.days { display: flex; gap: 6px; }
+.days[hidden] { display: none; }
+.days button { flex: 1; padding: 0; }
+.days button[aria-pressed=true] { color: var(--accent); border-color: var(--accent); }
 .sync { display: flex; gap: 6px; margin-top: 8px; }
 .sync button { flex: 1; font-size: 12px; padding: 0 6px; }
 .bulk { display: flex; justify-content: space-between; padding: 8px 2px 6px; }

@@ -3,7 +3,7 @@
 use eframe::egui::{self, Color32, Margin, RichText, Sense, TextureHandle, Ui};
 use serde_json::{json, Value};
 
-use crate::app::{duration, list, text, texture, App};
+use crate::app::{dollars, duration, list, text, texture, App};
 use crate::theme::*;
 
 pub struct Confirm {
@@ -27,6 +27,9 @@ pub struct ProfileForm {
     key: String,
     model: String,
     context: String,
+    /// Dollars per million tokens read and written, and what is used while they are empty
+    price: [String; 2],
+    known: [String; 2],
     tools: String,
     vision: bool,
     has_key: bool,
@@ -49,6 +52,12 @@ impl ProfileForm {
             key: String::new(),
             model: text(&p["model"]).into(),
             context: p["context"].to_string(),
+            price: [0, 1].map(|i| p["price"][i].as_f64().map_or(String::new(), |v| v.to_string())),
+            known: [0, 1].map(|i| match p["rates"][i].as_f64() {
+                Some(0.0) => "Free: it runs here".into(),
+                Some(v) => v.to_string(),
+                None => "Not known".into(),
+            }),
             tools: if tools.is_empty() { "native".into() } else { tools.into() },
             vision: p["vision"] == true,
             has_key: p["has_key"] == true,
@@ -60,7 +69,7 @@ impl ProfileForm {
 
     fn value(&self) -> Value {
         json!({"name": self.name, "type": self.kind, "url": self.url, "key": self.key, "model": self.model,
-               "context": self.context, "tools": self.tools, "vision": self.vision})
+               "context": self.context, "price": self.price, "tools": self.tools, "vision": self.vision})
     }
 }
 
@@ -102,6 +111,8 @@ pub struct SettingsDialog {
     /// The Markdown file being edited in a window of its own: which one (MD) and its text
     pub md: Option<(usize, String)>,
     pub step_limit: String,
+    /// Dollars one answer may cost, and a day
+    pub spend: [String; 2],
     section: usize,
     /// The section on the screen, to start it from the top when it changes
     shown: Option<usize>,
@@ -186,7 +197,7 @@ fn compact(n: f64) -> String {
     }
 }
 
-fn modal(ctx: &egui::Context, name: &str, width: f32, add: impl FnOnce(&mut Ui)) -> bool {
+pub fn modal(ctx: &egui::Context, name: &str, width: f32, add: impl FnOnce(&mut Ui)) -> bool {
     let limit = ctx.screen_rect().width() * 0.92;
     egui::Modal::new(egui::Id::new(name))
         .backdrop_color(Color32::from_rgba_unmultiplied(5, 7, 10, 200))
@@ -205,7 +216,7 @@ pub fn buttons_row(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 }
 
 /// The title of a dialog and its close button.
-fn head(ui: &mut Ui, title: &str) -> bool {
+pub fn head(ui: &mut Ui, title: &str) -> bool {
     let mut close = false;
     ui.horizontal(|ui| {
         ui.set_height(34.0);
@@ -217,7 +228,7 @@ fn head(ui: &mut Ui, title: &str) -> bool {
     close
 }
 
-fn field(ui: &mut Ui, label: &str, value: &mut String, hint: &str, password: bool) -> egui::Response {
+pub fn field(ui: &mut Ui, label: &str, value: &mut String, hint: &str, password: bool) -> egui::Response {
     ui.label(RichText::new(label).size(12.0).color(SOFT));
     ui.add(egui::TextEdit::singleline(value).hint_text(hint).password(password).desired_width(f32::INFINITY)
         .margin(FIELD))
@@ -316,6 +327,7 @@ impl App {
         if self.profile.is_some() {
             self.draw_profile(ctx);
         }
+        self.draw_task_form(ctx);
         if let Some(picture) = &self.shot {
             let screen = ctx.screen_rect().size() * 0.96;
             let shown = egui::Modal::new(egui::Id::new("shot")).frame(egui::Frame::new()).show(ctx, |ui| {
@@ -490,6 +502,12 @@ impl App {
                 field(&mut half[0], "Model", &mut form.model, "Empty: the server decides", false);
                 field(&mut half[1], "Context (tokens, auto)", &mut form.context, "", false)
                     .on_hover_text("Replaced by the server's own figure when it reports one");
+            });
+            ui.columns(2, |half| {
+                for (i, label) in ["Price of a million tokens read ($)", "Price of a million written ($)"].into_iter().enumerate() {
+                    field(&mut half[i], label, &mut form.price[i], &form.known[i], false)
+                        .on_hover_text("Dollars per million tokens. Empty: already known for Claude, free on this PC");
+                }
             });
             ui.label(RichText::new("Tools").size(12.0).color(SOFT));
             let tools = [("native", "Native"), ("text", "Text based (for models without tool support)")];
@@ -1263,6 +1281,19 @@ impl App {
                 }
             }
         });
+        let spent = format!("Today {}, this month {}. 0 = no limit", dollars(self.state["spending"]["today"].as_f64().unwrap_or(0.0)),
+                            dollars(self.state["spending"]["month"].as_f64().unwrap_or(0.0)));
+        for (i, (key, title, about)) in [
+            ("spend_answer", "Limit of one answer ($)", "It pauses there and you decide whether it goes on; also in Goal mode. 0 = no limit"),
+            ("spend_day", "Limit of a day ($)", spent.as_str()),
+        ].into_iter().enumerate() {
+            setting(ui, title, about, |ui| {
+                let field = ui.add(egui::TextEdit::singleline(&mut self.settings.spend[i]).margin(FIELD).desired_width(80.0));
+                if field.lost_focus() && self.settings.spend[i].trim() != self.option(key).to_string() {
+                    self.app_setting(key, json!(self.settings.spend[i].trim()));
+                }
+            });
+        }
         let names: Vec<String> = list(&self.config()["profiles"]).iter().map(|p| text(&p["name"]).to_owned()).collect();
         let current = text(&self.config()["fallback"]).to_owned();
         setting(ui, "Backup model", "Goes on with the answer when the chosen model cannot be reached", |ui| {

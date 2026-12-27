@@ -105,7 +105,7 @@ impl App {
                 let what = text(&new["text"]);
                 let message = if what.is_empty() {
                     "Time's up".to_owned()
-                } else if new["call"] == true {
+                } else if new["call"] == true || new["task"] == true {
                     what.to_owned()
                 } else {
                     format!("Reminder: {what}")

@@ -20,6 +20,7 @@ from .config import seal
 from .hub import Hub, search
 from .hub import active as hub_active
 from .reminders import Reminders
+from .schedule import Schedule
 from .skills import Skills
 from .tools import Backups, kill_tree
 
@@ -30,6 +31,7 @@ STATIC = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascri
           "/stage.js": ("stage.js", "text/javascript"),
           "/markdown.js": ("markdown.js", "text/javascript")}
 MAX_BODY = 200 * 1024 * 1024
+PATIENCE = 600  # seconds that a scheduled task waits for a yes before it goes on without it
 VIDEOS = (".mp4", ".mov", ".webm", ".avi", ".mkv")
 CSP = "default-src 'self'; img-src 'self' data: blob:; frame-ancestors 'none'"
 
@@ -62,8 +64,12 @@ class App:
         self.system = system.System()
         self.notices = []  # reminders that came due, for the windows
         self.reminders = Reminders(config.home, self.remind)
+        self.task = None  # the scheduled task that is running
+        self.ended = 0.0  # when the last run did
+        self.schedule = Schedule(config.home, self.run_task)
         self.new_chat()
         self.voice = voice_module.Voice(self)
+        self.schedule.begin()
         # The n8n of this PC, if it is the one set up, is ready by the time the model needs it
         threading.Thread(target=n8n.ensure_running, args=(config.n8n(),), daemon=True).start()
 
@@ -96,7 +102,7 @@ class App:
         """waited: seconds since launch; a window that never shows up also ends the process."""
         if self.quit.is_set():
             return True
-        if self.config.data["app"]["keep_running"] or self.windows:
+        if self.config.data["app"]["keep_running"] or self.windows or self.task:
             return False
         if not self.had_window:
             return waited > 120
@@ -113,6 +119,12 @@ class App:
             settings["reactivity"] = min(max(int(float(body["reactivity"] or 0)), 0), 100)
         if "step_limit" in body:
             settings["step_limit"] = min(max(int(body["step_limit"] or 0), 0), 100000)
+        for key in ("spend_answer", "spend_day"):
+            if key in body:
+                amount = float(str(body[key] or 0).replace(",", "."))
+                if not 0 <= amount <= 100000:  # also false for NaN
+                    raise ValueError("The limit is an amount in dollars; 0 is no limit")
+                settings[key] = int(amount) if amount == int(amount) else round(amount, 2)
         if "start_with_windows" in body:
             desktop.set_autostart(body["start_with_windows"] is True)
         self.config.save()
@@ -124,6 +136,7 @@ class App:
         self.agent.chat_id = self.chat_id
         self.agent.gap = self.take_queued
         self.agent.reminders, self.agent.overlay = self.reminders, self.overlay
+        self.agent.schedule = self.schedule
         self.agent.narrator = lambda: self.voice
         self.agent.orb = lambda *look: self.voice.show(*look)
 
@@ -162,6 +175,7 @@ class App:
         self.voice.close()
         self.overlay.close()
         self.reminders.close()
+        self.schedule.close()
         self.remote.stop()
         self.stop_processes()
         self.mcp.stop()
@@ -234,8 +248,10 @@ class App:
             "voice": self.voice.status(),
             "busy": self.busy.locked(),
             "planning": self.agent.planning,
+            "schedule": self.schedule.list(),
             "goal": {"on": bool(self.agent.aiming or self.agent.goal), "text": self.agent.goal},
             "commands": commands.listing(self.config.home, self.config.data["workspace"]),
+            "spending": {"today": round(self.config.ledger.today(), 4), "month": round(self.config.ledger.month(), 4)},
             "app": {**self.config.data["app"], "start_with_windows": desktop.autostart_enabled(),
                     "version": __version__, "data_folder": str(self.config.home)},
         }
@@ -414,6 +430,15 @@ class App:
             return {"unread": self.voice.calls.unread()}
         elif path == "/api/calls/delete":
             self.voice.calls.delete(str(body.get("id", "")))
+        elif path == "/api/schedule/save":
+            self.schedule.save(body["task"], config.data["workspace"])
+        elif path == "/api/schedule/remove":
+            self.schedule.remove(str(body["id"]))
+        elif path == "/api/schedule/switch":
+            self.schedule.switch(str(body["id"]), body.get("on") is True)
+        elif path == "/api/schedule/run":
+            if not self.run_task(self.schedule.get(str(body["id"])), now=True):
+                raise ValueError("Wait for the reply to finish or stop it")
         elif path == "/api/reminders/remove":
             self.reminders.remove(str(body["id"]))
         elif path == "/api/vision/start":
@@ -545,9 +570,40 @@ class App:
             waiting[0].set()
 
     # -- conversation ----------------------------------------------------
-    def start(self, body):
-        """Run the agent in another thread; what it does goes to the feed, whoever asked for it."""
+    def run_task(self, task, now=False):
+        """Do a scheduled task in a chat of its own, and come back to the one that was open. False: not now."""
+        if not now and (self.voice.calls.talking or self.windows and time.monotonic() - self.ended < 60):
+            return False  # the user is in the middle of something
         if not self.busy.acquire(blocking=False):
+            return False
+        before = self.chat_id, self.title, self.agent
+        try:
+            if not Path(task["folder"]).is_dir():
+                raise ValueError(f"The folder of the task no longer exists: {task['folder']}")
+            self.new_chat()
+            self.title, self.task = f"⏱ {task['name']}"[:60], task
+            self.agent.folder, self.agent.away, self.agent.aiming = task["folder"], True, task["goal"]
+        except Exception:
+            self.busy.release()
+            raise
+
+        def done(error):
+            agent, chat = self.agent, self.chat_id
+            (self.chat_id, self.title, self.agent), self.task = before, None
+            said = next((m["content"].strip() for m in reversed(agent.messages) if m["role"] == "assistant" and m["content"].strip()), "")
+            state = ("failed" if error else "stopped" if agent.cancel.is_set() else
+                     "goal not reached" if task["goal"] and not agent.reached else "done")
+            self.schedule.finished(task["id"], state=state, chat=chat, text=(error or said)[:1000])
+            self.notify(f"{task['name']}: {state}. {error or said}"[:400], task=True)
+            desktop.beep()
+
+        self.start({"text": task["text"]}, done)
+        return True
+
+    def start(self, body, done=None):
+        """Run the agent in another thread; what it does goes to the feed, whoever asked for it.
+        done(error): of a scheduled task, which has already taken its turn."""
+        if not done and not self.busy.acquire(blocking=False):
             raise ValueError("A reply is already in progress")
         agent = self.agent
         agent.cancel.clear()
@@ -560,13 +616,18 @@ class App:
             self.pending[call_id] = waiting
             events.put({"type": "permission", "id": call_id, "tool": tool, "preview": preview,
                         **({"rule": rule} if rule else {}), **({"options": options} if options is not None else {})})
-            while not waiting[0].wait(0.2) and not agent.cancel.is_set():
+            until = time.monotonic() + PATIENCE
+            if done:
+                self.notify(f"{self.title} needs your yes", task=True)
+                desktop.beep()
+            while not waiting[0].wait(0.2) and not agent.cancel.is_set() and not (done and time.monotonic() > until):
                 pass
             self.pending.pop(call_id, None)
             events.put({"type": "permission_done", "id": call_id})
             return waiting[1]
 
         def work():
+            failure = ""
             try:
                 text = str(body.get("text", "")).strip()
                 text, images = self.attach(text, body.get("images") or [], events.put, body.get("files") or [])
@@ -576,17 +637,24 @@ class App:
                 agent.run(text, images, events.put, ask)
             except Exception as error:  # failures must reach the screen, not only the log
                 log.exception("Chat failed")
-                events.put({"type": "error", "text": str(error) or type(error).__name__})
+                failure = str(error) or type(error).__name__
+                events.put({"type": "error", "text": failure})
             finally:
                 try:
                     self.save_chat()
                 finally:
+                    if done:
+                        try:
+                            done(failure)
+                        except Exception:  # Argos must not stay busy for it
+                            log.exception("The end of a scheduled task could not be kept")
                     # Sent "now" but the task ended before reading it: it waits its turn again
                     late = [{"id": n, "text": t, "voice": n.startswith(voice_module.SPOKEN)} for n, t, _ in agent.steering
                             if n.startswith("phone-")]
                     agent.steering.clear()
                     self.waiting.clear()  # the window still has them and sends them next
                     self.queue[:0] = late
+                    self.ended = time.monotonic()
                     self.busy.release()
                     events.put(None)
                     self.next_queued()
@@ -596,6 +664,8 @@ class App:
 
     def take_queued(self):
         """Between two commands of a task: everything queued goes in, without cutting anything."""
+        if self.task:
+            return  # it is for the chat that was open, not for a scheduled task
         for number in list(self.waiting):
             text, images = self.waiting.pop(number)
             self.agent.steering.append((number, text, images))

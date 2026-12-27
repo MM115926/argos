@@ -244,7 +244,8 @@ def _openai(profile, system, messages, tools, max_tokens):
                 raise ProviderError(f"The server returned: {json.dumps(event['error'])[:600]}")
             if event.get("usage"):
                 usage = {"input": event["usage"].get("prompt_tokens", 0),
-                         "output": event["usage"].get("completion_tokens", 0)}
+                         "output": event["usage"].get("completion_tokens", 0),
+                         "cached": (event["usage"].get("prompt_tokens_details") or {}).get("cached_tokens") or 0}
             for choice in event.get("choices") or []:
                 stop = choice.get("finish_reason") or stop
                 delta = choice.get("delta") or {}
@@ -298,10 +299,20 @@ def _anthropic_messages(messages):
     return out
 
 
+def _remember(body):
+    """Mark what the next request will repeat, which then costs a small part. Its previous mark is kept as well:
+    the server only looks 20 blocks back from each one."""
+    mark = {"cache_control": {"type": "ephemeral"}}
+    body["system"] = [{"type": "text", "text": body["system"], **mark}]
+    for message in body["messages"][-1:-4:-2]:
+        message["content"][-1].update(mark)
+
+
 def _anthropic(profile, system, messages, tools, max_tokens):
     body = {"model": profile["model"], "system": system, "messages": _anthropic_messages(messages),
             "max_tokens": max_tokens, "stream": True}
     if tools:
+        _remember(body)  # a request with no tools is a single one: keeping it would only cost more
         body["tools"] = [{"name": t["name"], "description": t["description"], "input_schema": t["parameters"]}
                          for t in tools]
     url = profile["url"].rstrip("/").removesuffix("/v1") + "/v1/messages"
@@ -314,8 +325,9 @@ def _anthropic(profile, system, messages, tools, max_tokens):
                 raise ProviderError(f"Claude returned: {json.dumps(event.get('error'))[:600]}")
             if kind == "message_start":
                 used = event["message"].get("usage", {})
-                usage["input"] = sum(used.get(k) or 0 for k in
-                                     ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+                usage["cached"] = used.get("cache_read_input_tokens") or 0
+                usage["kept"] = used.get("cache_creation_input_tokens") or 0
+                usage["input"] = (used.get("input_tokens") or 0) + usage["cached"] + usage["kept"]
             elif kind == "content_block_start" and event["content_block"]["type"] == "tool_use":
                 block = event["content_block"]
                 calls[event["index"]] = {"id": block["id"], "name": block["name"], "args": ""}

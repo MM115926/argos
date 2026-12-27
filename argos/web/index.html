@@ -46,10 +46,17 @@
   <nav class="tabs" role="tablist">
     <button role="tab" data-tab="chats" aria-selected="true">Chats</button>
     <button role="tab" data-tab="skills" aria-selected="false">Skills <span id="skill-count" class="count"></span></button>
+    <button role="tab" data-tab="tasks" aria-selected="false">Tasks</button>
   </nav>
 
   <section id="tab-chats" class="tab">
     <ul id="chats"></ul>
+  </section>
+
+  <section id="tab-tasks" class="tab" hidden>
+    <button type="button" id="new-task" class="ghost wide">New task</button>
+    <ul id="tasks"></ul>
+    <p id="tasks-hint" class="empty-list"></p>
   </section>
 
   <section id="tab-skills" class="tab" hidden>
@@ -256,6 +263,26 @@
   <label class="toggle"><span><strong>Attach camera</strong><small>To every message</small></span><input type="checkbox" data-vision="attach_camera"><i></i></label>
 </aside>
 
+<dialog id="task-dialog">
+  <form method="dialog" id="task-form">
+    <div class="panel-head"><h2>Task</h2><button type="button" id="task-close" class="icon-button" title="Close"><svg class="icon"><use href="#i-x"/></svg></button></div>
+    <div class="grid">
+      <label class="full">What to do<textarea name="text" rows="5" maxlength="8000" required placeholder="Run the tests. If one fails, find out why and tell me"></textarea></label>
+      <label>Name<input name="name" maxlength="60" placeholder="Optional"></label>
+      <label>When
+        <select name="kind"><option value="days">On some days</option><option value="once">Only once</option><option value="minutes">Every so often</option></select>
+      </label>
+      <div id="task-days" class="full days" role="group" aria-label="Days"></div>
+      <label data-kind="once">Day<input name="date" type="date"></label>
+      <label data-kind="days once">Time<input name="at" type="time" value="08:00"></label>
+      <label data-kind="minutes">Minutes between two runs<input name="minutes" type="number" min="15" step="1" value="60"></label>
+    </div>
+    <label class="toggle"><span><strong>Goal</strong><small>Work until it is reached, with no step limit. The spending limits still apply</small></span><input type="checkbox" name="goal"><i></i></label>
+    <p id="task-error" role="alert"></p>
+    <div class="dialog-actions"><button type="button" id="task-save" class="primary">Save</button></div>
+  </form>
+</dialog>
+
 <dialog id="dialog">
   <form method="dialog" id="profile-form">
     <div class="panel-head"><h2>Configure model</h2><button type="button" id="cancel" class="icon-button" title="Close"><svg class="icon"><use href="#i-x"/></svg></button></div>
@@ -272,6 +299,8 @@
       <label class="full"><span id="key-label">API key</span><input name="key" type="password" autocomplete="off"></label>
       <label>Model<input name="model" spellcheck="false" placeholder="Empty: the server decides"></label>
       <label title="Replaced by the server's own figure when it reports one">Context (tokens, auto)<input name="context" type="number" min="2048" step="1024"></label>
+      <label title="Dollars per million tokens. Empty: already known for Claude, free on this PC">Price of a million tokens read ($)<input name="price_in" inputmode="decimal" autocomplete="off"></label>
+      <label title="Dollars per million tokens. Empty: already known for Claude, free on this PC">Price of a million written ($)<input name="price_out" inputmode="decimal" autocomplete="off"></label>
       <label class="full">Tools
         <select name="tools">
           <option value="native">Native</option>
@@ -379,6 +408,8 @@
     <section data-page="assistant">
       <h3 class="page-name">Assistant</h3><p class="page-about">The model, its limits and what it remembers</p>
   <div class="setting"><span><strong>Maximum steps</strong><small>Tool rounds before the agent pauses; 0 = no limit</small></span><input type="number" data-app="step_limit" min="0" max="100000" aria-label="Maximum steps"></div>
+  <div class="setting"><span><strong>Limit of one answer ($)</strong><small>It pauses there and you decide whether it goes on; also in Goal mode. 0 = no limit</small></span><input type="number" data-app="spend_answer" min="0" max="100000" step="any" aria-label="Limit of one answer in dollars"></div>
+  <div class="setting"><span><strong>Limit of a day ($)</strong><small id="spent">0 = no limit</small></span><input type="number" data-app="spend_day" min="0" max="100000" step="any" aria-label="Limit of a day in dollars"></div>
   <div class="setting"><span><strong>Backup model</strong><small>Goes on with the answer when the chosen model cannot be reached</small></span><select id="fallback" aria-label="Backup model"></select></div>
   <label class="toggle"><span><strong>Hide secrets from cloud models</strong><small>API keys, tokens, private keys and card numbers are masked before they leave this PC; files still get the real value</small></span><input type="checkbox" data-app="hide_secrets"><i></i></label>
   <label class="toggle"><span><strong>Ask before sending messages</strong><small>In chat and mail programs, unless you have just asked for that message. Off: it never asks there</small></span><input type="checkbox" data-app="ask_sends"><i></i></label>

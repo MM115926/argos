@@ -132,7 +132,11 @@ pub struct App {
     pub goal: Option<String>,
     ids: u64,
 
-    pub tab_skills: bool,
+    /// What the left bar lists: chats, skills or tasks
+    pub tab: usize,
+    pub task: Option<crate::tasks::TaskForm>,
+    /// The chat on the screen: a scheduled task has its own, and then the one before comes back
+    shown_chat: String,
     pub skill_filter: String,
     pub syncing_skills: bool,
     pub workspace: String,
@@ -185,7 +189,7 @@ impl App {
             used: 0, context: None, speed: "– tok/s".into(), worked: 0.0, started_at: None, started: None,
             title_from_chat: String::new(),
             input: String::new(), attached: empty_message(), queued: Vec::new(), focus_input: true, planning: false, goal: None, ids: 0,
-            tab_skills: false, skill_filter: String::new(), syncing_skills: false, workspace: String::new(),
+            tab: 0, task: None, shown_chat: String::new(), skill_filter: String::new(), syncing_skills: false, workspace: String::new(),
             rename: None, served: Default::default(), probed: String::new(), dot: (0, "Checking…".into()),
             loaded: Vec::new(), download: Value::Null, log_alert: false,
             toast: None, confirm: None, profile: None, hub: Hub::default(), settings: SettingsDialog::default(),
@@ -272,7 +276,12 @@ impl App {
         });
     }
 
-    fn apply(&mut self, mut state: Value, draw_chat: bool, only: Option<usize>) {
+    fn apply(&mut self, mut state: Value, mut draw_chat: bool, only: Option<usize>) {
+        let chat = text(&state["chat"]["id"]);
+        draw_chat |= chat != self.shown_chat && !self.streaming;
+        if draw_chat {
+            self.shown_chat = chat.to_owned();
+        }
         let messages = state["chat"]["messages"].take();
         let messages = list(&messages);
         self.state = state;
@@ -300,6 +309,7 @@ impl App {
             self.context = self.active_profile()["context"].as_u64();
         }
         self.settings.step_limit = self.option("step_limit").to_string();
+        self.settings.spend = ["spend_answer", "spend_day"].map(|key| self.option(key).to_string());
         self.planning = self.state["planning"] == true;
         self.goal = goal_of(&self.state["goal"]);
         let voice = self.state["voice"].take();
@@ -820,11 +830,18 @@ fn failed(content: &str) -> bool {
         })
 }
 
+/// Dollars, with cents or with what is needed to see them.
+pub fn dollars(amount: f64) -> String {
+    if amount >= 0.1 || amount == 0.0 { format!("${amount:.2}") } else { format!("${amount:.4}") }
+}
+
 fn stats_line(stats: &Value) -> String {
     let about = if stats["exact"] == true { "" } else { "≈ " };
     let mut parts = Vec::new();
     if let Some(input) = stats["input"].as_u64().filter(|n| *n > 0) {
-        parts.push(format!("{} tokens read", thousands(input)));
+        let cached = stats["cached"].as_u64().unwrap_or(0);
+        let share = if cached > 0 { format!(" ({}% from the cache)", (cached * 100 + input / 2) / input) } else { String::new() };
+        parts.push(format!("{} tokens read{share}", thousands(input)));
     }
     parts.push(format!("{about}{} written", thousands(stats["output"].as_u64().unwrap_or(0))));
     if let Some(tps) = stats["tps"].as_f64().filter(|n| *n > 0.0) {
@@ -832,6 +849,9 @@ fn stats_line(stats: &Value) -> String {
     }
     if let Some(took) = stats["took"].as_f64().filter(|n| *n > 0.0) {
         parts.push(format!("took {}", duration(took)));
+    }
+    if let Some(cost) = stats["cost"].as_f64().filter(|n| *n > 0.0) {
+        parts.push(dollars(cost));
     }
     if let Some(time) = stats["time"].as_f64() {
         parts.push(clock(time));

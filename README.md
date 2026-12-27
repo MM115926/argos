@@ -30,7 +30,9 @@ A local coding agent with eyes: it reads, edits and runs code with the model you
 - **Helpers at the same time.** Several helper tasks asked for in one reply run in parallel (up to four).
 - **Project map.** Argos knows which files use which before it changes one: who depends on it, at which line, and the tests to run. The **Map** button draws it live. See [Project map](#project-map).
 - **n8n.** Connect your n8n instance and Argos builds complete workflows from a description while you watch them being drawn and suggest changes, runs them and fixes what fails. See [n8n](#n8n).
-- **Goal mode.** Press **Goal**, or type `/goal make every test pass`: Argos works until it is reached, with no step limit. When the model says that it is, a separate request checks its results against the goal and sends it back to work if something is missing. It waits and tries again when the model cannot be reached, for about an hour. It pauses by itself only after 8 steps in a row that lead nowhere; `/goal` alone takes it up again, also after Stop or a restart, and `/goal off` gives it up. Permissions are still asked, unless *Free mode* is on. A paid model costs money for as long as it works: a notice every 50 steps says how many tokens it has used.
+- **Goal mode.** Press **Goal**, or type `/goal make every test pass`: Argos works until it is reached, with no step limit. When the model says that it is, a separate request checks its results against the goal and sends it back to work if something is missing. It waits and tries again when the model cannot be reached, for about an hour. It pauses by itself only after 8 steps in a row that lead nowhere; `/goal` alone takes it up again, also after Stop or a restart, and `/goal off` gives it up. Permissions are still asked, unless *Free mode* is on. A paid model costs money for as long as it works: a notice every 50 steps says what it has spent, and the [spending limits](#cost) pause it.
+- **Scheduled tasks.** "Every morning, run the tests and tell me what fails": ask for it, or write it in the **Tasks** tab. It runs every day, on some days, every so many minutes or once, in a chat of its own and in the folder where you made it, and a notice tells how it went. See [Scheduled tasks](#scheduled-tasks).
+- **Cost in sight.** Each answer ends with what it cost, what does not change between requests is read from the cache of the Claude API at a fraction of its price, and there are limits per answer and per day. See [Cost](#cost).
 - **Plan mode.** Press **Plan** or Shift+Tab: Argos can only look (read, search, browse, screenshots) and ends with a plan you approve before anything changes. Approving it ends the mode, and the work starts at once.
 - **Hugging Face.** Search any model, filter it by size, read its model card, see its quantization, parameters and size in boxes, and download it or use it. A **Downloads** page shows the speed live, a graph of the last 90 seconds, time left, the progress of every file, the queue and what has finished. A GGUF model that arrives is added to the model list by itself, under its own Hugging Face heading.
 - **Memory.** Argos notes what will matter later, for every chat or only the open one, in Markdown files under `%LOCALAPPDATA%\\argos\\memory`. Each note shows in the chat as it is saved, and both can be edited from Settings or with any editor.
@@ -163,6 +165,22 @@ Reading workflows and executions needs no permission. Creating, changing, activa
 
 To run n8n on this PC: `npm install -g n8n` (Node.js 24 or later for n8n 2.x), then open `http://localhost:5678` and create the owner account. When the address set in Argos is on this PC and n8n is closed, Argos starts it without a window, when Argos opens and before using it; it keeps running after Argos closes, and its log is `n8n.log` in the data folder.
 
+## Scheduled tasks
+
+The model writes a task when you ask for one, and you approve it, even in *Free mode*; the **Tasks** tab lists them, with a switch, **Run now**, the last result, **Edit** and **Delete**.
+
+- Argos has to be running: turn on **Keep running when closed** and **Start with Windows** in Settings. What was missed while it was closed runs once, a minute after it opens.
+- It waits until nothing else is running, no call is being answered and a minute has passed since the last answer. The chat that was open comes back when it ends.
+- Permissions are the usual ones. If nobody answers a question in 10 minutes, it is refused and the task goes on without it. **Always allow** rules and *Free mode* avoid the question.
+- With **Goal** on, it works until its goal is reached.
+
+## Cost
+
+The price of the current Claude models is known (from the price list of December 2026); for others, and if yours changes, write the price per million tokens in the model's settings. Models on this PC or your network cost nothing.
+
+- **Limit of one answer** ($5 unless you change it) and **Limit of a day** (none) are in Settings → Assistant, with what has been spent today and this month. They are looked at before each request, so the last one may go a little over. Send another message to go on after a pause; helpers, summaries and calls count too.
+- The amounts are worked out from the tokens the server reports. The bill of your provider is the one that counts.
+
 ## Tests
 
 ```powershell
@@ -183,9 +201,9 @@ They need no GPU and no models: the model server is simulated.
 - Windows usually tells the processor temperature only to administrators. **Show** in the System panel asks for that permission for a small separate reader, never for Argos itself; it has been tried on one Intel laptop. Graphics cards are read through the NVIDIA driver only.
 - Calls have been tested with a simulated app and real voices through a virtual cable; answering and hanging up depend on the names of the buttons in your version of Discord and WhatsApp. Looking for them in a large WhatsApp window takes several seconds. Group calls are treated as one person.
 - "Only my voice" is a convenience, not a lock: a recording of you may pass.
-- One reply at a time. Messages sent meanwhile are queued and handed to the model between commands.
+- One reply at a time, scheduled tasks included. Messages sent meanwhile are queued and handed to the model between commands.
 - Undo does not revert what a command changed outside the working folder, in background commands, or in folders too large to back up.
-- The Claude, OpenAI and Ollama connections are tested against a simulated server.
+- The Claude, OpenAI and Ollama connections, and the use of the cache, are tested against a simulated server.
 - Outside the sandbox, Free mode lets the model reach anything your Windows user can, including stored settings.
 - Web search uses Bing's RSS results, with DuckDuckGo as a fallback; either may refuse automated requests.
 - Skills that depend on another agent's tools are marked *partial*.

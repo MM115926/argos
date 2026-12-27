@@ -48,10 +48,13 @@ function showWorked() {
   $("#worked").textContent = total ? `⏱ ${duration(total)}` : "";
 }
 
-function stats({ input, output, tps, exact, took, time }) {
+/** Dollars, with cents or with what is needed to see them. */
+const dollars = (amount) => (amount >= 0.1 || !amount ? `$${amount.toFixed(2)}` : `$${amount.toFixed(4)}`);
+
+function stats({ input, cached, output, tps, exact, took, time, cost }) {
   const about = exact ? "" : "≈ ";
-  note([input && `${input.toLocaleString("en")} read`, `${about}${output.toLocaleString("en")} written`,
-    tps && `${about}${tps.toFixed(1)} tok/s`, took && `took ${duration(took)}`, time && clock(time)]
+  note([input && `${input.toLocaleString("en")} read` + (cached ? ` (${Math.round(cached / input * 100)}% cached)` : ""), `${about}${output.toLocaleString("en")} written`,
+    tps && `${about}${tps.toFixed(1)} tok/s`, took && `took ${duration(took)}`, cost && dollars(cost), time && clock(time)]
     .filter(Boolean).join("  ·  "));
 }
 
