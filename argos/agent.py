@@ -33,6 +33,15 @@ def size(message):
         + 1200 * len(message.get("images") or [])
 
 
+def output_limit(profile, default):
+    """The most one reply may hold. Claude's API refuses more than the model's own maximum."""
+    if profile["type"] != "anthropic" or urlsplit(profile["url"]).hostname != "api.anthropic.com":
+        return default
+    # 4.6 and newer models take 128k, older ones 64k
+    newer = re.match(r"claude-[a-z]+-(?:[5-9]|4-[6-9])(?!\d)", profile["model"])
+    return 128000 if newer else 64000
+
+
 def _left_out(text):
     # No half of the text stays behind: models read a cut piece as a broken file and copy the cut
     return f"[Argos left out {len(text)} characters here to save context. The call ran with the full text.]"
@@ -639,7 +648,7 @@ class Agent:
                 estimate = overhead + sum(size(m) for m in history)
                 # Never ask for more than is left: servers refuse the whole request
                 room = context - int(estimate * self.ratio) - 512
-                limit = max(256, min(32000 if local else max_tokens, room))
+                limit = max(256, min(32000 if local else output_limit(profile, max_tokens), room))
                 hides, sent = self._hides(profile), _with_state(history)
                 if hides:
                     sent = redact.messages(sent)

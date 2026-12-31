@@ -950,6 +950,16 @@ class Extras(Base):
         self.assertFalse(stats["exact"])  # this server reports no usage
         self.assertGreater(fake.requests[0][2]["max_tokens"], 16384 // 4)
 
+    def test_claude_gets_the_whole_output_of_its_model(self):
+        def limit(model, url="https://api.anthropic.com", kind="anthropic"):
+            return agent_module.output_limit({"type": kind, "url": url, "model": model}, 16000)
+
+        self.assertEqual(limit("claude-haiku-5-5"), 128000)
+        self.assertEqual(limit("claude-opus-4-6"), 128000)
+        self.assertEqual(limit("claude-haiku-4-5-20251001"), 64000)
+        self.assertEqual(limit("claude-haiku-5-5", url="http://127.0.0.1:8000"), 16000)
+        self.assertEqual(limit("gpt", url="https://api.openai.com/v1", kind="openai"), 16000)
+
     def test_a_request_refused_as_too_long_is_made_to_fit(self):
         message = ("request exceeds the context window: prompt (12552 tokens) + max tokens (4096) "
                    "exceeds the context (16384); requests are never truncated")
