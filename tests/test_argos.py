@@ -934,6 +934,31 @@ class Extras(Base):
         with mock.patch.object(web_tools, "_get", side_effect=[(None, b"<html>"), (None, page)]):
             self.assertIn("https://b.example", web_tools.search("x"))
 
+    def test_search_asks_the_hidden_browser_first(self):
+        def hidden(query):
+            return [{"title": "Seen", "url": "https://h.example", "snippet": query}]
+
+        def broken(query):
+            raise ValueError("no browser")
+
+        with mock.patch.object(web_tools, "_get", side_effect=AssertionError("not needed")):
+            self.assertEqual(web_tools.search("x", hidden), "Seen\nhttps://h.example\nx")
+        page = b'<a class="result__a" href="https://b.example">Two</a>'
+        with mock.patch.object(web_tools, "_get", side_effect=[(None, b"<html>"), (None, page)]):
+            self.assertIn("https://b.example", web_tools.search("x", broken))
+
+    def test_the_context_stays_under_the_maximum_the_user_sets(self):
+        model = {"name": "big", "type": "anthropic", "url": "https://api.anthropic.com", "context": 1000000}
+        self.config.save_profile({**model, "max_context": "50000"})
+        self.assertEqual(self.config.profile("big")["context"], 50000)
+        self.config.set_context("big", 1000000)
+        self.assertEqual(self.config.profile("big")["context"], 50000)
+        self.config.save_profile(model)  # saved by something that does not know of the maximum
+        self.assertEqual(self.config.profile("big")["max_context"], 50000)
+        self.config.save_profile({**model, "max_context": ""})
+        self.config.set_context("big", 1000000)
+        self.assertEqual(self.config.profile("big")["context"], 1000000)
+
     def test_search_drops_what_has_little_to_do_with_the_query(self):
         rss = (b"<rss><channel><item><title>Llama</title><link>https://zoo.example</link>"
                b"<description>an animal</description></item><item><title>llama tool calling</title>"

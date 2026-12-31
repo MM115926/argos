@@ -265,8 +265,9 @@ class Socket:
 
 
 class Browser:
-    def __init__(self, home, headless=False):
+    def __init__(self, home, headless=False, hidden=False):
         self.home, self.profile, self.headless = Path(home), None, headless
+        self.hidden = hidden  # its window starts off the screen
         self.lock, self.link = threading.RLock(), None  # held by whoever uses the page, for as long as it does
         self.sending = threading.Lock()  # its own: a dialog is answered while the action that opened it holds the other
         self.waiting, self.count, self.port = {}, 0, 0
@@ -301,7 +302,8 @@ class Browser:
                               "--no-default-browser-check", "--disable-sync", "--disable-features=msImplicitSignin",
                               # Behind other windows it must go on working
                               "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
-                              *(["--headless=new", "--disable-gpu"] if self.headless else ["--new-window"]), "about:blank"],
+                              *(["--headless=new", "--disable-gpu"] if self.headless else ["--new-window"]),
+                              *(["--window-position=-32000,-32000"] if self.hidden else []), "about:blank"],
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             until = time.monotonic() + 20
             while not self.link:

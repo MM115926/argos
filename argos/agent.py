@@ -342,6 +342,7 @@ class Agent:
         self.cancel = threading.Event()
         self.steering = deque()
         self.reminders = self.schedule = self.browser = self.overlay = self.orb = self.narrator = None  # for the tools of the same name
+        self.searcher = None  # for web_search
         self.gap = lambda: None  # called between commands, to take in what is queued
         self.detach, self.announce = threading.Event(), set()
 
@@ -369,6 +370,7 @@ class Agent:
                        n8n_settings=self.config.n8n())
         box.detach, box.announce = self.detach, self.announce
         box.schedule, box.browser = self.schedule, None if self.helper else self.browser
+        box.searcher = self.searcher
         box.reminders, box.overlay, box.orb, box.narrator = self.reminders, self.overlay, self.orb, \
             self.narrator and self.narrator()
         box.called = lambda: bool(self.steering)
@@ -698,7 +700,7 @@ class Agent:
                 # The server counted: keep its figures, make room and ask again
                 prompt, window = rejected
                 if window:
-                    context = max(2048, window)
+                    context = max(2048, min(window, self.config.profile(profile["name"]).get("max_context") or window))
                     max_tokens = max(1024, min(16000, context // 4))
                     if not self.config.profile().get("local"):
                         self.config.set_context(profile["name"], context)
@@ -723,7 +725,7 @@ class Agent:
                 found = providers.context_size(profile)
                 if found:
                     self.config.set_context(profile["name"], found)
-                    context = found
+                    context = min(found, self.config.profile(profile["name"]).get("max_context") or found)
             usage = reply["usage"]
             log.info("Model reply: %d tool call(s), usage %s", len(reply["tool_calls"]), usage)
             final = speed.final(usage.get("output"), usage.get("tps"))
@@ -867,7 +869,7 @@ class Agent:
     def _task(self, prompt, emit, ask):
         helper = Agent(self.config, self.skills, self.vision, self.server, self.mcp, self.processes, helper=True)
         helper.detach, helper.announce = self.detach, self.announce
-        helper.folder, helper.away = self.folder, self.away
+        helper.folder, helper.away, helper.searcher = self.folder, self.away, self.searcher
         helper.always, helper.cancel, helper.purse = self.always, _Shared(self.cancel), self.purse
 
         def forward(event):

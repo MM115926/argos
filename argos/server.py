@@ -18,6 +18,7 @@ from . import voice as voice_module
 from .agent import Agent
 from .browser import Browser
 from .config import seal
+from .hidden_search import Searcher
 from .hub import Hub, search
 from .hub import active as hub_active
 from .reminders import Reminders
@@ -69,6 +70,7 @@ class App:
         self.ended = 0.0  # when the last run did
         self.schedule = Schedule(config.home, self.run_task)
         self.browser = Browser(config.home)
+        self.searcher = Searcher(config.home)
         self.new_chat()
         self.voice = voice_module.Voice(self)
         self.schedule.begin()
@@ -139,6 +141,7 @@ class App:
         self.agent.gap = self.take_queued
         self.agent.reminders, self.agent.overlay = self.reminders, self.overlay
         self.agent.schedule, self.agent.browser = self.schedule, self.browser
+        self.agent.searcher = self.searcher
         self.agent.narrator = lambda: self.voice
         self.agent.orb = lambda *look: self.voice.show(*look)
 
@@ -179,6 +182,7 @@ class App:
         self.reminders.close()
         self.schedule.close()
         self.browser.close()
+        self.searcher.close()
         self.remote.stop()
         self.stop_processes()
         self.mcp.stop()

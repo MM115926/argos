@@ -1006,6 +1006,7 @@ function openProfile(profile) {
     form.elements[key].value = data.price ? data.price[i] : "";
     form.elements[key].placeholder = data.rates?.length ? (data.rates[i] ? String(data.rates[i]) : "Free: it runs here") : "Not known";
   });
+  form.elements.max_context.value = data.max_context || "";
   form.elements.tools.value = data.tools || "native";
   form.elements.vision.checked = !!data.vision;
   form.elements.key.placeholder = data.has_key ? "••••••••••••  type to replace it" : "Only if the server asks for one";

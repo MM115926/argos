@@ -216,12 +216,16 @@ class Config:
             if any(p["name"] == name and i != index for i, p in enumerate(profiles)):
                 raise ValueError("There is already a model with that name")
             previous = profiles[index] if index is not None else {}
+            # The most context the user wants used; 0: all the model has
+            most = int(profile.get("max_context", previous.get("max_context")) or 0)
+            most = max(4096, most) if most else 0
+            context = max(2048, int(profile.get("context") or 16384))
             entry = {
                 "name": name,
                 "type": profile["type"],
                 "url": url,
                 "model": str(profile.get("model", "")).strip(),
-                "context": max(2048, int(profile.get("context") or 16384)),
+                "context": min(context, most or context),
                 "vision": bool(profile.get("vision")),
                 "tools": profile.get("tools") if profile.get("tools") in ("native", "text") else "native",
                 # A stored key never travels to another server when the URL changes
@@ -234,6 +238,8 @@ class Config:
             price = spending.price(profile["price"]) if "price" in profile else previous.get("price")
             if price:
                 entry["price"] = price
+            if most:
+                entry["max_context"] = most
             if profile.get("key"):
                 entry["key_sealed"] = seal(profile["key"].strip())
             if index is None:
@@ -245,11 +251,14 @@ class Config:
             self.save()
 
     def set_context(self, name, size):
-        """The context the server reported for this model."""
+        """The context the server reported for this model, up to the maximum the user set."""
         with self.lock:
             found = next((p for p in self.data["profiles"] if p["name"] == name), None)
-            if found and found["context"] != max(2048, size):
-                found["context"] = max(2048, size)
+            if not found:
+                return
+            size = max(2048, min(size, found.get("max_context") or size))
+            if found["context"] != size:
+                found["context"] = size
                 self.save()
 
     def delete_profile(self, name):

@@ -409,6 +409,7 @@ class Toolbox:
         self.backups = Backups(self.home / "backups", chat)
         self.phrases = Phrases(self.home)
         self.reminders = self.schedule = self.browser = self.overlay = self.orb = self.narrator = None
+        self.searcher = None  # searches through a hidden browser
         self.agreed = set()  # what the user has been asked about, or has spared, in the browser call that comes next
         self.used = self.touched = None  # the window it is working in, and the last point it used there
         self.pictured = None  # the monitor of the last picture the model got: where its x and y are, unless it says so
@@ -941,7 +942,8 @@ class Toolbox:
         return f"{text or '(nothing new)'}\n[{state}]"
 
     def _web_search(self, args):
-        return web_tools.search(str(args["query"]))
+        query = str(args["query"])
+        return web_tools.search(query, self.searcher and (lambda asked: self.searcher(asked, self.cancel)))
 
     def _web_fetch(self, args):
         text, data, kind = web_tools.fetch(str(args["url"]))

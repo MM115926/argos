@@ -299,6 +299,7 @@
       <label class="full"><span id="key-label">API key</span><input name="key" type="password" autocomplete="off"></label>
       <label>Model<input name="model" spellcheck="false" placeholder="Empty: the server decides"></label>
       <label title="Replaced by the server's own figure when it reports one">Context (tokens, auto)<input name="context" type="number" min="2048" step="1024"></label>
+      <label title="Argos uses no more than this, however much the model has. Empty: all of it">Maximum context (tokens)<input name="max_context" type="number" min="4096" step="1" placeholder="The model's own"></label>
       <label title="Dollars per million tokens. Empty: already known for Claude, free on this PC">Price of a million tokens read ($)<input name="price_in" inputmode="decimal" autocomplete="off"></label>
       <label title="Dollars per million tokens. Empty: already known for Claude, free on this PC">Price of a million written ($)<input name="price_out" inputmode="decimal" autocomplete="off"></label>
       <label class="full">Tools

@@ -154,9 +154,9 @@ def _duckduckgo(query):
     return parser.found
 
 
-def search(query):
-    """Yahoo; DuckDuckGo, which soon asks programs for a challenge, and Bing are the spares."""
-    for engine in (_yahoo, _duckduckgo, _bing):
+def search(query, first=None):
+    """first (the hidden browser) if there is one; Yahoo, DuckDuckGo asked directly and Bing are the spares."""
+    for engine in (*([first] if first else []), _yahoo, _duckduckgo, _bing):
         try:
             found = engine(query)
         except (requests.RequestException, ElementTree.ParseError, ValueError, OSError):
