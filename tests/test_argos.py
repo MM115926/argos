@@ -924,14 +924,24 @@ class Extras(Base):
         self.assertEqual(self.config.profile("fake")["context"], 16384)
         self.assertEqual(next(e for e in events if e["type"] == "usage")["context"], 16384)
 
-    def test_search_reads_the_rss_and_falls_back(self):
-        rss = (b"<rss><channel><item><title>One</title><link>https://a.example</link>"
-               b"<description>first</description></item></channel></rss>")
-        with mock.patch.object(web_tools, "_get", return_value=(None, rss)):
-            self.assertIn("https://a.example", web_tools.search("x"))
+    def test_search_takes_the_results_and_falls_back(self):
+        yahoo = (b'<div class="compTitle"><a href="https://ad.example"><h3>Advert</h3></a></div>'
+                 b'<div class="dd algo"><div class="compTitle"><a href="https://r.example/RU=https%3a%2f%2fa.example/RK=0">'
+                 b'<span>a.example</span><h3><span>One</span></h3></a></div><div class="compText"><p>first</p></div></div>')
+        with mock.patch.object(web_tools, "_get", return_value=(None, yahoo)):
+            self.assertEqual(web_tools.search("x"), "One\nhttps://a.example\nfirst")
         page = b'<a class="result__a" href="https://b.example">Two</a>'
         with mock.patch.object(web_tools, "_get", side_effect=[(None, b"<html>"), (None, page)]):
             self.assertIn("https://b.example", web_tools.search("x"))
+
+    def test_search_drops_what_has_little_to_do_with_the_query(self):
+        rss = (b"<rss><channel><item><title>Llama</title><link>https://zoo.example</link>"
+               b"<description>an animal</description></item><item><title>llama tool calling</title>"
+               b"<link>https://a.example</link><description>jinja</description></item></channel></rss>")
+        with mock.patch.object(web_tools, "_get", side_effect=[(None, b""), (None, b""), (None, rss)]):
+            found = web_tools.search("llama jinja tool calling")
+        self.assertIn("https://a.example", found)
+        self.assertNotIn("zoo.example", found)
 
     def test_a_cut_off_reply_is_continued(self):
         fake = FakeModel()
