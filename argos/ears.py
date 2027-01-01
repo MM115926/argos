@@ -21,7 +21,9 @@ from .phrases import Phrases
 from .sound import BLOCK, RATE, Microphone, Speaker
 
 log = logging.getLogger("argos")
-THREADS = min(max((os.cpu_count() or 4) // 4, 2), 6)  # the PC is also running the model and the user's work
+# Threads to recognize and to speak. They wait for each other with the processor at full: six of them recognized 2 s of
+# sound 0.1 s sooner than one, for thirty times the work
+HEARS, SAYS = 1, 2
 BEFORE = 14  # blocks kept from before the detector noticed the voice (0.45 s): it misses the first sound
 PARTIAL = 0.4  # seconds of speech between two looks at an unfinished sentence
 SPACED = 0.1  # in a long one, this part of its length: every look reads all of it again
@@ -207,7 +209,7 @@ class Ears:
         self.recognizer = sherpa.OfflineRecognizer.from_transducer(
             encoder=str(folder / "encoder.int8.onnx"), decoder=str(folder / "decoder.int8.onnx"),
             joiner=str(folder / "joiner.int8.onnx"), tokens=str(folder / "tokens.txt"),
-            model_type="nemo_transducer", num_threads=THREADS)
+            model_type="nemo_transducer", num_threads=HEARS)
         self.decode(np.zeros(RATE, np.float32))  # the first use is slower
         self.listener = Listener(lambda block: self.detector.is_speech(block), self.decode, self.phrases, self._heard)
         self.send("ready", round(time.monotonic() - began, 1))
@@ -259,7 +261,7 @@ class Ears:
                      "tts_json": "tts.json", "unicode_indexer": "unicode_indexer.bin", "voice_style": "voice.bin"}
             model = sherpa.OfflineTtsModelConfig(
                 supertonic=sherpa.OfflineTtsSupertonicModelConfig(**{k: str(folder / v) for k, v in files.items()}),
-                num_threads=THREADS)
+                num_threads=SAYS)
             self.voice = sherpa.OfflineTts(sherpa.OfflineTtsConfig(model=model))
         return self.voice
 
