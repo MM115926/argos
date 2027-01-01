@@ -326,7 +326,9 @@ impl Swarm {
             }
         } else {
             let calm = mode == "calm";
-            let step = if calm { 0.066 } else { 0.025 };
+            // Every frame of a swarm draws the whole window again: smooth only while it is looked at
+            let watched = ui.input(|i| i.focused) && (self.talking || rect.width().min(rect.height()) > 100.0);
+            let step = if calm || !watched { 0.066 } else { 0.025 };
             if now - self.last >= step - 0.004 {
                 let dt = ((now - self.last) as f32).min(0.08) * if calm { 0.4 } else { 1.0 };
                 self.last = now;

@@ -117,6 +117,7 @@ class Voice:
         self.version = 0
         self.ready = self.microphone = self.speech = False
         self.held = self.dictating = False
+        self.attentive = True  # what the voice process was last told
         self.shown, self.shown_until = {"shape": "", "form": "", "tint": ""}, 0.0  # chosen by the model
         self.figures, self.figure_number = collections.OrderedDict(), 0  # the last ones that move
         self.forms = {}  # of each sentence being said
@@ -178,7 +179,9 @@ class Voice:
     def live(self):
         """What changes all the time: the interface draws it."""
         turn = self.turn()
-        level = self.argos_level if turn == "speaking" else self.user_level if self.microphone else 0.0
+        # The noise of the room while nobody talks to it would make every window draw itself all the time
+        level = self.argos_level if turn == "speaking" else \
+            self.user_level if self.microphone and turn in ("listening", "asking") else 0.0
         return {"turn": turn, "level": round(min(level * 6, 1.0), 3), "microphone": self.microphone,
                 "partial": self.partial if turn == "listening" or self.dictating else "", "last": self.last,
                 "said": next(iter(self.speaking.values()), ""), "form": self.form(turn), **self.look(turn),
@@ -276,7 +279,7 @@ class Voice:
         with self.lock:
             if self.worker:
                 return
-            self.error, self.ready = "", False
+            self.error, self.ready, self.attentive = "", False, True
             self.worker = ears.Worker(self.download.folder, self.home, self._event)
             self.worker.start()
             self._configure()
@@ -508,7 +511,16 @@ class Voice:
         handler = getattr(self, "_on_" + kind, None)
         if handler:
             handler(*values)
+            self._attend()
             self._touch()
+
+    def _attend(self):
+        """Tells the process whether everything said matters now or only what begins with the name."""
+        wanted = bool(self.held or self.dictating or self.open_ear or self.speaking or self.question or self.permission
+                      or self.enrolling or time.monotonic() < self.awake_until)
+        if self.ready and wanted != self.attentive:
+            self.attentive = wanted
+            self._call("attend", wanted)
 
     def _on_ready(self, seconds):
         self.ready = True

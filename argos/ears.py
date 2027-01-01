@@ -24,6 +24,8 @@ log = logging.getLogger("argos")
 THREADS = min(max((os.cpu_count() or 4) // 4, 2), 6)  # the PC is also running the model and the user's work
 BEFORE = 14  # blocks kept from before the detector noticed the voice (0.45 s): it misses the first sound
 PARTIAL = 0.4  # seconds of speech between two looks at an unfinished sentence
+SPACED = 0.1  # in a long one, this part of its length: every look reads all of it again
+NAMED = 5, 4  # words or seconds after which a sentence without the name is not for Argos
 SHORT, NORMAL, LONG = 0.3, 0.7, 1.2  # silence that ends a command, a finished sentence and one left hanging
 LONGEST = 30  # seconds of one sentence
 QUIET = 0.05  # a voice weaker than this is amplified for the recognizer
@@ -52,6 +54,7 @@ class Listener:
         self.before = collections.deque(maxlen=BEFORE)
         self.blocks, self.number = [], 0
         self.speaking = self.held = False
+        self.attentive = True  # whatever is said matters; if not, only what begins with the name
         self.last_voice = 0  # blocks up to the last one with voice
         self.asked = 0  # blocks when the last partial was asked for
         self.known = (0, "")  # blocks covered by the latest text, and the text
@@ -110,7 +113,8 @@ class Listener:
             seconds = BLOCK / RATE
             silence = (count - self.last_voice) * seconds
             fresh = self.last_voice > self.asked
-            if fresh and ((count - self.asked) * seconds >= PARTIAL or not voice):
+            due = (count - self.asked) * seconds >= max(PARTIAL, count * seconds * SPACED)
+            if fresh and (due or not voice) and self._matters(count * seconds):
                 self.asked = count
                 self._job("partial", count)
             if self.held:
@@ -122,6 +126,13 @@ class Listener:
             patience = finished(self.phrases, text) if covered >= self.last_voice else LONG
             if silence >= patience or count * seconds > LONGEST:
                 self._end(False)
+
+    def _matters(self, seconds):
+        """Whether to go on reading an unfinished sentence. Music, a film or people talking would otherwise keep the
+        recognizer working all the time."""
+        text = self.known[1]
+        return (self.attentive or self.held or len(text.split()) < NAMED[0] and seconds < NAMED[1]
+                or self.phrases.called(text) is not None)
 
     def _end(self, held):
         covered, text = self.known
@@ -305,6 +316,10 @@ class Ears:
     def hold(self, on):
         if self.listener:
             self.listener.hold(on)
+
+    def attend(self, on):
+        if self.listener:
+            self.listener.attentive = on
 
     def _heard(self, kind, *values):
         if kind == "partial":

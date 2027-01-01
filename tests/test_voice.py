@@ -119,6 +119,25 @@ class Talking(Voiced):
             self.hear("Now list the files.")
             self.assertEqual(asked.call_args.args, ("Now list the files.",))
 
+    def test_the_noise_of_the_room_does_not_reach_the_windows(self):
+        self.voice._event("level", "user", 0.1)
+        self.assertEqual((self.voice.live()["turn"], self.voice.live()["level"]), ("waiting", 0.0))
+        self.hear("Argos.")
+        self.assertGreater(self.voice.live()["level"], 0)
+
+    def test_the_process_reads_everything_only_while_it_matters(self):
+        told = lambda: [order[1] for order in self.worker.orders if order[0] == "attend"]
+        self.voice._event("level", "user", 0.1)
+        self.assertEqual(told(), [False])
+        self.hear("Argos.")  # it waits for the order, which comes without the name
+        self.assertEqual(told(), [False, True])
+        self.voice.awake_until = 0.0
+        self.voice._event("level", "user", 0.1)
+        self.assertEqual(told(), [False, True, False])
+        self.voice.say("It is ready.")
+        self.voice._event("level", "user", 0.1)
+        self.assertEqual(told()[3:], [True])  # talking over it interrupts it
+
     def test_the_reply_is_read_aloud_without_code(self):
         self.model.openai("It **works**. See [the docs](http://x.test/a).\n```python\nprint(1)\n```\nBye for now.")
         self.hear("Argos, check it")
@@ -567,6 +586,30 @@ class Sentences(Base):
         self.assertFalse([e for e in self.events if e[0] == "heard"])
         self.listener.hold(False)
         self.assertEqual([e[1] for e in self.events if e[0] == "heard"], ["First. Second."])
+
+    def read(self, text, attentive, seconds=20):
+        """Seconds of sound the recognizer goes through while that is being said."""
+        self.text, self.events[:], read = text, [], []
+        self.listener.attentive = attentive
+        self.listener.decode = lambda samples: read.append(len(samples) / RATE) or self.text
+        self.feed(1, seconds)
+        self.feed(0, 2)
+        self.assertEqual([e[1] for e in self.events if e[0] == "heard"], [text])
+        return sum(read)
+
+    def test_what_is_not_for_argos_is_not_read_again_and_again(self):
+        film = "I told you not to come back here"
+        self.assertLess(self.read(film, False), 30)  # its beginning, and all of it once
+        self.assertLess(self.read("", False), 50)  # music without words
+        self.assertGreater(self.read(film, True), 100)
+        self.assertGreater(self.read(f"Argos, {film}", False), 100)
+
+    def test_the_voice_process_knows_when_everything_matters(self):
+        ear = ears.Ears(self.config.home, self.config.home, lambda *e: None)
+        ear.attend(False)  # before the models are loaded
+        ear.listener = self.listener
+        ear.attend(False)
+        self.assertFalse(self.listener.attentive)
 
     def test_numbers_are_read_several_times(self):
         ear = ears.Ears(self.config.home, self.config.home, lambda *e: None)
